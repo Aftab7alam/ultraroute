@@ -1,16 +1,13 @@
 import { useState, useEffect, useMemo, useCallback, useRef } from "react";
-import { AI_PROVIDERS, getProviderAlias, getProviderByAlias } from "@/shared/constants/providers";
+import { AI_PROVIDERS, getProviderAlias } from "@/shared/constants/providers";
 import { getModelsByProviderId } from "@/shared/constants/models";
 import { useCopyToClipboard } from "@/shared/hooks/useCopyToClipboard";
 import { ConfirmModal, Modal } from "@/shared/components";
-import { classifyModelCategory, isModelBlocked, isModelHidden, matchesStatusFilter } from "@/shared/utils/modelEligibility";
+import { isModelBlocked, isModelHidden, matchesStatusFilter } from "@/shared/utils/modelEligibility";
+import { buildActiveModelCatalog } from "@/shared/utils/activeModelCatalog";
 import { modelPrimaryLabel, hasDistinctDisplayName } from "@/shared/utils/modelDisplay";
 import { cachedJson, invalidateCache } from "@/shared/utils/cachedJson";
 import ModelBatchTest from "../providers/components/ModelBatchTest";
-
-function kindOf(m) {
-  return m.type || m.kinds?.[0] || "llm";
-}
 
 const MODEL_TYPE_FILTERS = [
   ["chat", "Chat"],
@@ -23,10 +20,6 @@ const MODEL_TYPE_FILTERS = [
   ["search", "Web Fetch & Search"],
 ];
 const TESTABLE_CATEGORIES = new Set(["chat", "image", "tts", "stt", "embedding"]);
-
-function categoryOf(model, providerId) {
-  return classifyModelCategory(model, AI_PROVIDERS[providerId] || getProviderByAlias(providerId) || {});
-}
 
 function testKindOfCategory(category) {
   return category === "chat" ? "llm" : category;
@@ -97,6 +90,7 @@ function CompatibilityModal({ entry, onClose }) {
 export default function ModelsPage() {
   const { copied, copy } = useCopyToClipboard();
   const [connections, setConnections] = useState([]);
+  const [providerNodes, setProviderNodes] = useState([]);
   const [customModels, setCustomModels] = useState([]);
   const [syncedModels, setSyncedModels] = useState([]);
   const [modelAliases, setModelAliases] = useState({});
@@ -156,7 +150,7 @@ export default function ModelsPage() {
     // remounting this page (every tab switch) does not refire all six GETs.
     const read = (url) => cachedJson(url, { force });
     try {
-      const [connRes, customRes, disRes, blockRes, resRes, aliasRes, syncRes] = await Promise.all([
+      const [connRes, customRes, disRes, blockRes, resRes, aliasRes, syncRes, nodesRes] = await Promise.all([
         read("/api/providers"),
         read("/api/models/custom"),
         read("/api/models/disabled"),
@@ -164,8 +158,10 @@ export default function ModelsPage() {
         read("/api/models/test-results"),
         read("/api/models/alias"),
         read("/api/models/synced"),
+        read("/api/provider-nodes"),
       ]);
       if (connRes.ok) setConnections(connRes.data.connections || []);
+      if (nodesRes.ok) setProviderNodes(nodesRes.data.nodes || []);
       if (customRes.ok) setCustomModels(customRes.data.models || []);
       if (syncRes.ok) setSyncedModels(syncRes.data.models || []);
       if (aliasRes.ok) setModelAliases(aliasRes.data.aliases || {});
@@ -209,156 +205,31 @@ export default function ModelsPage() {
     return set;
   }, [connections, noAuthProviderIds]);
 
-  const allEntries = useMemo(() => {
-    const out = [];
-    const ids = providerFilter === "all" ? providerIds
-      : providerFilter === "connected" ? providerIds.filter((id) => connectedProviders.has(id))
-      : [providerFilter];
-    for (const providerId of ids) {
-      let builtIn = [];
-      try { builtIn = getModelsByProviderId(providerId) || []; } catch { builtIn = []; }
-      const alias = getProviderAlias(providerId);
-      const hiddenIds = new Set(hiddenMap[alias] || []);
-      const disabledIds = new Set(disabledMap[alias] || []);
-      for (const m of builtIn) {
-        out.push({
-          key: `${alias}/${m.id}`,
-          providerId,
-          providerAlias: alias,
-          id: m.id,
-          fullModel: `${alias}/${m.id}`,
-          name: m.name || "",
-          kind: kindOf(m),
-          category: categoryOf(m, providerId),
-          isFree: !!m.isFree,
-          isCustom: false,
-          hidden: hiddenIds.has(m.id),
-          disabled: disabledIds.has(m.id),
-          hasConnection: connectedProviders.has(providerId),
-        });
-      }
-    }
-    const hiddenByAlias = (a) => new Set(hiddenMap[a] || []);
-    const disabledByAlias = (a) => new Set(disabledMap[a] || []);
-
-    // Static (built-in) model ids per storage alias, used to dedupe the
-    // synced and alias-derived sources against the built-in catalog.
-    const hardcodedByAlias = {};
-    try {
-      for (const pid of providerIds) {
-        const a = getProviderAlias(pid);
-        hardcodedByAlias[a] = new Set((getModelsByProviderId(pid) || []).map((m) => m.id));
-      }
-    } catch { /* ignore */ }
-    const customKeys = new Set(customModels.map((m) => `${m.providerAlias}/${m.id}`));
-
-    // Provider-sync discovered models. These are registered against their
-    // storage alias and the exact upstream id, deduped against the static list
-    // and against custom models so one model never appears twice.
-    const syncedIds = new Set();
-    for (const m of syncedModels) {
-      const storageAlias = m.storageAlias || m.providerAlias;
-      if (!storageAlias || !m.id) continue;
-      const fullModel = m.fullModel || `${storageAlias}/${m.id}`;
-      const provider = getProviderByAlias(storageAlias);
-      const providerId = provider?.id || storageAlias;
-      if (providerFilter !== "all" && providerFilter !== "connected") {
-        if (storageAlias !== getProviderAlias(providerFilter)) continue;
-      }
-      if (providerFilter === "connected"
-        && ![...connectedProviders].some((id) => getProviderAlias(id) === storageAlias)) continue;
-      if (hardcodedByAlias[storageAlias]?.has(m.id)) continue;
-      if (customKeys.has(`${storageAlias}/${m.id}`)) continue;
-      syncedIds.add(fullModel);
-      out.push({
-        key: fullModel,
-        providerId,
-        providerAlias: storageAlias,
-        id: m.id,
-        fullModel,
-        name: m.name || m.id,
-        kind: kindOf(m),
-        category: categoryOf(m, providerId),
-        isFree: !!m.isFree,
-        isCustom: true,
-        hidden: hiddenByAlias(storageAlias).has(m.id),
-        disabled: disabledByAlias(storageAlias).has(m.id),
-        hasConnection: provider ? connectedProviders.has(providerId) : true,
-      });
-    }
-
-    for (const m of customModels) {
-      if (providerFilter !== "all" && providerFilter !== "connected") {
-        if (m.providerAlias !== getProviderAlias(providerFilter)) continue;
-      }
-      if (providerFilter === "connected" && ![...connectedProviders].some((id) => getProviderAlias(id) === m.providerAlias)) continue;
-      out.push({
-        key: `${m.providerAlias}/${m.id}`,
-        providerId: m.providerAlias,
-        providerAlias: m.providerAlias,
-        id: m.id,
-        fullModel: `${m.providerAlias}/${m.id}`,
-        name: m.name || "",
-        kind: m.type || "llm",
-        category: categoryOf(m, m.providerAlias),
-        isFree: false,
-        isCustom: true,
-        hidden: hiddenByAlias(m.providerAlias).has(m.id),
-        disabled: disabledByAlias(m.providerAlias).has(m.id),
-        hasConnection: true,
-      });
-    }
-    // Alias-added models (provider "Add Model" stores aliases like openrouter/deepseek/...).
-    // These are NOT in /api/models/custom, so derive them here per provider.
-      const aliasEntries = [];
-    const aliasOwner = new Map(); // fullModel → alias name (first wins)
-    const aliasNameOwner = new Map(); // alias name → fullModel (first wins)
-    for (const [aliasName, fullModel] of Object.entries(modelAliases)) {
-      if (typeof fullModel !== "string" || !fullModel.includes("/")) continue;
-      const slash = fullModel.indexOf("/");
-      const storageAlias = fullModel.slice(0, slash);
-      const modelId = fullModel.slice(slash + 1);
-      if (!modelId) continue;
-      // Cross-provider alias collision: two providers may legitimately expose
-      // the same short alias (e.g. both "qwen3.5-plus"). The FIRST alias
-      // record keeps the name; later ones get a provider-scoped unique name so
-      // selecting the short label never routes to the wrong provider.
-      const aliasKey = aliasNameOwner.has(aliasName) ? `${storageAlias}/${aliasName}` : aliasName;
-      aliasNameOwner.set(aliasKey, fullModel);
-      if (!aliasOwner.has(fullModel)) aliasOwner.set(fullModel, aliasKey);
-      if (hardcodedByAlias[storageAlias]?.has(modelId)) continue;
-      // Also skip anything already covered by the static list or the synced
-      // catalog so the same model never appears twice under one provider.
-      if (syncedIds.has(`${storageAlias}/${modelId}`)) continue;
-      const provider = getProviderByAlias(storageAlias);
-      const providerId = provider?.id || storageAlias;
-      if (providerFilter !== "all" && providerFilter !== "connected") {
-        if (storageAlias !== getProviderAlias(providerFilter)) continue;
-      }
-      if (providerFilter === "connected"
-        && ![...connectedProviders].some((id) => getProviderAlias(id) === storageAlias)) continue;
-      aliasEntries.push({
-        key: fullModel,
-        providerId,
-        providerAlias: storageAlias,
-        id: modelId,
-        fullModel,
-        name: aliasKey,
-        kind: "llm",
-        category: categoryOf({ id: modelId }, providerId),
-        isFree: /free/i.test(modelId),
-        isCustom: true,
-        hidden: hiddenByAlias(storageAlias).has(modelId),
-        disabled: disabledByAlias(storageAlias).has(modelId),
-        hasConnection: provider ? connectedProviders.has(providerId) : true,
-      });
-    }
-    const seenKeys = new Set(out.map((e) => e.key));
-    for (const e of aliasEntries) {
-      if (!seenKeys.has(e.key)) { seenKeys.add(e.key); out.push(e); }
-    }
-    return out;
-  }, [providerIds, providerFilter, connectedProviders, customModels, syncedModels, hiddenMap, disabledMap, modelAliases]);
+  const allEntries = useMemo(() => buildActiveModelCatalog({
+    providerIds,
+    providerFilter,
+    connections,
+    providerNodes,
+    customModels,
+    syncedModels,
+    modelAliases,
+    testResults,
+    hiddenMap,
+    disabledMap,
+    blocksMap,
+  }), [
+    providerIds,
+    providerFilter,
+    connections,
+    providerNodes,
+    customModels,
+    syncedModels,
+    modelAliases,
+    testResults,
+    hiddenMap,
+    disabledMap,
+    blocksMap,
+  ]);
 
   const filteredByStatus = useMemo(() => {
     const q = debouncedSearch.trim().toLowerCase();
