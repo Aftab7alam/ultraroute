@@ -1,3 +1,4 @@
+import path from "node:path";
 import { ensureDirs, DATA_FILE } from "./paths.js";
 
 // Use global to survive Next.js dev hot-reload (module state resets on reload)
@@ -63,8 +64,7 @@ async function initAdapter() {
     const { runMigrationOnce } = await import("./migrate.js");
     await runMigrationOnce(adapter, { dialect: "postgres" });
     if (!state.logged) {
-      const parsed = new URL(databaseUrl);
-      console.log(`[DB] Driver: ${adapter.driver} | host: ${parsed.hostname} | database: ${parsed.pathname.slice(1)}`);
+      console.log("[db] Dialect: PostgreSQL");
       state.logged = true;
     }
     return adapter;
@@ -81,7 +81,7 @@ async function initAdapter() {
   if (!adapter) throw new Error("[DB] No SQLite driver available (bun/better/node/sql.js all failed)");
 
   if (!state.logged) {
-    console.log(`[DB] Driver: ${adapter.driver} | file: ${DATA_FILE}`);
+    console.log(`[db] Dialect: SQLite (${path.resolve(DATA_FILE)})`);
     state.logged = true;
   }
 

@@ -88,6 +88,8 @@ export const TABLES = {
       name: "TEXT UNIQUE NOT NULL",
       kind: "TEXT",
       models: "TEXT NOT NULL",
+      strategy: "TEXT NOT NULL DEFAULT 'priority'",
+      stepCount: "INTEGER NOT NULL DEFAULT 1",
       createdAt: "TEXT NOT NULL",
       updatedAt: "TEXT NOT NULL",
     },

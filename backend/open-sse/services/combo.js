@@ -1,132 +1,281 @@
 /**
- * Shared combo (model combo) handling with fallback support
+ * Shared combo handling, ordering, and per-target runtime health.
  */
 
 import { checkFallbackError, formatRetryAfter } from "./accountFallback.js";
 import { unavailableResponse } from "../utils/error.js";
 
-/**
- * Track rotation state per combo (for round-robin strategy)
- * @type {Map<string, { index: number, consecutiveUseCount: number }>}
- */
+export const COMBO_COOLDOWN_MS = 30_000;
+const COOLDOWN_STATUSES = new Set([429, 408, 500, 502, 503, 504]);
 const comboRotationState = new Map();
+const targetRuntime = new Map();
+const comboTargetUsage = new Map();
+let routingDataCache = { value: null, expiresAt: 0 };
 
-function normalizeStickyLimit(stickyLimit) {
-  const parsed = Number.parseInt(stickyLimit, 10);
+function normalizeStepCount(value) {
+  const parsed = Number.parseInt(value, 10);
   return Number.isFinite(parsed) && parsed > 0 ? parsed : 1;
 }
 
-function rotateModelsFromIndex(models, currentIndex) {
-  const rotatedModels = [...models];
-  for (let i = 0; i < currentIndex; i++) {
-    const moved = rotatedModels.shift();
-    rotatedModels.push(moved);
+function getRuntime(model) {
+  let state = targetRuntime.get(model);
+  if (!state) {
+    state = { status: null, latencyMs: null, cooldownUntil: 0 };
+    targetRuntime.set(model, state);
   }
-  return rotatedModels;
+  return state;
 }
 
-/**
- * Get rotated model list based on strategy
- * @param {string[]} models - Array of model strings
- * @param {string} comboName - Name of the combo
- * @param {string} strategy - "fallback" or "round-robin"
- * @param {number|string} [stickyLimit=1] - Requests per combo model before switching
- * @returns {string[]} Rotated models array
- */
-export function getRotatedModels(models, comboName, strategy, stickyLimit = 1) {
-  if (!models || models.length <= 1 || strategy !== "round-robin") {
+function getComboUsage(comboName, model) {
+  const key = `${comboName || "__default__"}\0${model}`;
+  let state = comboTargetUsage.get(key);
+  if (!state) {
+    state = { attempts: 0, lastSuccessAt: 0 };
+    comboTargetUsage.set(key, state);
+  }
+  return state;
+}
+
+function rotateModelsFromIndex(models, index) {
+  return [...models.slice(index), ...models.slice(0, index)];
+}
+
+export function getRotatedModels(models, comboName, strategy, stepCount = 1) {
+  if (!Array.isArray(models) || models.length <= 1 || normalizeStrategy(strategy) !== "round-robin") {
     return models;
   }
-
-  const rotationKey = comboName || "__default__";
-  const normalizedStickyLimit = normalizeStickyLimit(stickyLimit);
-  const existingState = comboRotationState.get(rotationKey);
-  const state = typeof existingState === "number"
-    ? { index: existingState, consecutiveUseCount: 0 }
-    : (existingState || { index: 0, consecutiveUseCount: 0 });
-
-  const currentIndex = state.index % models.length;
-  const rotatedModels = rotateModelsFromIndex(models, currentIndex);
-  const nextUseCount = state.consecutiveUseCount + 1;
-
-  if (nextUseCount >= normalizedStickyLimit) {
-    comboRotationState.set(rotationKey, {
-      index: (currentIndex + 1) % models.length,
-      consecutiveUseCount: 0,
-    });
-  } else {
-    comboRotationState.set(rotationKey, {
-      index: currentIndex,
-      consecutiveUseCount: nextUseCount,
-    });
-  }
-
-  return rotatedModels;
+  const key = comboName || "__default__";
+  const state = comboRotationState.get(key) || { index: 0, useCount: 0 };
+  const index = state.index % models.length;
+  const nextCount = state.useCount + 1;
+  comboRotationState.set(key, nextCount >= normalizeStepCount(stepCount)
+    ? { index: (index + 1) % models.length, useCount: 0 }
+    : { index, useCount: nextCount });
+  return rotateModelsFromIndex(models, index);
 }
 
-/**
- * Reset in-memory rotation state when combo/settings change
- * @param {string} [comboName] - Combo name to reset; omit to clear all
- */
+function normalizeStrategy(strategy) {
+  if (strategy === "fallback" || !strategy) return "priority";
+  return strategy;
+}
+
+function testStatus(results, model) {
+  const status = results?.[model]?.status;
+  return status === "passed" || status === "working" ? "working"
+    : status ? "error" : "untested";
+}
+
+function testLatency(results, model) {
+  const value = Number(results?.[model]?.latencyMs);
+  return Number.isFinite(value) && value >= 0 ? value : null;
+}
+
+function priceForModel(pricing, model) {
+  const slash = model.indexOf("/");
+  const provider = slash < 0 ? "" : model.slice(0, slash);
+  const id = slash < 0 ? model : model.slice(slash + 1);
+  const item = pricing?.[provider]?.[id];
+  if (!item) return Number.POSITIVE_INFINITY;
+  const input = Number(item.input);
+  const output = Number(item.output);
+  if (item.free === true) return 0;
+  const values = [input, output].filter((value) => Number.isFinite(value) && value >= 0);
+  return values.length ? values.reduce((sum, value) => sum + value, 0) : Number.POSITIVE_INFINITY;
+}
+
+export function orderComboModels(models, strategy = "priority", {
+  comboName = "",
+  stepCount = 1,
+  testResults = {},
+  pricing = {},
+  random = Math.random,
+} = {}) {
+  if (!Array.isArray(models)) return [];
+  const normalized = normalizeStrategy(strategy);
+  if (normalized === "round-robin") return getRotatedModels(models, comboName, normalized, stepCount);
+  const indexed = models.map((model, index) => ({ model, index }));
+  const usage = (model) => comboTargetUsage.get(`${comboName || "__default__"}\0${model}`);
+  if (normalized === "random") {
+    for (let i = indexed.length - 1; i > 0; i--) {
+      const j = Math.floor(random() * (i + 1));
+      [indexed[i], indexed[j]] = [indexed[j], indexed[i]];
+    }
+    return indexed.map(({ model }) => model);
+  }
+  const runtime = (model) => targetRuntime.get(model);
+  const compare = (a, b) => {
+    if (normalized === "least-used") {
+      return (usage(a.model)?.attempts || 0) - (usage(b.model)?.attempts || 0) || a.index - b.index;
+    }
+    const ar = runtime(a.model);
+    const br = runtime(b.model);
+    if (normalized === "fastest") {
+      const al = ar?.latencyMs ?? testLatency(testResults, a.model) ?? Number.POSITIVE_INFINITY;
+      const bl = br?.latencyMs ?? testLatency(testResults, b.model) ?? Number.POSITIVE_INFINITY;
+      return al - bl || a.index - b.index;
+    }
+    if (normalized === "free-first") {
+      return priceForModel(pricing, a.model) - priceForModel(pricing, b.model) || a.index - b.index;
+    }
+    if (normalized === "lkgp") {
+      const at = usage(a.model)?.lastSuccessAt || (testStatus(testResults, a.model) === "working" ? 1 : 0);
+      const bt = usage(b.model)?.lastSuccessAt || (testStatus(testResults, b.model) === "working" ? 1 : 0);
+      return bt - at || a.index - b.index;
+    }
+    if (normalized === "fill-first") {
+      const rank = (model, record) => record?.status === "working" || testStatus(testResults, model) === "working"
+        ? 0
+        : record?.status === "error" || testStatus(testResults, model) === "error" ? 2 : 1;
+      return rank(a.model, ar) - rank(b.model, br) || a.index - b.index;
+    }
+    return a.index - b.index;
+  };
+  indexed.sort(compare);
+  return indexed.map(({ model }) => model);
+}
+
+export function getComboTargetHealth(combos = [], testResults = {}, now = Date.now()) {
+  const targets = {};
+  const byName = new Map((combos || []).map((combo) => [combo.name, combo]));
+  const addTarget = (model, seen = new Set()) => {
+    if (typeof model !== "string" || !model) return;
+    const nested = !model.includes("/") ? byName.get(model) : null;
+    if (nested) {
+      if (seen.has(model)) return;
+      const nextSeen = new Set(seen);
+      nextSeen.add(model);
+      for (const member of nested.models || []) addTarget(member, nextSeen);
+      return;
+    }
+    const runtime = targetRuntime.get(model);
+    const cooldownMs = Math.max(0, (runtime?.cooldownUntil || 0) - now);
+    const status = cooldownMs > 0
+      ? "cooldown"
+      : runtime?.status || testStatus(testResults, model);
+    targets[model] = {
+      status,
+      latencyMs: runtime?.latencyMs ?? testLatency(testResults, model),
+      cooldownMs,
+    };
+  };
+  for (const combo of combos || []) {
+    for (const model of combo.models || []) addTarget(model, new Set([combo.name]));
+  }
+  return { targets };
+}
+
 export function resetComboRotation(comboName) {
   if (comboName) comboRotationState.delete(comboName);
   else comboRotationState.clear();
 }
 
-/**
- * Get combo models from combos data
- * @param {string} modelStr - Model string to check
- * @param {Array|Object} combosData - Array of combos or object with combos
- * @returns {string[]|null} Array of models or null if not a combo
- */
-export function getComboModelsFromData(modelStr, combosData) {
-  // Don't check if it's in provider/model format
-  if (modelStr.includes("/")) return null;
-  
-  // Handle both array and object formats
-  const combos = Array.isArray(combosData) ? combosData : (combosData?.combos || []);
-  
-  const combo = combos.find(c => c.name === modelStr);
-  if (combo && combo.models && combo.models.length > 0) {
-    return combo.models;
-  }
-  return null;
+export function resetComboRuntime() {
+  targetRuntime.clear();
+  comboTargetUsage.clear();
+  routingDataCache = { value: null, expiresAt: 0 };
 }
 
-/**
- * Handle combo chat with fallback
- * @param {Object} options
- * @param {Object} options.body - Request body
- * @param {string[]} options.models - Array of model strings to try
- * @param {Function} options.handleSingleModel - Function to handle single model: (body, modelStr) => Promise<Response>
- * @param {Object} options.log - Logger object
- * @param {string} [options.comboName] - Name of the combo (for round-robin tracking)
- * @param {string} [options.comboStrategy] - Strategy: "fallback" or "round-robin"
- * @param {number|string} [options.comboStickyLimit=1] - Requests per combo model before switching
- * @returns {Promise<Response>}
- */
-export async function handleComboChat({ body, models, handleSingleModel, log, comboName, comboStrategy, comboStickyLimit = 1 }) {
-  // Apply rotation strategy if enabled
-  const rotatedModels = getRotatedModels(models, comboName, comboStrategy, comboStickyLimit);
-  
+export function getComboModelsFromData(modelStr, combosData) {
+  if (modelStr.includes("/")) return null;
+  const combos = Array.isArray(combosData) ? combosData : (combosData?.combos || []);
+  const combo = combos.find((entry) => entry.name === modelStr);
+  return combo?.models?.length ? combo.models : null;
+}
+
+async function loadOrderingData(strategy, provided, log) {
+  if (provided) return provided;
+  if (!["fastest", "free-first", "lkgp", "fill-first"].includes(strategy)) return {};
+  if (routingDataCache.value && routingDataCache.expiresAt > Date.now()) return routingDataCache.value;
+  const pending = (async () => {
+    const [{ getModelTestResults }, { getPricing }] = await Promise.all([
+      import("../../src/lib/models/modelTestRepo.js"),
+      import("../../src/lib/db/repos/pricingRepo.js"),
+    ]);
+    const [testResults, pricing] = await Promise.all([getModelTestResults(), getPricing()]);
+    return { testResults, pricing };
+  })();
+  routingDataCache = { value: pending, expiresAt: Date.now() + 5_000 };
+  try {
+    const value = await pending;
+    routingDataCache = { value, expiresAt: Date.now() + 5_000 };
+    return value;
+  } catch (error) {
+    routingDataCache = { value: null, expiresAt: 0 };
+    log?.warn("COMBO", "Could not load strategy metadata; using model order and available runtime health", {
+      error: error?.message || String(error),
+    });
+    return {};
+  }
+}
+
+function responseWithComboHeaders(response, model, comboName) {
+  const headers = new Headers(response.headers);
+  if (!headers.has("X-Routed-Model")) headers.set("X-Routed-Model", model);
+  headers.set("X-Combo-Target", comboName || model);
+  return new Response(response.body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers,
+  });
+}
+
+function allCoolingResponse(models) {
+  const remaining = models
+    .map((model) => Math.max(0, (targetRuntime.get(model)?.cooldownUntil || 0) - Date.now()))
+    .filter((value) => value > 0);
+  const seconds = remaining.length ? Math.max(1, Math.ceil(Math.min(...remaining) / 1000)) : 30;
+  return new Response(JSON.stringify({ error: { message: "All combo targets are cooling down" } }), {
+    status: 503,
+    headers: { "Content-Type": "application/json", "Retry-After": String(seconds) },
+  });
+}
+
+export async function handleComboChat({
+  body,
+  models,
+  handleSingleModel,
+  log,
+  comboName,
+  comboStrategy,
+  comboStickyLimit,
+  stepCount,
+  routingData,
+}) {
+  const strategy = normalizeStrategy(comboStrategy);
+  const readyModels = (models || []).filter((model) => {
+    const runtime = targetRuntime.get(model);
+    return !runtime || runtime.cooldownUntil <= Date.now();
+  });
+  if (readyModels.length === 0) return allCoolingResponse(models || []);
+
+  const data = await loadOrderingData(strategy, routingData, log);
+  const orderedModels = strategy === "round-robin"
+    ? getRotatedModels(readyModels, comboName, strategy, stepCount ?? comboStickyLimit)
+    : orderComboModels(readyModels, strategy, { comboName, stepCount, ...data });
+
   let lastError = null;
   let earliestRetryAfter = null;
   let lastStatus = null;
-
-  for (let i = 0; i < rotatedModels.length; i++) {
-    const modelStr = rotatedModels[i];
-    log.info("COMBO", `Trying model ${i + 1}/${rotatedModels.length}: ${modelStr}`);
+  for (let i = 0; i < readyModels.length; i++) {
+    const model = readyModels[i];
+    const runtime = getRuntime(model);
+    const usage = getComboUsage(comboName, model);
+    usage.attempts++;
+    const startedAt = Date.now();
+    log.info("COMBO", `Trying model ${i + 1}/${readyModels.length}: ${model}`);
 
     try {
-      const result = await handleSingleModel(body, modelStr);
-      
-      // Success (2xx) - return response
+      const result = await handleSingleModel(body, model);
+      const elapsed = Math.max(0, Date.now() - startedAt);
+      runtime.latencyMs = runtime.latencyMs === null ? elapsed : Math.round(runtime.latencyMs * 0.7 + elapsed * 0.3);
       if (result.ok) {
-        log.info("COMBO", `Model ${modelStr} succeeded`);
-        return result;
+        runtime.status = "working";
+        usage.lastSuccessAt = Date.now();
+        runtime.cooldownUntil = 0;
+        log.info("COMBO", `Model ${model} succeeded`);
+        return responseWithComboHeaders(result, model, comboName);
       }
 
-      // Extract error info from response
       let errorText = result.statusText || "";
       let retryAfter = null;
       try {
@@ -134,65 +283,46 @@ export async function handleComboChat({ body, models, handleSingleModel, log, co
         errorText = errorBody?.error?.message || errorBody?.error || errorBody?.message || errorText;
         retryAfter = errorBody?.retryAfter || null;
       } catch {
-        // Ignore JSON parse errors
+        // The upstream error body is optional.
       }
-
-      // Track earliest retryAfter across all combo models
       if (retryAfter && (!earliestRetryAfter || new Date(retryAfter) < new Date(earliestRetryAfter))) {
         earliestRetryAfter = retryAfter;
       }
-
-      // Normalize error text to string (Worker-safe)
       if (typeof errorText !== "string") {
         try { errorText = JSON.stringify(errorText); } catch { errorText = String(errorText); }
       }
-
-      // Check if should fallback to next model
-      const { shouldFallback, cooldownMs } = checkFallbackError(result.status, errorText);
-
+      runtime.status = "error";
+      if (COOLDOWN_STATUSES.has(result.status)) runtime.cooldownUntil = Date.now() + COMBO_COOLDOWN_MS;
+      const { shouldFallback } = checkFallbackError(result.status, errorText);
       if (!shouldFallback) {
-        log.warn("COMBO", `Model ${modelStr} failed (no fallback)`, { status: result.status });
+        log.warn("COMBO", `Model ${model} failed (no fallback)`, { status: result.status });
         return result;
       }
-
-      // For transient errors (503/502/504), wait for cooldown before falling through
-      // so a briefly-overloaded provider gets a chance to recover rather than being
-      // skipped immediately (fixes: combo falls through on transient 503)
-      if (cooldownMs && cooldownMs > 0 && cooldownMs <= 5000 &&
-          (result.status === 503 || result.status === 502 || result.status === 504)) {
-        log.info("COMBO", `Model ${modelStr} transient ${result.status}, waiting ${cooldownMs}ms before next`);
-        await new Promise(r => setTimeout(r, cooldownMs));
-      }
-
-      // Fallback to next model
       lastError = errorText || String(result.status);
       if (!lastStatus) lastStatus = result.status;
-      log.warn("COMBO", `Model ${modelStr} failed, trying next`, { status: result.status });
+      log.warn("COMBO", `Model ${model} failed, trying next`, { status: result.status });
     } catch (error) {
-      // Catch unexpected exceptions to ensure fallback continues
-      lastError = error.message || String(error);
+      const elapsed = Math.max(0, Date.now() - startedAt);
+      runtime.latencyMs = runtime.latencyMs === null ? elapsed : Math.round(runtime.latencyMs * 0.7 + elapsed * 0.3);
+      runtime.status = "error";
+      runtime.cooldownUntil = Date.now() + COMBO_COOLDOWN_MS;
+      lastError = error?.message || String(error);
       if (!lastStatus) lastStatus = 500;
-      log.warn("COMBO", `Model ${modelStr} threw error, trying next`, { error: lastError });
+      log.warn("COMBO", `Model ${model} threw error, trying next`, { error: lastError });
     }
   }
 
-  // All models failed
-  // Use 503 (Service Unavailable) rather than 406 (Not Acceptable) — 406 implies
-  // the request itself is invalid, but here the providers are simply unavailable
-  // or have no active credentials. 503 is more accurate and retryable by clients.
   const allDisabled = lastError && lastError.toLowerCase().includes("no credentials");
   const status = allDisabled ? 503 : (lastStatus || 503);
   const msg = lastError || "All combo models unavailable";
-
   if (earliestRetryAfter) {
     const retryHuman = formatRetryAfter(earliestRetryAfter);
     log.warn("COMBO", `All models failed | ${msg} (${retryHuman})`);
     return unavailableResponse(status, msg, earliestRetryAfter, retryHuman);
   }
-
   log.warn("COMBO", `All models failed | ${msg}`);
-  return new Response(
-    JSON.stringify({ error: { message: msg } }),
-    { status, headers: { "Content-Type": "application/json" } }
-  );
+  return new Response(JSON.stringify({ error: { message: msg } }), {
+    status,
+    headers: { "Content-Type": "application/json" },
+  });
 }

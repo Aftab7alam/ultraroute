@@ -1,5 +1,10 @@
 
 import { getCombos, createCombo, getComboByName } from "../../lib/localDb.js";
+import {
+  normalizeComboStrategy,
+  validateComboFields,
+  validateComboMembers,
+} from "../../lib/models/comboValidation.js";
 
 export const dynamic = "force-dynamic";
 
@@ -21,11 +26,13 @@ export async function GET(req, res) {
 export async function POST_handler(req, res) {
   try {
     const body = req.body;
-    const { name, models, kind } = body;
+    const { name, models, kind } = body || {};
 
-    if (!name) {
+    if (typeof name !== "string" || !name) {
       return res.status(400).json({ error: "Name is required" });
     }
+    const fieldsError = validateComboFields({ models, strategy: body?.strategy, stepCount: body?.stepCount });
+    if (fieldsError) return res.status(400).json({ error: fieldsError });
 
     // Validate name format
     if (!VALID_NAME_REGEX.test(name)) {
@@ -38,7 +45,16 @@ export async function POST_handler(req, res) {
       return res.status(400).json({ error: "Combo name already exists" });
     }
 
-    const combo = await createCombo({ name, models: models || [], kind: kind || null });
+    const membersError = await validateComboMembers({ name, models });
+    if (membersError) return res.status(400).json({ error: membersError });
+
+    const combo = await createCombo({
+      name,
+      models,
+      kind: kind || null,
+      strategy: normalizeComboStrategy(body.strategy) || "priority",
+      stepCount: body.stepCount === undefined ? 1 : Number(body.stepCount),
+    });
 
     return res.status(201).json(combo);
   } catch (error) {

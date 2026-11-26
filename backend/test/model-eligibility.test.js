@@ -10,7 +10,14 @@ import {
   getTestStatus,
   isWorkingModel,
   matchesStatusFilter,
+  classifyModelCategory as classifyFrontendCategory,
+  isSelectable,
 } from "../../frontend/src/shared/utils/modelEligibility.js";
+
+import {
+  classifyModelCategory as classifyBackendCategory,
+  partitionComboModels,
+} from "../src/lib/models/eligibility.js";
 
 import {
   normalizeModels,
@@ -47,10 +54,50 @@ describe("modelEligibility", () => {
   it("status filter matrix", () => {
     assert.equal(matchesStatusFilter({ testStatus: "ok", hidden: false, blocked: false }, "working"), true);
     assert.equal(matchesStatusFilter({ testStatus: "ok", hidden: true, blocked: false }, "working"), false);
-    assert.equal(matchesStatusFilter({ testStatus: "error", hidden: true, blocked: true }, "error"), true);
-    assert.equal(matchesStatusFilter({ testStatus: "ok", hidden: true, blocked: false }, "hidden"), true);
+    assert.equal(matchesStatusFilter({ testStatus: "error", hidden: true, blocked: true }, "error"), false);
+    assert.equal(matchesStatusFilter({ testStatus: "ok", hidden: true, disabled: false }, "hidden"), true);
+    assert.equal(matchesStatusFilter({ testStatus: "ok", hidden: true, disabled: true }, "hidden"), false);
+    assert.equal(matchesStatusFilter({ testStatus: "ok", hidden: false, disabled: true }, "all"), false);
     assert.equal(matchesStatusFilter({ testStatus: "untested", hidden: true, blocked: true }, "disabled"), true);
     assert.equal(matchesStatusFilter({ testStatus: "untested", hidden: false, blocked: false }, "all"), true);
+    assert.equal(isSelectable({ hidden: false, disabled: true, blocked: false }), false);
+  });
+
+  it("keeps backend and frontend category classifiers in sync", () => {
+    const cases = [
+      [{ id: "en-US-AriaNeural", type: "llm" }, { id: "google-tts", name: "Google TTS", serviceKinds: ["tts"] }, "tts"],
+      [{ id: "nova-3" }, { id: "deepgram", serviceKinds: ["stt", "tts"], sttConfig: { models: [{ id: "nova-3" }] } }, "stt"],
+      [{ id: "whisper-large-v3" }, {}, "stt"],
+      [{ id: "flux-2-pro" }, {}, "image"],
+      [{ id: "bge-small-en-v1.5" }, {}, "embedding"],
+      [{ id: "sora-2" }, {}, "video"],
+      [{ id: "sonar-pro" }, {}, "search"],
+      [{ id: "endpoint" }, { mediaType: "Web Fetch & Search" }, "search"],
+      [{ id: "gpt-4.1" }, {}, "chat"],
+    ];
+    for (const [model, provider, expected] of cases) {
+      assert.equal(classifyFrontendCategory(model, provider), expected);
+      assert.equal(classifyBackendCategory(model, provider), expected);
+    }
+  });
+
+  it("excludes disabled and blocked models from combo execution candidates", () => {
+    const { eligible, blocked } = partitionComboModels(
+      ["oc/available", "oc/disabled", "oc/blocked"],
+      { oc: ["blocked"] },
+      { oc: ["disabled"] }
+    );
+    assert.deepEqual(eligible, ["oc/available"]);
+    assert.deepEqual(blocked, ["oc/disabled", "oc/blocked"]);
+
+    const providerCombo = partitionComboModels(
+      ["brave"],
+      {},
+      { brave: ["search"] },
+      (provider) => `${provider}/search`
+    );
+    assert.deepEqual(providerCombo.eligible, []);
+    assert.deepEqual(providerCombo.blocked, ["brave"]);
   });
 });
 

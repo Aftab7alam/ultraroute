@@ -10,6 +10,7 @@ import { errorResponse, unavailableResponse } from "open-sse/utils/error.js";
 import { HTTP_STATUS } from "open-sse/config/runtimeConfig.js";
 import { AI_PROVIDERS } from "../../shared/constants/providers.js";
 import { handleComboChat } from "open-sse/services/combo.js";
+import { getEligibleComboModels } from "../../lib/models/eligibility.js";
 import * as log from "../utils/logger.js";
 
 // Derived from providers.js: any TTS provider not noAuth requires stored credentials
@@ -45,13 +46,25 @@ export async function handleTts(request) {
   // Combo expansion: model may be a combo name → run fallback/round-robin across models
   const comboModels = await getComboModels(modelStr);
   if (comboModels) {
+    let eligibleModels;
+    try {
+      const { eligible, blocked } = await getEligibleComboModels(comboModels);
+      eligibleModels = eligible;
+      if (blocked.length) log.warn("TTS", `"${modelStr}" skipping disabled models: ${blocked.join(", ")}`);
+    } catch (error) {
+      log.error("TTS", `Could not verify disabled models for "${modelStr}"`, { error: error?.message || String(error) });
+      return errorResponse(HTTP_STATUS.SERVICE_UNAVAILABLE, "Could not verify disabled models for this combo. Please retry.");
+    }
+    if (eligibleModels.length === 0) {
+      return errorResponse(HTTP_STATUS.FORBIDDEN, `Combo "${modelStr}" is unavailable: all ${comboModels.length} model(s) are disabled. Re-enable a model on the Models page.`);
+    }
     const comboStrategies = settings.comboStrategies || {};
     const comboStrategy = comboStrategies[modelStr]?.fallbackStrategy || settings.comboStrategy || "fallback";
     const comboStickyLimit = settings.comboStickyRoundRobinLimit;
-    log.info("TTS", `Combo "${modelStr}" with ${comboModels.length} models (strategy: ${comboStrategy}, sticky: ${comboStickyLimit})`);
+    log.info("TTS", `Combo "${modelStr}" with ${eligibleModels.length} models (strategy: ${comboStrategy}, sticky: ${comboStickyLimit})`);
     return handleComboChat({
       body,
-      models: comboModels,
+      models: eligibleModels,
       handleSingleModel: (b, m) => handleSingleModelTts(b, m, responseFormat, language),
       log,
       comboName: modelStr,

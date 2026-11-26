@@ -2,12 +2,96 @@
 // Single source of truth for Models page, Playground, Combos/ModelSelectModal.
 // Mirrors the server rules in backend/src/lib/models/eligibility.js:
 //
-// - hidden  (/api/models/disabled, keyed {aliasOrId: [modelId]}):
-//   removed from normal lists, requests still allowed.
+// - hidden  (local Models-page preference): hidden from the normal view.
+// - disabled (/api/models/disabled, keyed {aliasOrId: [modelId]}):
+//   excluded from model selectors and combo execution.
 // - blocked (/api/models/blocks, keyed {aliasOrId: [modelId]}):
 //   removed from normal lists AND rejected at request time (HTTP 403).
 // - test status (/api/models/test-results, keyed "alias/model"):
 //   "ok" (passed) | "error" (failed/timeout) | "untested" (no record).
+
+const MODEL_CATEGORY_ALIASES = {
+  chat: "chat",
+  llm: "chat",
+  image: "image",
+  text2img: "image",
+  texttoimage: "image",
+  tts: "tts",
+  texttospeech: "tts",
+  stt: "stt",
+  asr: "stt",
+  speechtotext: "stt",
+  embedding: "embedding",
+  embeddings: "embedding",
+  video: "video",
+  websearch: "search",
+  webfetch: "search",
+  webfetchsearch: "search",
+  search: "search",
+};
+
+function normalizeModelCategory(value) {
+  const key = String(value || "").replace(/[^a-z0-9]/gi, "").toLowerCase();
+  return MODEL_CATEGORY_ALIASES[key] || null;
+}
+
+export function classifyModelCategory(model, provider = {}) {
+  const providerCategory = normalizeModelCategory(
+    provider.mediaType || provider.mediaKind || provider.category
+  );
+  if (providerCategory) return providerCategory;
+
+  const modelId = String(model?.id || model?.model || "");
+  for (const [category, configKey] of [
+    ["tts", "ttsConfig"],
+    ["stt", "sttConfig"],
+    ["image", "imageConfig"],
+    ["embedding", "embeddingConfig"],
+    ["video", "videoConfig"],
+  ]) {
+    const configModels = provider[configKey]?.models;
+    if (Array.isArray(configModels) && configModels.some((entry) => entry?.id === modelId)) {
+      return category;
+    }
+  }
+
+  const serviceKinds = Array.isArray(provider.serviceKinds) ? provider.serviceKinds : [];
+  const mappedKinds = [...new Set(serviceKinds.map(normalizeModelCategory).filter((kind) => kind && kind !== "chat"))];
+  if (!serviceKinds.some((kind) => normalizeModelCategory(kind) === "chat") && mappedKinds.length === 1) {
+    return mappedKinds[0];
+  }
+
+  const providerText = [provider.id, provider.alias, provider.name].filter(Boolean).join(" ").toLowerCase();
+  if (/\b(?:google[-\s]?tts|edge[-\s]?tts|elevenlabs|aws[-\s]?polly|polly|local[-\s]?device|tortoise|coqui|playht|inworld[-\s]?tts)\b/.test(providerText)) {
+    return "tts";
+  }
+
+  const explicitModelCategory = normalizeModelCategory(
+    model?.mediaType || model?.category || model?.type || model?.kind || model?.kinds?.[0]
+  );
+  if (explicitModelCategory && explicitModelCategory !== "chat") return explicitModelCategory;
+
+  const metadataValues = [
+    model?.id,
+    model?.model,
+    model?.name,
+    model?.displayName,
+    model?.description,
+    ...(Array.isArray(model?.capabilities) ? model.capabilities : []),
+    ...(Array.isArray(model?.modalities) ? model.modalities : []),
+    ...(Array.isArray(model?.tags) ? model.tags : []),
+  ];
+  const metadata = metadataValues.filter(Boolean).join(" ").toLowerCase();
+
+  if (/\b(?:whisper|stt|asr|speech[-_\s]?to[-_\s]?text|transcription)\b/.test(metadata)) return "stt";
+  if (/\b(?:tts|text[-_\s]?to[-_\s]?speech|speech|voice[-_\s]?synthesis)\b/.test(metadata)) return "tts";
+  if (/\b(?:flux|dall-?e|imagen|stable[-_\s]?diffusion|sdxl|text[-_\s]?to[-_\s]?image|image[-_\s]?generation)\b/.test(metadata)) return "image";
+  if (/\b(?:embed|bge|e5|embedding|vector)\b/.test(metadata)) return "embedding";
+  if (/\b(?:sora|veo|kling|video|runway|seedance|hailuo)\b/.test(metadata)) return "video";
+  if (/\b(?:sonar|search|perplexity|web[-_\s]?(?:fetch|search))\b/.test(metadata)) return "search";
+
+  return "chat";
+}
 
 export function splitFullModel(fullModel) {
   const s = String(fullModel || "");
@@ -52,28 +136,26 @@ export function isWorkingModel(fullModel, testResults, blocksMap, hiddenMap) {
   return true;
 }
 
-// Status filter shared by the Models page. Combines with the existing
-// visibility filter via AND — except "disabled", which shows all blocked
-// models even if they are also hidden.
-// Shared working definition (same as GET /api/models/working):
-// working = latest test passed AND NOT hidden AND NOT blocked.
-export function matchesStatusFilter({ testStatus, hidden, blocked }, statusFilter) {
+// Disabled/blocked models are only returned by the explicit Disabled filter.
+// The Models page additionally applies its local hidden preference.
+export function matchesStatusFilter({ testStatus, hidden, disabled, blocked }, statusFilter) {
+  const unavailable = !!disabled || !!blocked;
   switch (statusFilter) {
     case "working":
-      return testStatus === "ok" && !hidden && !blocked;
+      return testStatus === "ok" && !hidden && !unavailable;
     case "error":
-      return testStatus === "error";
+      return testStatus === "error" && !unavailable;
     case "hidden":
-      return hidden;
+      return !!hidden && !unavailable;
     case "disabled":
-      return blocked;
+      return unavailable;
     default:
-      return true;
+      return !unavailable;
   }
 }
 
 // Eligibility for selection lists (Playground, Combos, ModelSelectModal):
-// hidden and blocked models are excluded from normal selection.
-export function isSelectable({ hidden, blocked }) {
-  return !hidden && !blocked;
+// locally hidden, disabled, and blocked models are excluded.
+export function isSelectable({ hidden, disabled, blocked }) {
+  return !hidden && !disabled && !blocked;
 }

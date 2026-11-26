@@ -12,7 +12,7 @@ const DEFAULT_SETTINGS = {
   tailscaleUrl: "",
   stickyRoundRobinLimit: 3,
   providerStrategies: {},
-  comboStrategy: "fallback",
+  comboStrategy: "priority",
   comboStickyRoundRobinLimit: 1,
   comboStrategies: {},
   requireLogin: true,

@@ -18,7 +18,7 @@ function formatElapsed(ms) {
 //   testResults: { [modelId]: "ok" | "error" } — for retry-failed
 //   onResult(modelId, status): called per model ("testing" | "ok" | "error")
 //   onBatchActiveChange(active): called when a batch starts/finishes
-export default function ModelBatchTest({ models, disabled, testResults, onResult, onBatchActiveChange, onBatchEnd, scopeLocked }) {
+export default function ModelBatchTest({ models, disabled, disabledReason, testResults, onResult, onBatchActiveChange, onBatchEnd, scopeLocked }) {
   const [scope, setScope] = useState("all");
   const [timeoutMs, setTimeoutMs] = useState(15000);
   const [concurrency, setConcurrency] = useState(4);
@@ -293,7 +293,7 @@ export default function ModelBatchTest({ models, disabled, testResults, onResult
       )}
 
       {batchError && <p className="mt-2 text-xs text-red-500 break-words">{batchError}</p>}
-      {disabled && <p className="mt-2 text-[11px] text-text-muted">Add a connection for this provider to enable testing.</p>}
+      {disabled && <p className="mt-2 text-[11px] text-text-muted">{disabledReason || "Add a connection for this provider to enable testing."}</p>}
     </div>
   );
 }
@@ -306,6 +306,7 @@ ModelBatchTest.propTypes = {
     isFree: PropTypes.bool,
   })).isRequired,
   disabled: PropTypes.bool,
+  disabledReason: PropTypes.string,
   testResults: PropTypes.object,
   onResult: PropTypes.func.isRequired,
   onBatchActiveChange: PropTypes.func,

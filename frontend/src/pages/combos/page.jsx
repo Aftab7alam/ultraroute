@@ -4,13 +4,24 @@ import { DndContext, closestCenter, KeyboardSensor, PointerSensor, useSensor, us
 import { arrayMove, SortableContext, sortableKeyboardCoordinates, useSortable, verticalListSortingStrategy } from "@dnd-kit/sortable";
 import { CSS } from "@dnd-kit/utilities";
 import { restrictToVerticalAxis, restrictToParentElement } from "@dnd-kit/modifiers";
-import { Card, Button, Modal, Input, CardSkeleton, ModelSelectModal, Toggle, ConfirmModal } from "@/shared/components";
+import { Card, Button, Modal, Input, CardSkeleton, ModelSelectModal, ConfirmModal } from "@/shared/components";
 import { useCopyToClipboard } from "@/shared/hooks/useCopyToClipboard";
 import { isOpenAICompatibleProvider, isAnthropicCompatibleProvider } from "@/shared/constants/providers";
-import { splitFullModel, isModelBlocked } from "@/shared/utils/modelEligibility";
+import { splitFullModel, isModelBlocked, isModelHidden } from "@/shared/utils/modelEligibility";
+import { invalidateCache } from "@/shared/utils/cachedJson";
 
 // Validate combo name: only a-z, A-Z, 0-9, -, _
 const VALID_NAME_REGEX = /^[a-zA-Z0-9_.\-]+$/;
+const COMBO_STRATEGIES = [
+  ["priority", "Priority", "Try targets in order; fall back after failure."],
+  ["fill-first", "Fill First", "Stay on the first healthy target until it fails."],
+  ["round-robin", "Round Robin", "Rotate evenly across healthy targets."],
+  ["least-used", "Least Used", "Prefer the target with the fewest attempts."],
+  ["lkgp", "Last Good", "Try the last successful target first."],
+  ["fastest", "Fastest", "Prefer the lowest measured latency."],
+  ["free-first", "Free First", "Prefer free, then lower-cost targets."],
+  ["random", "Random", "Shuffle healthy targets for each request."],
+];
 
 export default function CombosPage() {
   const [combos, setCombos] = useState([]);
@@ -20,12 +31,13 @@ export default function CombosPage() {
   const [activeProviders, setActiveProviders] = useState([]);
   const [comboStrategies, setComboStrategies] = useState({});
   const [blocksMap, setBlocksMap] = useState({});
+  const [disabledMap, setDisabledMap] = useState({});
   const [confirmState, setConfirmState] = useState(null);
   const { copied, copy } = useCopyToClipboard();
 
   const blockedInCombo = (models) => (models || []).filter((m) => {
     const { alias, id } = splitFullModel(m);
-    return isModelBlocked(alias, alias, id, blocksMap);
+    return isModelBlocked(alias, alias, id, blocksMap) || isModelHidden(alias, alias, id, disabledMap);
   });
 
   useEffect(() => {
@@ -34,11 +46,12 @@ export default function CombosPage() {
 
   const fetchData = async () => {
     try {
-      const [combosRes, providersRes, settingsRes, blocksRes] = await Promise.all([
+      const [combosRes, providersRes, settingsRes, blocksRes, disabledRes] = await Promise.all([
         fetch("/api/combos"),
         fetch("/api/providers"),
         fetch("/api/settings"),
         fetch("/api/models/blocks", { cache: "no-store" }).catch(() => null),
+        fetch("/api/models/disabled", { cache: "no-store" }).catch(() => null),
       ]);
       const combosData = await combosRes.json();
       const providersData = await providersRes.json();
@@ -47,6 +60,7 @@ export default function CombosPage() {
       // Only LLM combos here — webSearch/webFetch combos belong to media-providers/web
       if (combosRes.ok) setCombos((combosData.combos || []).filter(c => !c.kind));
       if (blocksRes?.ok) setBlocksMap((await blocksRes.json().catch(() => ({}))).blocked || {});
+      if (disabledRes?.ok) setDisabledMap((await disabledRes.json().catch(() => ({}))).disabled || {});
       if (providersRes.ok) {
         setActiveProviders(providersData.connections || []);
       }
@@ -66,6 +80,7 @@ export default function CombosPage() {
         body: JSON.stringify(data),
       });
       if (res.ok) {
+        invalidateCache("/api/combos");
         await fetchData();
         setShowCreateModal(false);
       } else {
@@ -85,6 +100,7 @@ export default function CombosPage() {
         body: JSON.stringify(data),
       });
       if (res.ok) {
+        invalidateCache("/api/combos");
         await fetchData();
         setEditingCombo(null);
       } else {
@@ -105,6 +121,7 @@ export default function CombosPage() {
         try {
           const res = await fetch(`/api/combos/${id}`, { method: "DELETE" });
           if (res.ok) {
+            invalidateCache("/api/combos");
             setCombos(combos.filter(c => c.id !== id));
           }
         } catch (error) {
@@ -112,27 +129,6 @@ export default function CombosPage() {
         }
       }
     });
-  };
-
-  const handleToggleRoundRobin = async (comboName, enabled) => {
-    try {
-      const updated = { ...comboStrategies };
-      if (enabled) {
-        updated[comboName] = { fallbackStrategy: "round-robin" };
-      } else {
-        delete updated[comboName];
-      }
-      
-      await fetch("/api/settings", {
-        method: "PATCH",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ comboStrategies: updated }),
-      });
-      
-      setComboStrategies(updated);
-    } catch (error) {
-      console.log("Error updating combo strategy:", error);
-    }
   };
 
   if (loading) {
@@ -184,8 +180,7 @@ export default function CombosPage() {
               onEdit={() => setEditingCombo(combo)}
               onDelete={() => handleDelete(combo.id)}
               blockedModels={blockedInCombo(combo.models)}
-              roundRobinEnabled={comboStrategies[combo.name]?.fallbackStrategy === "round-robin"}
-              onToggleRoundRobin={(enabled) => handleToggleRoundRobin(combo.name, enabled)}
+              strategy={combo.strategy || (comboStrategies[combo.name]?.fallbackStrategy === "round-robin" ? "round-robin" : "priority")}
             />
           ))}
         </div>
@@ -204,7 +199,11 @@ export default function CombosPage() {
       <ComboFormModal
         key={editingCombo?.id || "new"}
         isOpen={!!editingCombo}
-        combo={editingCombo}
+        combo={editingCombo ? {
+          ...editingCombo,
+          strategy: editingCombo.strategy
+            || (comboStrategies[editingCombo.name]?.fallbackStrategy === "round-robin" ? "round-robin" : "priority"),
+        } : null}
         onClose={() => setEditingCombo(null)}
         onSave={(data) => handleUpdate(editingCombo.id, data)}
         activeProviders={activeProviders}
@@ -223,8 +222,9 @@ export default function CombosPage() {
   );
 }
 
-function ComboCard({ combo, copied, onCopy, onEdit, onDelete, blockedModels = [], roundRobinEnabled, onToggleRoundRobin }) {
+function ComboCard({ combo, copied, onCopy, onEdit, onDelete, blockedModels = [], strategy = "priority" }) {
   const allBlocked = combo.models.length > 0 && blockedModels.length >= combo.models.length;
+  const strategyLabel = COMBO_STRATEGIES.find(([value]) => value === strategy)?.[1] || "Priority";
   return (
     <Card padding="sm" className="group">
       <div className="flex min-w-0 flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
@@ -265,15 +265,9 @@ function ComboCard({ combo, copied, onCopy, onEdit, onDelete, blockedModels = []
 
         {/* Actions */}
         <div className="flex w-full flex-col gap-2 sm:w-auto sm:flex-row sm:items-center sm:gap-3 sm:shrink-0">
-          {/* Round Robin Toggle — always visible */}
-          <div className="flex items-center justify-between gap-1.5 rounded-lg bg-black/[0.02] px-2 py-1.5 dark:bg-white/[0.02] sm:justify-start sm:bg-transparent sm:px-0 sm:py-0 sm:dark:bg-transparent">
-            <span className="text-xs text-text-muted font-medium">Round Robin</span>
-            <Toggle
-              size="sm"
-              checked={roundRobinEnabled}
-              onChange={onToggleRoundRobin}
-            />
-          </div>
+          <span className="rounded-full bg-primary/10 px-2.5 py-1 text-[10px] font-medium text-primary" title="Routing strategy">
+            {strategyLabel}
+          </span>
 
           <div className="grid grid-cols-3 gap-1 sm:flex">
             <button
@@ -309,7 +303,7 @@ function ComboCard({ combo, copied, onCopy, onEdit, onDelete, blockedModels = []
   );
 }
 
-function ModelItem({ id, index, model, isFirst, isLast, onEdit, onMoveUp, onMoveDown, onRemove }) {
+function ModelItem({ id, index, model, health = {}, isFirst, isLast, onEdit, onMoveUp, onMoveDown, onRemove }) {
   const { attributes, listeners, setNodeRef, transform, isDragging } = useSortable({ id });
   const style = {
     transform: CSS.Transform.toString(transform),
@@ -330,6 +324,17 @@ function ModelItem({ id, index, model, isFirst, isLast, onEdit, onMoveUp, onMove
     if (e.key === "Enter") commit();
     if (e.key === "Escape") { setDraft(model); setEditing(false); }
   };
+  const status = health.status || "untested";
+  const statusLabel = status === "cooldown"
+    ? `Cooldown · ${Math.max(1, Math.ceil((health.cooldownMs || 0) / 1000))}s`
+    : status === "working"
+      ? `Working${Number.isFinite(Number(health.latencyMs)) ? ` · ${health.latencyMs}ms` : ""}`
+      : status === "error" ? "Error" : "Untested";
+  const dotClass = status === "cooldown"
+    ? "bg-amber-400"
+    : status === "working"
+      ? "bg-emerald-500"
+      : status === "error" ? "bg-red-500" : "bg-gray-400";
 
   return (
     <div
@@ -375,6 +380,11 @@ function ModelItem({ id, index, model, isFirst, isLast, onEdit, onMoveUp, onMove
         </div>
       )}
 
+      <span className="inline-flex shrink-0 items-center gap-1 text-[10px] text-text-muted" title={statusLabel}>
+        <span className={`size-1.5 rounded-full ${dotClass}`} />
+        <span className="hidden sm:inline">{statusLabel}</span>
+      </span>
+
       {/* Priority arrows */}
       <div className="flex shrink-0 items-center gap-0.5">
         <button
@@ -411,10 +421,13 @@ function ComboFormModal({ isOpen, combo, onClose, onSave, activeProviders, kindF
   // Initialize state with combo values - key prop on parent handles reset on remount
   const [name, setName] = useState(combo?.name || "");
   const [models, setModels] = useState(combo?.models || []);
+  const [strategy, setStrategy] = useState(combo?.strategy || "priority");
+  const [stepCount, setStepCount] = useState(Math.max(1, Number(combo?.stepCount) || 1));
   const [showModelSelect, setShowModelSelect] = useState(false);
   const [saving, setSaving] = useState(false);
   const [nameError, setNameError] = useState("");
   const [modelAliases, setModelAliases] = useState({});
+  const [targetHealth, setTargetHealth] = useState({});
 
   const sensors = useSensors(
     useSensor(PointerSensor, { activationConstraint: { distance: 5 } }),
@@ -450,6 +463,27 @@ function ComboFormModal({ isOpen, combo, onClose, onSave, activeProviders, kindF
     if (isOpen) fetchModalData();
   }, [isOpen]);
 
+  useEffect(() => {
+    if (!isOpen) return undefined;
+    let active = true;
+    const fetchHealth = async () => {
+      try {
+        const response = await fetch("/api/combos/health", { cache: "no-store" });
+        if (!response.ok) throw new Error(`Failed to fetch combo health: ${response.status}`);
+        const data = await response.json();
+        if (active) setTargetHealth(data.targets || {});
+      } catch (error) {
+        console.error("Error fetching combo health:", error);
+      }
+    };
+    fetchHealth();
+    const timer = setInterval(fetchHealth, 5000);
+    return () => {
+      active = false;
+      clearInterval(timer);
+    };
+  }, [isOpen]);
+
   const validateName = (value) => {
     if (!value.trim()) {
       setNameError("Name is required");
@@ -471,13 +505,19 @@ function ComboFormModal({ isOpen, combo, onClose, onSave, activeProviders, kindF
   };
 
   const handleAddModel = (model) => {
-    if (!models.includes(model.value)) {
-      setModels([...models, model.value]);
-    }
+    setModels((previous) => previous.includes(model.value) ? previous : [...previous, model.value]);
+  };
+
+  const handleAddModels = (items) => {
+    setModels((previous) => {
+      const next = new Set(previous);
+      items.forEach((item) => next.add(item.value));
+      return [...next];
+    });
   };
 
   const handleDeselectModel = (model) => {
-    setModels(models.filter((m) => m !== model.value));
+    setModels((previous) => previous.filter((m) => m !== model.value));
   };
 
   const handleRemoveModel = (index) => {
@@ -501,7 +541,7 @@ function ComboFormModal({ isOpen, combo, onClose, onSave, activeProviders, kindF
   const handleSave = async () => {
     if (!validateName(name)) return;
     setSaving(true);
-    await onSave({ name: name.trim(), models });
+    await onSave({ name: name.trim(), models, strategy, stepCount });
     setSaving(false);
   };
 
@@ -529,6 +569,32 @@ function ComboFormModal({ isOpen, combo, onClose, onSave, activeProviders, kindF
             </p>
           </div>
 
+          <div>
+            <label className="mb-1 block text-sm font-medium">Routing Strategy</label>
+            <select
+              value={strategy}
+              onChange={(event) => setStrategy(event.target.value)}
+              className="w-full rounded-lg border border-border bg-surface px-3 py-2 text-sm text-text-main"
+            >
+              {COMBO_STRATEGIES.map(([value, label, description]) => (
+                <option key={value} value={value}>{label} — {description}</option>
+              ))}
+            </select>
+            {strategy === "round-robin" && (
+              <label className="mt-2 flex items-center gap-2 text-xs text-text-muted">
+                Requests per target
+                <input
+                  type="number"
+                  min="1"
+                  max="100"
+                  value={stepCount}
+                  onChange={(event) => setStepCount(Math.min(100, Math.max(1, Number(event.target.value) || 1)))}
+                  className="w-20 rounded border border-border bg-surface px-2 py-1 text-text-main"
+                />
+              </label>
+            )}
+          </div>
+
           {/* Models */}
           <div>
             <label className="text-sm font-medium mb-1.5 block">Models</label>
@@ -548,6 +614,7 @@ function ComboFormModal({ isOpen, combo, onClose, onSave, activeProviders, kindF
                       id={uid}
                       index={index}
                       model={model}
+                      health={targetHealth[model]}
                       isFirst={index === 0}
                       isLast={index === modelItems.length - 1}
                       onEdit={(newVal) => {
@@ -604,6 +671,9 @@ function ComboFormModal({ isOpen, combo, onClose, onSave, activeProviders, kindF
         kindFilter={kindFilter}
         addedModelValues={models}
         closeOnSelect={false}
+        comboPicker
+        currentComboName={combo?.name || ""}
+        onSelectMany={handleAddModels}
       />
     </>
   );

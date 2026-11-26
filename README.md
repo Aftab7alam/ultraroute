@@ -78,7 +78,7 @@ Key variables (`backend/.env.example` documents all):
 | `AUTH_COOKIE_SECURE` | no | `false` | `true` only when serving HTTPS directly |
 | `REQUIRE_API_KEY` | no | `false` | Require API key for `/v1` traffic |
 
-> Note: plain `npm run dev` does **not** read `backend/.env` (no dotenv loader) and falls back to `~/.9router-v3`. `./start.sh` and Docker export it explicitly so local, container, and production behavior match.
+The backend automatically reads `backend/.env` first, then the project-root `.env`, for direct `npm run dev`, `npm run backend`, `npm start`, and source launches through the existing `tsx` loader, as well as the startup scripts and Docker. Existing shell, platform, and container environment variables take precedence. `DATA_DIR` defaults to `~/.9router-v3` for local development and `/data` in Docker.
 
 ## Running without a startup script
 
@@ -96,7 +96,9 @@ npm run frontend    # http://localhost:5177
 
 Production-mode local run: `npm run build && npm start` (serves API + built dashboard on `PORT`).
 
-Windows (PowerShell/CMD): same commands work with Node.js installed; or run `start.bat` for the guided version.
+To launch the TypeScript source directly, run `node --import tsx src/server.ts` from `backend/`. Bare `node src/server.ts` does not resolve the source tree's `.js` import specifiers to TypeScript files.
+
+Windows (PowerShell/CMD): same commands work with Node.js installed; or run `start.bat` for the guided version. The launcher loads `backend/.env` and replaces any remaining generated-secret placeholders before starting.
 
 ## Running with the startup script
 

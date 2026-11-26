@@ -14,6 +14,7 @@ import { updateProviderCredentials, checkAndRefreshToken } from "../services/tok
 import { handleComboChat } from "open-sse/services/combo.js";
 import { saveUsageStats, buildRequestDetail } from "open-sse/handlers/chatCore/requestDetail.js";
 import { saveRequestDetail } from "../../lib/usageDb.js";
+import { getEligibleComboModels } from "../../lib/models/eligibility.js";
 import * as log from "../utils/logger.js";
 
 // Providers that don't require credentials (noAuth)
@@ -58,13 +59,25 @@ export async function handleImageGeneration(request) {
   // Combo expansion: model may be a combo name → run fallback/round-robin across models
   const comboModels = await getComboModels(modelStr);
   if (comboModels) {
+    let eligibleModels;
+    try {
+      const { eligible, blocked } = await getEligibleComboModels(comboModels);
+      eligibleModels = eligible;
+      if (blocked.length) log.warn("IMAGE", `"${modelStr}" skipping disabled models: ${blocked.join(", ")}`);
+    } catch (error) {
+      log.error("IMAGE", `Could not verify disabled models for "${modelStr}"`, { error: error?.message || String(error) });
+      return errorResponse(HTTP_STATUS.SERVICE_UNAVAILABLE, "Could not verify disabled models for this combo. Please retry.");
+    }
+    if (eligibleModels.length === 0) {
+      return errorResponse(HTTP_STATUS.FORBIDDEN, `Combo "${modelStr}" is unavailable: all ${comboModels.length} model(s) are disabled. Re-enable a model on the Models page.`);
+    }
     const comboStrategies = settings.comboStrategies || {};
     const comboStrategy = comboStrategies[modelStr]?.fallbackStrategy || settings.comboStrategy || "fallback";
     const comboStickyLimit = settings.comboStickyRoundRobinLimit;
-    log.info("IMAGE", `Combo "${modelStr}" with ${comboModels.length} models (strategy: ${comboStrategy}, sticky: ${comboStickyLimit})`);
+    log.info("IMAGE", `Combo "${modelStr}" with ${eligibleModels.length} models (strategy: ${comboStrategy}, sticky: ${comboStickyLimit})`);
     return handleComboChat({
       body,
-      models: comboModels,
+      models: eligibleModels,
       handleSingleModel: (b, m) => handleSingleModelImage(b, m, { wantsStream, binaryOutput, preferredConnectionId, apiKey }),
       log,
       comboName: modelStr,

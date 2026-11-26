@@ -6,13 +6,14 @@ import {
 } from "../services/auth.js";
 import { authorizeClientRequest } from "../services/clientAccess.js";
 import { getSettings, getCombos } from "../../lib/localDb.js";
-import { AI_PROVIDERS, resolveProviderId } from "../../shared/constants/providers.js";
+import { AI_PROVIDERS, getProviderAlias, resolveProviderId } from "../../shared/constants/providers.js";
 import { handleFetchCore } from "open-sse/handlers/fetch/index.js";
 import { errorResponse, unavailableResponse } from "open-sse/utils/error.js";
 import { HTTP_STATUS } from "open-sse/config/runtimeConfig.js";
 import * as log from "../utils/logger.js";
 import { updateProviderCredentials, checkAndRefreshToken } from "../services/tokenRefresh.js";
 import { handleComboChat, getComboModelsFromData } from "open-sse/services/combo.js";
+import { getEligibleComboModels } from "../../lib/models/eligibility.js";
 
 /**
  * Handle web fetch (URL extraction) request for the SSE/Next.js server.
@@ -77,13 +78,31 @@ export async function handleFetch(request) {
   const combos = await getCombos();
   const comboModels = getComboModelsFromData(providerInput, combos);
   if (comboModels) {
+    let eligibleModels;
+    try {
+      const { eligible, blocked } = await getEligibleComboModels(
+        comboModels,
+        (member) => {
+          const providerId = resolveProviderId(String(member).split("/")[0]);
+          return `${getProviderAlias(providerId) || providerId}/fetch`;
+        }
+      );
+      eligibleModels = eligible;
+      if (blocked.length) log.warn("FETCH", `"${providerInput}" skipping disabled providers: ${blocked.join(", ")}`);
+    } catch (error) {
+      log.error("FETCH", `Could not verify disabled providers for "${providerInput}"`, { error: error?.message || String(error) });
+      return errorResponse(HTTP_STATUS.SERVICE_UNAVAILABLE, "Could not verify disabled providers for this combo. Please retry.");
+    }
+    if (eligibleModels.length === 0) {
+      return errorResponse(HTTP_STATUS.FORBIDDEN, `Combo "${providerInput}" is unavailable: all ${comboModels.length} providers are disabled. Re-enable a provider on the Models page.`);
+    }
     const comboStrategies = settings.comboStrategies || {};
     const comboStrategy = comboStrategies[providerInput]?.fallbackStrategy || settings.comboStrategy || "fallback";
     const comboStickyLimit = settings.comboStickyRoundRobinLimit;
-    log.info("FETCH", `Combo "${providerInput}" with ${comboModels.length} providers (strategy: ${comboStrategy}, sticky: ${comboStickyLimit})`);
+    log.info("FETCH", `Combo "${providerInput}" with ${eligibleModels.length} providers (strategy: ${comboStrategy}, sticky: ${comboStickyLimit})`);
     return handleComboChat({
       body,
-      models: comboModels,
+      models: eligibleModels,
       handleSingleModel: (b, m) => handleSingleProviderFetch(b, m, request, apiKey, settings),
       log,
       comboName: providerInput,

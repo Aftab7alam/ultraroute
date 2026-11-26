@@ -9,6 +9,10 @@ function rowToCombo(row) {
     name: row.name,
     kind: row.kind,
     models: parseJson(row.models, []),
+    strategy: row.strategy || "priority",
+    stepCount: Number.isInteger(Number(row.stepCount)) && Number(row.stepCount) > 0
+      ? Number(row.stepCount)
+      : 1,
     createdAt: row.createdAt,
     updatedAt: row.updatedAt,
   };
@@ -40,12 +44,14 @@ export async function createCombo(data) {
     name: data.name,
     kind: data.kind || null,
     models: data.models || [],
+    strategy: data.strategy || "priority",
+    stepCount: data.stepCount ?? 1,
     createdAt: now,
     updatedAt: now,
   };
   await db.run(
-    `INSERT INTO combos(id, name, kind, models, createdAt, updatedAt) VALUES(?, ?, ?, ?, ?, ?)`,
-    [combo.id, combo.name, combo.kind, stringifyJson(combo.models), combo.createdAt, combo.updatedAt]
+    `INSERT INTO combos(id, name, kind, models, strategy, stepCount, createdAt, updatedAt) VALUES(?, ?, ?, ?, ?, ?, ?, ?)`,
+    [combo.id, combo.name, combo.kind, stringifyJson(combo.models), combo.strategy, combo.stepCount, combo.createdAt, combo.updatedAt]
   );
   return combo;
 }
@@ -58,8 +64,8 @@ export async function updateCombo(id, data) {
     if (!row) return;
     const merged = { ...rowToCombo(row), ...data, updatedAt: new Date().toISOString() };
     await db.run(
-      `UPDATE combos SET name = ?, kind = ?, models = ?, updatedAt = ? WHERE id = ?`,
-      [merged.name, merged.kind, stringifyJson(merged.models || []), merged.updatedAt, id]
+      `UPDATE combos SET name = ?, kind = ?, models = ?, strategy = ?, stepCount = ?, updatedAt = ? WHERE id = ?`,
+      [merged.name, merged.kind, stringifyJson(merged.models || []), merged.strategy || "priority", merged.stepCount ?? 1, merged.updatedAt, id]
     );
     result = merged;
   });

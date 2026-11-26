@@ -3,13 +3,33 @@ import { AI_PROVIDERS, getProviderAlias, getProviderByAlias } from "@/shared/con
 import { getModelsByProviderId } from "@/shared/constants/models";
 import { useCopyToClipboard } from "@/shared/hooks/useCopyToClipboard";
 import { ConfirmModal, Modal } from "@/shared/components";
-import { isModelBlocked, isModelHidden, matchesStatusFilter } from "@/shared/utils/modelEligibility";
+import { classifyModelCategory, isModelBlocked, isModelHidden, matchesStatusFilter } from "@/shared/utils/modelEligibility";
 import { modelPrimaryLabel, hasDistinctDisplayName } from "@/shared/utils/modelDisplay";
 import { cachedJson, invalidateCache } from "@/shared/utils/cachedJson";
 import ModelBatchTest from "../providers/components/ModelBatchTest";
 
 function kindOf(m) {
   return m.type || m.kinds?.[0] || "llm";
+}
+
+const MODEL_TYPE_FILTERS = [
+  ["chat", "Chat"],
+  ["all", "All Types"],
+  ["image", "Text to Image"],
+  ["tts", "Text To Speech"],
+  ["stt", "Speech To Text"],
+  ["embedding", "Embedding"],
+  ["video", "Video"],
+  ["search", "Web Fetch & Search"],
+];
+const TESTABLE_CATEGORIES = new Set(["chat", "image", "tts", "stt", "embedding"]);
+
+function categoryOf(model, providerId) {
+  return classifyModelCategory(model, AI_PROVIDERS[providerId] || getProviderByAlias(providerId) || {});
+}
+
+function testKindOfCategory(category) {
+  return category === "chat" ? "llm" : category;
 }
 
 // ── Compatibility modal: connections + cooldown locks for one model ──
@@ -82,6 +102,14 @@ export default function ModelsPage() {
   const [modelAliases, setModelAliases] = useState({});
   const [disabledMap, setDisabledMap] = useState({});
   const [blocksMap, setBlocksMap] = useState({});
+  const [hiddenMap, setHiddenMap] = useState(() => {
+    try {
+      const saved = JSON.parse(localStorage.getItem("ultraroute.models.hidden") || "{}");
+      return saved && typeof saved === "object" && !Array.isArray(saved) ? saved : {};
+    } catch {
+      return {};
+    }
+  });
   const [testResults, setTestResults] = useState({});
   const [testingIds, setTestingIds] = useState([]);
   const [singleTestingIds, setSingleTestingIds] = useState([]);
@@ -98,6 +126,7 @@ export default function ModelsPage() {
   const PAGE_SIZE = 100;
   const [visibility, setVisibility] = useState("all"); // all | visible | hidden
   const [statusFilter, setStatusFilter] = useState("all"); // all | working | error | hidden | disabled
+  const [modelTypeFilter, setModelTypeFilter] = useState("chat");
   const [price, setPrice] = useState("all"); // all | free | paid
   const [freeFirst, setFreeFirst] = useState(false);
   const [autoHideFailed, setAutoHideFailed] = useState(false);
@@ -111,6 +140,14 @@ export default function ModelsPage() {
     const t = setTimeout(() => setNotice(null), 4000);
     return () => clearTimeout(t);
   }, [notice]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem("ultraroute.models.hidden", JSON.stringify(hiddenMap));
+    } catch (error) {
+      console.error("Could not save hidden model preferences:", error);
+    }
+  }, [hiddenMap]);
 
   const providerIds = useMemo(() => Object.keys(AI_PROVIDERS || {}), []);
 
@@ -155,7 +192,7 @@ export default function ModelsPage() {
   }, [search]);
 
   // Reset to first page whenever the result set criteria change.
-  useEffect(() => { setPage(1); }, [providerFilter, visibility, statusFilter, price, freeFirst]);
+  useEffect(() => { setPage(1); }, [providerFilter, visibility, statusFilter, modelTypeFilter, price, freeFirst]);
 
   // Providers that need no credentials (opencode, local-device, the local TTS
   // engines, searxng...). They are usable with zero connections, so they must
@@ -181,7 +218,8 @@ export default function ModelsPage() {
       let builtIn = [];
       try { builtIn = getModelsByProviderId(providerId) || []; } catch { builtIn = []; }
       const alias = getProviderAlias(providerId);
-      const hiddenIds = new Set(disabledMap[alias] || []);
+      const hiddenIds = new Set(hiddenMap[alias] || []);
+      const disabledIds = new Set(disabledMap[alias] || []);
       for (const m of builtIn) {
         out.push({
           key: `${alias}/${m.id}`,
@@ -191,14 +229,17 @@ export default function ModelsPage() {
           fullModel: `${alias}/${m.id}`,
           name: m.name || "",
           kind: kindOf(m),
+          category: categoryOf(m, providerId),
           isFree: !!m.isFree,
           isCustom: false,
           hidden: hiddenIds.has(m.id),
+          disabled: disabledIds.has(m.id),
           hasConnection: connectedProviders.has(providerId),
         });
       }
     }
-    const hiddenByAlias = (a) => new Set(disabledMap[a] || []);
+    const hiddenByAlias = (a) => new Set(hiddenMap[a] || []);
+    const disabledByAlias = (a) => new Set(disabledMap[a] || []);
 
     // Static (built-in) model ids per storage alias, used to dedupe the
     // synced and alias-derived sources against the built-in catalog.
@@ -237,9 +278,11 @@ export default function ModelsPage() {
         fullModel,
         name: m.name || m.id,
         kind: kindOf(m),
+        category: categoryOf(m, providerId),
         isFree: !!m.isFree,
         isCustom: true,
         hidden: hiddenByAlias(storageAlias).has(m.id),
+        disabled: disabledByAlias(storageAlias).has(m.id),
         hasConnection: provider ? connectedProviders.has(providerId) : true,
       });
     }
@@ -257,9 +300,11 @@ export default function ModelsPage() {
         fullModel: `${m.providerAlias}/${m.id}`,
         name: m.name || "",
         kind: m.type || "llm",
+        category: categoryOf(m, m.providerAlias),
         isFree: false,
         isCustom: true,
         hidden: hiddenByAlias(m.providerAlias).has(m.id),
+        disabled: disabledByAlias(m.providerAlias).has(m.id),
         hasConnection: true,
       });
     }
@@ -300,9 +345,11 @@ export default function ModelsPage() {
         fullModel,
         name: aliasKey,
         kind: "llm",
+        category: categoryOf({ id: modelId }, providerId),
         isFree: /free/i.test(modelId),
         isCustom: true,
         hidden: hiddenByAlias(storageAlias).has(modelId),
+        disabled: disabledByAlias(storageAlias).has(modelId),
         hasConnection: provider ? connectedProviders.has(providerId) : true,
       });
     }
@@ -311,26 +358,27 @@ export default function ModelsPage() {
       if (!seenKeys.has(e.key)) { seenKeys.add(e.key); out.push(e); }
     }
     return out;
-  }, [providerIds, providerFilter, connectedProviders, customModels, syncedModels, disabledMap, modelAliases]);
+  }, [providerIds, providerFilter, connectedProviders, customModels, syncedModels, hiddenMap, disabledMap, modelAliases]);
 
-  const filtered = useMemo(() => {
+  const filteredByStatus = useMemo(() => {
     const q = debouncedSearch.trim().toLowerCase();
     let list = allEntries.map((e) => {
       const ts = testResults[e.key];
       return {
         ...e,
-        disabled: isModelBlocked(e.providerId, e.providerAlias, e.id, blocksMap),
+        disabled: e.disabled
+          || isModelHidden(e.providerId, e.providerAlias, e.id, disabledMap)
+          || isModelBlocked(e.providerId, e.providerAlias, e.id, blocksMap),
         testStatus: ts === "ok" ? "ok" : ts === "error" ? "error" : "untested",
       };
     }).filter((e) => {
       if (statusFilter === "disabled") {
-        // Disabled filter shows blocked models even when they are also hidden.
         if (!e.disabled) return false;
       } else {
         if (visibility === "visible" && e.hidden) return false;
         if (visibility === "hidden" && !e.hidden) return false;
       }
-      if (!matchesStatusFilter({ testStatus: e.testStatus, hidden: e.hidden, blocked: e.disabled }, statusFilter)) return false;
+      if (!matchesStatusFilter({ testStatus: e.testStatus, hidden: e.hidden, disabled: e.disabled }, statusFilter)) return false;
       if (price === "free" && !e.isFree) return false;
       if (price === "paid" && e.isFree) return false;
       if (q && !`${e.fullModel} ${e.name}`.toLowerCase().includes(q)) return false;
@@ -338,13 +386,28 @@ export default function ModelsPage() {
     });
     if (freeFirst) list = [...list].sort((a, b) => Number(b.isFree) - Number(a.isFree));
     return list;
-  }, [allEntries, debouncedSearch, visibility, statusFilter, price, freeFirst, blocksMap, testResults]);
+  }, [allEntries, debouncedSearch, visibility, statusFilter, price, freeFirst, disabledMap, blocksMap, testResults]);
+
+  const modelTypeCounts = useMemo(() => {
+    const counts = Object.fromEntries(MODEL_TYPE_FILTERS.map(([type]) => [type, 0]));
+    for (const entry of filteredByStatus) {
+      counts[entry.category] = (counts[entry.category] || 0) + 1;
+    }
+    counts.all = filteredByStatus.length;
+    return counts;
+  }, [filteredByStatus]);
+  const filtered = useMemo(
+    () => modelTypeFilter === "all" ? filteredByStatus : filteredByStatus.filter((entry) => entry.category === modelTypeFilter),
+    [filteredByStatus, modelTypeFilter]
+  );
 
   const pageCount = Math.max(1, Math.ceil(filtered.length / PAGE_SIZE));
   const safePage = Math.min(page, pageCount);
   const paged = useMemo(() => filtered.slice((safePage - 1) * PAGE_SIZE, safePage * PAGE_SIZE), [filtered, safePage]);
 
-  const visibleCount = allEntries.filter((e) => !e.hidden).length;
+  const visibleCount = allEntries.filter((e) => !e.hidden && !e.disabled
+    && !isModelHidden(e.providerId, e.providerAlias, e.id, disabledMap)
+    && !isModelBlocked(e.providerId, e.providerAlias, e.id, blocksMap)).length;
 
   const handleBatchResult = useCallback((fullModel, status) => {
     if (status === "testing") {
@@ -355,41 +418,30 @@ export default function ModelsPage() {
     setTestResults((prev) => ({ ...prev, [fullModel]: status }));
   }, []);
 
-  const setHidden = useCallback(async (entry, hide) => {
-    try {
-      if (hide) {
-        await fetch("/api/models/disabled", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ providerAlias: entry.providerAlias, ids: [entry.id] }),
-        });
-      } else {
-        await fetch(`/api/models/disabled?providerAlias=${encodeURIComponent(entry.providerAlias)}&id=${encodeURIComponent(entry.id)}`, { method: "DELETE" });
-      }
-      setDisabledMap((prev) => {
-        const cur = new Set(prev[entry.providerAlias] || []);
-        if (hide) cur.add(entry.id); else cur.delete(entry.id);
-        return { ...prev, [entry.providerAlias]: [...cur] };
-      });
-      invalidateCache("/api/models/disabled");
-    } catch { /* ignore */ }
+  const setHidden = useCallback((entry, hide) => {
+    setHiddenMap((prev) => {
+      const cur = new Set(prev[entry.providerAlias] || []);
+      if (hide) cur.add(entry.id); else cur.delete(entry.id);
+      return { ...prev, [entry.providerAlias]: [...cur] };
+    });
   }, []);
 
   const handleDisable = useCallback(async (entry) => {
     try {
-      const res = await fetch("/api/models/blocks", {
+      const res = await fetch("/api/models/disabled", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ providerAlias: entry.providerAlias, ids: [entry.id] }),
       });
       if (!res.ok) throw new Error("Disable failed");
-      setBlocksMap((prev) => {
+      setDisabledMap((prev) => {
         const cur = new Set(prev[entry.providerAlias] || []);
         cur.add(entry.id);
         return { ...prev, [entry.providerAlias]: [...cur] };
       });
-      invalidateCache("/api/models/blocks");
-      showNotice("success", `Disabled ${entry.fullModel}. It will no longer receive requests.`);
+      invalidateCache("/api/models/disabled");
+      invalidateCache("/api/models/");
+      showNotice("success", `Disabled ${entry.fullModel}. It is now excluded from model selectors and combos.`);
     } catch {
       showNotice("error", `Could not disable ${entry.fullModel}.`);
     } finally {
@@ -399,43 +451,57 @@ export default function ModelsPage() {
 
   const handleEnable = useCallback(async (entry) => {
     try {
-      const res = await fetch(`/api/models/blocks?providerAlias=${encodeURIComponent(entry.providerAlias)}&id=${encodeURIComponent(entry.id)}`, { method: "DELETE" });
-      if (!res.ok) throw new Error("Enable failed");
-      setBlocksMap((prev) => {
-        const cur = new Set(prev[entry.providerAlias] || []);
-        cur.delete(entry.id);
-        return { ...prev, [entry.providerAlias]: [...cur] };
+      const query = `providerAlias=${encodeURIComponent(entry.providerAlias)}&id=${encodeURIComponent(entry.id)}`;
+      const keys = [...new Set([entry.providerAlias, entry.providerId].filter(Boolean))];
+      const requests = [];
+      for (const key of keys) {
+        const keyQuery = `providerAlias=${encodeURIComponent(key)}&id=${encodeURIComponent(entry.id)}`;
+        if (Array.isArray(disabledMap[key]) && disabledMap[key].includes(entry.id)) {
+          requests.push(fetch(`/api/models/disabled?${keyQuery}`, { method: "DELETE" }));
+        }
+        if (Array.isArray(blocksMap[key]) && blocksMap[key].includes(entry.id)) {
+          requests.push(fetch(`/api/models/blocks?${keyQuery}`, { method: "DELETE" }));
+        }
+      }
+      const responses = await Promise.all(requests);
+      if (responses.some((res) => !res.ok)) throw new Error("Enable failed");
+      setDisabledMap((prev) => {
+        const next = { ...prev };
+        for (const key of keys) next[key] = (next[key] || []).filter((id) => id !== entry.id);
+        return next;
       });
+      setBlocksMap((prev) => {
+        const next = { ...prev };
+        for (const key of keys) next[key] = (next[key] || []).filter((id) => id !== entry.id);
+        return next;
+      });
+      invalidateCache("/api/models/disabled");
+      invalidateCache("/api/models/");
       showNotice("success", `Re-enabled ${entry.fullModel}.`);
     } catch {
       showNotice("error", `Could not re-enable ${entry.fullModel}.`);
     }
-  }, [showNotice]);
+  }, [disabledMap, blocksMap, showNotice]);
 
-  const handleHideAll = useCallback(async () => {
+  const handleHideAll = useCallback(() => {
     const byAlias = {};
     for (const e of filtered.filter((e) => !e.hidden)) {
       (byAlias[e.providerAlias] = byAlias[e.providerAlias] || []).push(e.id);
     }
-    await Promise.all(Object.entries(byAlias).map(([alias, ids]) =>
-      fetch("/api/models/disabled", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ providerAlias: alias, ids }),
-      }).catch(() => {})
-    ));
-    refresh({ force: true });
-  }, [filtered, refresh]);
+    setHiddenMap((prev) => {
+      const next = { ...prev };
+      for (const [alias, ids] of Object.entries(byAlias)) {
+        next[alias] = [...new Set([...(next[alias] || []), ...ids])];
+      }
+      return next;
+    });
+  }, [filtered]);
 
-  const handleShowAll = useCallback(async () => {
-    const hidden = allEntries.filter((e) => e.hidden);
-    await Promise.all(hidden.map((e) =>
-      fetch(`/api/models/disabled?providerAlias=${encodeURIComponent(e.providerAlias)}&id=${encodeURIComponent(e.id)}`, { method: "DELETE" }).catch(() => {})
-    ));
-    refresh({ force: true });
-  }, [allEntries, refresh]);
+  const handleShowAll = useCallback(() => {
+    setHiddenMap({});
+  }, []);
 
-  const handleBatchEnd = useCallback(async (snapshot) => {
+  const handleBatchEnd = useCallback((snapshot) => {
     refresh({ force: true });
     if (!autoHideFailed || !snapshot) return;
     const failed = (snapshot.results || []).filter((r) => r.status === "failed" || r.status === "timeout");
@@ -448,14 +514,13 @@ export default function ModelsPage() {
       const id = r.modelId.slice(slash + 1);
       (byAlias[alias] = byAlias[alias] || []).push(id);
     }
-    await Promise.all(Object.entries(byAlias).map(([alias, ids]) =>
-      fetch("/api/models/disabled", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ providerAlias: alias, ids }),
-      }).catch(() => {})
-    ));
-    refresh({ force: true });
+    setHiddenMap((prev) => {
+      const next = { ...prev };
+      for (const [alias, ids] of Object.entries(byAlias)) {
+        next[alias] = [...new Set([...(next[alias] || []), ...ids])];
+      }
+      return next;
+    });
   }, [autoHideFailed, refresh]);
 
   const handleSingleTest = useCallback(async (entry) => {
@@ -467,7 +532,7 @@ export default function ModelsPage() {
       const res = await fetch("/api/models/test", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ model: entry.fullModel, kind: entry.kind }),
+        body: JSON.stringify({ model: entry.fullModel, kind: testKindOfCategory(entry.category) }),
       });
       const data = await res.json().catch(() => ({}));
       setTestResults((prev) => ({ ...prev, [entry.key]: data.ok ? "ok" : "error" }));
@@ -480,9 +545,10 @@ export default function ModelsPage() {
   }, []);
 
   const batchModels = useMemo(() => filtered
-    .filter((e) => !e.hidden && !e.disabled && e.hasConnection)
-    .map((e) => ({ id: e.key, fullModel: e.fullModel, kind: e.kind, isFree: e.isFree })),
+    .filter((e) => !e.hidden && !e.disabled && e.hasConnection && TESTABLE_CATEGORIES.has(e.category))
+    .map((e) => ({ id: e.key, fullModel: e.fullModel, kind: testKindOfCategory(e.category), isFree: e.isFree })),
     [filtered]);
+  const hasOnlyUntestableModels = filtered.length > 0 && filtered.every((entry) => !TESTABLE_CATEGORIES.has(entry.category));
 
   const providerOptions = useMemo(() => {
     // Count what the user would actually see for each provider: static models
@@ -572,9 +638,24 @@ export default function ModelsPage() {
         </label>
       </div>
 
+      <div className="flex flex-wrap items-center gap-2" aria-label="Model Type">
+        <span className="text-xs font-medium text-text-muted mr-1">Model Type</span>
+        {MODEL_TYPE_FILTERS.map(([type, label]) => (
+          <button
+            key={`model-type-${type}`}
+            onClick={() => setModelTypeFilter(type)}
+            aria-pressed={modelTypeFilter === type}
+            className={`px-2.5 py-1.5 text-xs rounded-lg border transition-colors ${modelTypeFilter === type ? "bg-red-500 text-white border-red-500" : "border-border text-text-muted hover:text-primary"}`}
+          >
+            {label} <span className="opacity-75">({modelTypeCounts[type] || 0})</span>
+          </button>
+        ))}
+      </div>
+
       <ModelBatchTest
         models={batchModels}
         disabled={batchModels.length === 0}
+        disabledReason={hasOnlyUntestableModels ? "Testing is unavailable for Video and Web Fetch & Search models." : undefined}
         testResults={Object.fromEntries(batchModels.map((m) => [m.id, testResults[m.fullModel]]))}
         onResult={handleBatchResult}
         onBatchEnd={handleBatchEnd}
@@ -612,18 +693,18 @@ export default function ModelsPage() {
                   {status === "error" && <span className="material-symbols-outlined text-sm" style={{ color: "#ef4444" }}>cancel</span>}
                 </div>
               </div>
-              <button onClick={() => handleSingleTest(entry)} disabled={testing || !entry.hasConnection || entry.disabled} title={entry.disabled ? "Disabled — re-enable to test" : entry.hasConnection ? "Test model" : "No connection"} className="p-1 rounded text-text-muted hover:text-primary hover:bg-sidebar disabled:opacity-40">
+              <button onClick={() => handleSingleTest(entry)} disabled={testing || !entry.hasConnection || entry.disabled || !TESTABLE_CATEGORIES.has(entry.category)} title={entry.disabled ? "Disabled — re-enable to test" : !TESTABLE_CATEGORIES.has(entry.category) ? "Testing is unavailable for this model type" : entry.hasConnection ? "Test model" : "No connection"} className="p-1 rounded text-text-muted hover:text-primary hover:bg-sidebar disabled:opacity-40">
                 <span className="material-symbols-outlined text-base" style={testing ? { animation: "spin 1s linear infinite" } : undefined}>{testing ? "progress_activity" : "play_arrow"}</span>
               </button>
               <button onClick={() => setHidden(entry, !entry.hidden)} title={entry.hidden ? "Show" : "Hide"} className="p-1 rounded text-text-muted hover:text-primary hover:bg-sidebar">
                 <span className="material-symbols-outlined text-base">{entry.hidden ? "visibility_off" : "visibility"}</span>
               </button>
               {entry.disabled ? (
-                <button onClick={() => handleEnable(entry)} title="Enable — allow this model again" className="p-1 rounded text-amber-500 hover:text-green-500 hover:bg-sidebar">
-                  <span className="material-symbols-outlined text-base">undo</span>
+                <button onClick={() => handleEnable(entry)} title="Enable — allow this model again" className="flex items-center gap-1 px-2 py-1 rounded text-xs text-amber-500 hover:text-green-500 hover:bg-sidebar">
+                  <span className="material-symbols-outlined text-base">undo</span> Enable
                 </button>
               ) : (
-                <button onClick={() => setConfirmDisable(entry)} title="Disable — block this model from all requests" className="p-1 rounded text-text-muted hover:text-amber-500 hover:bg-sidebar">
+                <button onClick={() => setConfirmDisable(entry)} title="Disable — exclude from model selectors and combos" className="p-1 rounded text-text-muted hover:text-amber-500 hover:bg-sidebar">
                   <span className="material-symbols-outlined text-base">block</span>
                 </button>
               )}
@@ -655,7 +736,7 @@ export default function ModelsPage() {
         <ConfirmModal
           isOpen
           title="Disable model?"
-          message={`${confirmDisable.fullModel} will stop receiving requests everywhere (API, Playground, Combos, tests). It stays stored and can be re-enabled later.`}
+          message={`${confirmDisable.fullModel} will be removed from model selectors and excluded from combo fallback. It stays stored and can be re-enabled later.`}
           confirmText="Disable"
           onClose={() => setConfirmDisable(null)}
           onConfirm={() => handleDisable(confirmDisable)}

@@ -8,7 +8,7 @@ import {
 } from "../services/auth.js";
 import { authorizeClientRequest } from "../services/clientAccess.js";
 import { cacheClaudeHeaders } from "open-sse/utils/claudeHeaderCache.js";
-import { getSettings } from "../../lib/localDb.js";
+import { getSettings, getComboByName } from "../../lib/localDb.js";
 import { getModelInfo, getComboModels } from "../services/model.js";
 import { handleChatCore } from "open-sse/handlers/chatCore.js";
 import { errorResponse, unavailableResponse } from "open-sse/utils/error.js";
@@ -19,8 +19,53 @@ import { detectFormatByEndpoint } from "open-sse/translator/formats.js";
 import * as log from "../utils/logger.js";
 import { updateProviderCredentials, checkAndRefreshToken } from "../services/tokenRefresh.js";
 import { getProjectIdForConnection } from "open-sse/services/projectId.js";
-import { isModelBlocked, partitionComboModels, loadBlocks } from "../../lib/models/eligibility.js";
+import { getEligibleComboModels, isModelBlocked, loadBlocks } from "../../lib/models/eligibility.js";
 import { PROVIDER_ID_TO_ALIAS } from "open-sse/config/providerModels.js";
+import { normalizeComboStrategy } from "../../lib/models/comboValidation.js";
+
+async function getComboRoutingConfig(comboName, settings) {
+  const combo = await getComboByName(comboName);
+  const legacyStrategy = settings.comboStrategies?.[comboName]?.fallbackStrategy;
+  const legacyStrategyValue = normalizeComboStrategy(legacyStrategy);
+  const storedStrategy = normalizeComboStrategy(combo?.strategy);
+  const globalStrategy = normalizeComboStrategy(settings.comboStrategy);
+  const strategy = legacyStrategyValue
+    || (storedStrategy && storedStrategy !== "priority" ? storedStrategy : null)
+    || (globalStrategy && globalStrategy !== "priority" ? globalStrategy : null)
+    || storedStrategy
+    || globalStrategy
+    || "priority";
+  const legacyRoundRobin = legacyStrategy === "round-robin" || settings.comboStrategy === "round-robin";
+  const stepCount = Number(
+    settings.comboStrategies?.[comboName]?.stepCount
+      ?? settings.comboStrategies?.[comboName]?.stickyLimit
+      ?? (legacyRoundRobin ? settings.comboStickyRoundRobinLimit : undefined)
+      ?? combo?.stepCount
+      ?? settings.comboStickyRoundRobinLimit
+      ?? 1
+  );
+  return { strategy, stepCount: Number.isInteger(stepCount) && stepCount > 0 ? stepCount : 1 };
+}
+
+async function filterComboCandidates(models, comboName) {
+  try {
+    const { eligible, blocked } = await getEligibleComboModels(models);
+    if (blocked.length > 0) {
+      log.warn("COMBO", `"${comboName}" skipping disabled models: ${blocked.join(", ")}`);
+    }
+    if (eligible.length === 0) {
+      return {
+        response: errorResponse(HTTP_STATUS.FORBIDDEN, `Combo "${comboName}" is unavailable: all ${models.length} model(s) are disabled. Re-enable a model on the Models page.`),
+      };
+    }
+    return { models: eligible };
+  } catch (error) {
+    log.error("COMBO", `Could not verify disabled models for "${comboName}"`, { error: error?.message || String(error) });
+    return {
+      response: errorResponse(HTTP_STATUS.SERVICE_UNAVAILABLE, "Could not verify disabled models for this combo. Please retry."),
+    };
+  }
+}
 
 /**
  * Handle chat completion request
@@ -92,27 +137,12 @@ export async function handleChat(request, clientRawRequest = null) {
   // Check if model is a combo (has multiple models with fallback)
   const comboModels = await getComboModels(modelStr);
   if (comboModels) {
-    // Exclude hard-disabled (blocked) models from combo execution.
-    // Never silently substitute them — if none remain, fail clearly.
-    let eligibleModels = comboModels;
-    try {
-      const blocks = await loadBlocks();
-      const { eligible, blocked } = partitionComboModels(comboModels, blocks);
-      if (blocked.length > 0) {
-        log.warn("COMBO", `"${modelStr}" skipping disabled models: ${blocked.join(", ")}`);
-      }
-      if (eligible.length === 0) {
-        return errorResponse(HTTP_STATUS.FORBIDDEN, `Combo "${modelStr}" is unavailable: all ${comboModels.length} model(s) are disabled. Re-enable a model on the Models page.`);
-      }
-      eligibleModels = eligible;
-    } catch { /* on lookup failure, fall back to full list */ }
+    const filteredCombo = await filterComboCandidates(comboModels, modelStr);
+    if (filteredCombo.response) return filteredCombo.response;
+    const eligibleModels = filteredCombo.models;
     // Check for combo-specific strategy first, fallback to global
-    const comboStrategies = settings.comboStrategies || {};
-    const comboSpecificStrategy = comboStrategies[modelStr]?.fallbackStrategy;
-    const comboStrategy = comboSpecificStrategy || settings.comboStrategy || "fallback";
-
-    const comboStickyLimit = settings.comboStickyRoundRobinLimit;
-    log.info("CHAT", `Combo "${modelStr}" with ${eligibleModels.length} models (strategy: ${comboStrategy}, sticky: ${comboStickyLimit})`);
+    const { strategy: comboStrategy, stepCount } = await getComboRoutingConfig(modelStr, settings);
+    log.info("CHAT", `Combo "${modelStr}" with ${eligibleModels.length} models (strategy: ${comboStrategy}, step: ${stepCount})`);
     return handleComboChat({
       body,
       models: eligibleModels,
@@ -120,7 +150,7 @@ export async function handleChat(request, clientRawRequest = null) {
       log,
       comboName: modelStr,
       comboStrategy,
-      comboStickyLimit
+      stepCount
     });
   }
 
@@ -138,28 +168,13 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
   if (!modelInfo.provider) {
     const comboModels = await getComboModels(modelStr);
     if (comboModels) {
-      // Exclude hard-disabled (blocked) models from combo execution.
-      // Never silently substitute them — if none remain, fail clearly.
-      let eligibleModels = comboModels;
-      try {
-        const blocks = await loadBlocks();
-        const { eligible, blocked } = partitionComboModels(comboModels, blocks);
-        if (blocked.length > 0) {
-          log.warn("COMBO", `"${modelStr}" skipping disabled models: ${blocked.join(", ")}`);
-        }
-        if (eligible.length === 0) {
-          return errorResponse(HTTP_STATUS.FORBIDDEN, `Combo "${modelStr}" is unavailable: all ${comboModels.length} model(s) are disabled. Re-enable a model on the Models page.`);
-        }
-        eligibleModels = eligible;
-      } catch { /* on lookup failure, fall back to full list */ }
+      const filteredCombo = await filterComboCandidates(comboModels, modelStr);
+      if (filteredCombo.response) return filteredCombo.response;
+      const eligibleModels = filteredCombo.models;
       const chatSettings = await getSettings();
       // Check for combo-specific strategy first, fallback to global
-      const comboStrategies = chatSettings.comboStrategies || {};
-      const comboSpecificStrategy = comboStrategies[modelStr]?.fallbackStrategy;
-      const comboStrategy = comboSpecificStrategy || chatSettings.comboStrategy || "fallback";
-      
-      const comboStickyLimit = chatSettings.comboStickyRoundRobinLimit;
-      log.info("CHAT", `Combo "${modelStr}" with ${eligibleModels.length} models (strategy: ${comboStrategy}, sticky: ${comboStickyLimit})`);
+      const { strategy: comboStrategy, stepCount } = await getComboRoutingConfig(modelStr, chatSettings);
+      log.info("CHAT", `Combo "${modelStr}" with ${eligibleModels.length} models (strategy: ${comboStrategy}, step: ${stepCount})`);
       return handleComboChat({
         body,
         models: eligibleModels,
@@ -167,7 +182,7 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
         log,
         comboName: modelStr,
         comboStrategy,
-        comboStickyLimit
+        stepCount
       });
     }
     log.warn("CHAT", "Invalid model format", { model: modelStr });

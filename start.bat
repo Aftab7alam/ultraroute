@@ -20,6 +20,7 @@ if not exist "backend\.env" (
   copy /y "backend\.env.example" "backend\.env" >nul
 )
 
-echo Starting 9Router V3 (backend :3001 + dashboard :5177)...
+echo Starting 9Router V3 (dashboard :5177; backend port from backend\.env)...
 echo Press Ctrl+C to stop.
-call npm run dev
+powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0start.ps1"
+exit /b %ERRORLEVEL%

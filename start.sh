@@ -1,3 +1,4 @@
+
 #!/usr/bin/env bash
 # 9Router V3 — one-command local startup.
 # Usage:
@@ -59,11 +60,33 @@ if [ ! -x "$ROOT/node_modules/.bin/tsx" ] || [ ! -x "$ROOT/node_modules/.bin/vit
 fi
 
 # 3. Environment config -------------------------------------------------------
-# NOTE: plain `npm run dev` does NOT read backend/.env (no dotenv loader), so
-# export it here to keep local, Docker, and production behavior identical.
-if [ -f "$ROOT/backend/.env" ]; then
-  set -a; . "$ROOT/backend/.env"; set +a
-elif [ ! -f "$ROOT/backend/.env" ]; then
+# The backend loads .env files itself. Resolve PORT here only so launcher port
+# checks and the frontend proxy match the backend, without overriding exports.
+read_env_port() {
+  node -e '
+const fs = require("fs"), path = require("path");
+const root = process.argv[1];
+for (const file of [path.join(root, "backend", ".env"), path.join(root, ".env")]) {
+  if (!fs.existsSync(file)) continue;
+  for (const line of fs.readFileSync(file, "utf8").split(/\r?\n/)) {
+    const match = line.match(/^\s*(?:export\s+)?PORT\s*=\s*(.*?)\s*$/);
+    if (!match) continue;
+    let value = match[1].trim();
+    const singleQuote = String.fromCharCode(39);
+    if (value.length >= 2 && ((value[0] === "\"" && value[value.length - 1] === "\"") || (value[0] === singleQuote && value[value.length - 1] === singleQuote))) value = value.slice(1, -1);
+    else value = value.replace(/\s+#.*$/, "").trim();
+    process.stdout.write(value);
+    process.exit(0);
+  }
+}
+' "$ROOT"
+}
+if [ -z "${PORT:-}" ]; then
+  PORT="$(read_env_port)"
+  [ -n "$PORT" ] && export PORT
+fi
+
+if [ ! -f "$ROOT/backend/.env" ]; then
   if [ -f "$HOME/.9router-v3/db/data.sqlite" ]; then
     echo "NOTE: backend/.env not found, but ~/.9router-v3 has data — keeping defaults so your existing data is used."
     echo "      Create backend/.env (see backend/.env.example) to take control of DATA_DIR and secrets."
@@ -76,13 +99,16 @@ s = s.replace(/\\\$\{\{secret\(32\)\}\}/g, () => crypto.randomBytes(32).toString
 s = s.replace(/^PORT=.*$/m, 'PORT=$BACKEND_PORT');
 fs.writeFileSync('$ROOT/backend/.env', s);
 " || fail "could not generate backend/.env"
-    set -a; . "$ROOT/backend/.env"; set +a
     echo "  (edit backend/.env to change INITIAL_PASSWORD and secrets)"
   else
     fail "backend/.env.example missing."
   fi
 fi
-# Honor backend/.env PORT if set, else the startup PORT env, else 3001.
+# The example may have been generated above; resolve its PORT if still unset.
+if [ -z "${PORT:-}" ] && [ -f "$ROOT/backend/.env" ]; then
+  PORT="$(read_env_port)"
+  [ -n "$PORT" ] && export PORT
+fi
 BACKEND_PORT="${PORT:-3001}"
 # 4. No duplicate instances ----------------------------------------------------
 for spec in "$BACKEND_PORT:backend" "$FRONTEND_PORT:frontend"; do

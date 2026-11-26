@@ -7,11 +7,94 @@ import { getSyncedModels } from "./modelSync.js";
 import { PROVIDER_MODELS, PROVIDER_ID_TO_ALIAS } from "../../../open-sse/config/providerModels.js";
 import { AI_PROVIDERS, FREE_PROVIDERS, getProviderAlias } from "../../shared/constants/providers.js";
 
+const MODEL_CATEGORY_ALIASES = {
+  chat: "chat",
+  llm: "chat",
+  image: "image",
+  text2img: "image",
+  texttoimage: "image",
+  tts: "tts",
+  texttospeech: "tts",
+  stt: "stt",
+  asr: "stt",
+  speechtotext: "stt",
+  embedding: "embedding",
+  embeddings: "embedding",
+  video: "video",
+  websearch: "search",
+  webfetch: "search",
+  webfetchsearch: "search",
+  search: "search",
+};
+
+function normalizeModelCategory(value) {
+  const key = String(value || "").replace(/[^a-z0-9]/gi, "").toLowerCase();
+  return MODEL_CATEGORY_ALIASES[key] || null;
+}
+
+export function classifyModelCategory(model, provider = {}) {
+  const providerCategory = normalizeModelCategory(
+    provider.mediaType || provider.mediaKind || provider.category
+  );
+  if (providerCategory) return providerCategory;
+
+  const modelId = String(model?.id || model?.model || "");
+  for (const [category, configKey] of [
+    ["tts", "ttsConfig"],
+    ["stt", "sttConfig"],
+    ["image", "imageConfig"],
+    ["embedding", "embeddingConfig"],
+    ["video", "videoConfig"],
+  ]) {
+    const configModels = provider[configKey]?.models;
+    if (Array.isArray(configModels) && configModels.some((entry) => entry?.id === modelId)) {
+      return category;
+    }
+  }
+
+  const serviceKinds = Array.isArray(provider.serviceKinds) ? provider.serviceKinds : [];
+  const mappedKinds = [...new Set(serviceKinds.map(normalizeModelCategory).filter((kind) => kind && kind !== "chat"))];
+  if (!serviceKinds.some((kind) => normalizeModelCategory(kind) === "chat") && mappedKinds.length === 1) {
+    return mappedKinds[0];
+  }
+
+  const providerText = [provider.id, provider.alias, provider.name].filter(Boolean).join(" ").toLowerCase();
+  if (/\b(?:google[-\s]?tts|edge[-\s]?tts|elevenlabs|aws[-\s]?polly|polly|local[-\s]?device|tortoise|coqui|playht|inworld[-\s]?tts)\b/.test(providerText)) {
+    return "tts";
+  }
+
+  const explicitModelCategory = normalizeModelCategory(
+    model?.mediaType || model?.category || model?.type || model?.kind || model?.kinds?.[0]
+  );
+  if (explicitModelCategory && explicitModelCategory !== "chat") return explicitModelCategory;
+
+  const metadataValues = [
+    model?.id,
+    model?.model,
+    model?.name,
+    model?.displayName,
+    model?.description,
+    ...(Array.isArray(model?.capabilities) ? model.capabilities : []),
+    ...(Array.isArray(model?.modalities) ? model.modalities : []),
+    ...(Array.isArray(model?.tags) ? model.tags : []),
+  ];
+  const metadata = metadataValues.filter(Boolean).join(" ").toLowerCase();
+
+  if (/\b(?:whisper|stt|asr|speech[-_\s]?to[-_\s]?text|transcription)\b/.test(metadata)) return "stt";
+  if (/\b(?:tts|text[-_\s]?to[-_\s]?speech|speech|voice[-_\s]?synthesis)\b/.test(metadata)) return "tts";
+  if (/\b(?:flux|dall-?e|imagen|stable[-_\s]?diffusion|sdxl|text[-_\s]?to[-_\s]?image|image[-_\s]?generation)\b/.test(metadata)) return "image";
+  if (/\b(?:embed|bge|e5|embedding|vector)\b/.test(metadata)) return "embedding";
+  if (/\b(?:sora|veo|kling|video|runway|seedance|hailuo)\b/.test(metadata)) return "video";
+  if (/\b(?:sonar|search|perplexity|web[-_\s]?(?:fetch|search))\b/.test(metadata)) return "search";
+
+  return "chat";
+}
+
 /**
  * Centralized server-side model eligibility.
  *
  * Two independent flags (both keyed `{providerAliasOrId: [modelId]}`):
- * - hidden  (disabledModels kv scope): removed from lists, requests still allowed.
+ * - disabled (disabledModels kv scope): excluded from selectors and working lists.
  * - blocked (modelBlocks kv scope): removed from lists AND rejected at request time.
  *
  * Test status comes from modelTestRepo keyed by full "alias/model" string:
@@ -53,33 +136,36 @@ export async function loadBlocks() {
   }
 }
 
+export async function loadModelRestrictions() {
+  const [blocked, disabled] = await Promise.all([getBlockedModels(), getDisabledModels()]);
+  return { blocked, disabled };
+}
+
 /**
- * Filter combo member model strings, dropping blocked ones.
+ * Filter combo member model strings, dropping disabled and blocked ones.
  * @returns {{ eligible: string[], blocked: string[] }}
  */
-export function partitionComboModels(models, blocks) {
+export function partitionComboModels(models, blocks, disabled = {}, getModelRef = (model) => model) {
   const eligible = [];
   const blocked = [];
-  for (const m of models || []) {
-    const { alias, id } = splitModelRef(m);
-    if (isModelBlocked(alias, id, alias, blocks)) blocked.push(m);
-    else eligible.push(m);
+  for (const model of models || []) {
+    const { alias, id } = splitModelRef(getModelRef(model));
+    if (isModelBlocked(alias, id, alias, blocks) || isModelHidden(alias, id, alias, disabled)) blocked.push(model);
+    else eligible.push(model);
   }
   return { eligible, blocked };
 }
 
-function isChatKind(model) {
-  const kind = model?.type || model?.kinds?.[0] || "llm";
-  if (kind !== "llm") return false;
-  const id = String(model?.id || "").toLowerCase();
-  return !id.includes("embed") && !id.includes("tts") && !id.includes("stt");
+export async function getEligibleComboModels(models, getModelRef) {
+  const { blocked: blocks, disabled } = await loadModelRestrictions();
+  return partitionComboModels(models, blocks, disabled, getModelRef);
 }
 
 /**
  * Centralized eligible-working-models query.
  * THE shared definition used by the Models Working filter, the Playground
  * working list/count, and Combos eligibility:
- *   working = latest test passed AND NOT hidden AND NOT blocked.
+ * working = latest test passed AND NOT disabled AND NOT blocked.
  *
  * Universe mirrors the Models page default view (connected providers +
  * no-auth free providers): static catalog + custom models + user aliases,
@@ -93,11 +179,11 @@ function isChatKind(model) {
  */
 export async function getWorkingModels(options = {}) {
   const { providerAlias = null } = options || {};
-  const [connections, customModels, modelAliases, hidden, blocks, results, synced] = await Promise.all([
+  const [connections, customModels, modelAliases, disabled, blocks, results, synced] = await Promise.all([
     getProviderConnections().catch(() => []),
     getCustomModels().catch(() => []),
     getModelAliases().catch(() => ({})),
-    getDisabledModels().catch(() => ({})),
+    getDisabledModels(),
     loadBlocks(),
     getModelTestResults().catch(() => ({})),
     // Sync-discovered models (OpenAI/Anthropic-compatible nodes have no static
@@ -117,7 +203,7 @@ export async function getWorkingModels(options = {}) {
     if (providerAlias && alias !== providerAlias) return;
     const fullModel = `${alias}/${modelId}`;
     if (out.has(fullModel)) return;
-    if (isModelHidden(providerId, modelId, alias, hidden)) return;
+    if (isModelHidden(providerId, modelId, alias, disabled)) return;
     if (isModelBlocked(providerId, modelId, alias, blocks)) return;
     const rec = results[fullModel];
     if (rec?.status !== "passed") return;
@@ -135,7 +221,7 @@ export async function getWorkingModels(options = {}) {
     if (!eligibleProvider(pid)) continue;
     const palias = getProviderAlias(pid) || pid;
     for (const m of PROVIDER_MODELS[palias] || PROVIDER_MODELS[pid] || []) {
-      if (!isChatKind(m)) continue;
+      if (classifyModelCategory(m, AI_PROVIDERS[pid]) !== "chat") continue;
       consider(pid, m.id, m.name || m.id);
     }
   }
@@ -143,7 +229,7 @@ export async function getWorkingModels(options = {}) {
     const pid = Object.keys(AI_PROVIDERS).find((id) => (getProviderAlias(id) || id) === m.providerAlias)
       || m.providerAlias;
     if (!eligibleProvider(pid)) continue;
-    if (!isChatKind({ id: m.id, type: m.type || "llm" })) continue;
+    if (classifyModelCategory(m, AI_PROVIDERS[pid]) !== "chat") continue;
     consider(pid, m.id, m.name || m.id);
   }
   // Sync-discovered catalog: keyed "storageAlias|modelId". Compatible-provider
@@ -155,7 +241,7 @@ export async function getWorkingModels(options = {}) {
     if (!storageAlias) continue;
     const pid = Object.keys(AI_PROVIDERS).find((k) => (getProviderAlias(k) || k) === storageAlias) || storageAlias;
     if (!eligibleProvider(pid)) continue;
-    if (!isChatKind({ id: record.id, type: record.type || "llm" })) continue;
+    if (classifyModelCategory(record, AI_PROVIDERS[pid]) !== "chat") continue;
     consider(pid, record.id, record.name || record.id);
   }
 
@@ -165,7 +251,7 @@ export async function getWorkingModels(options = {}) {
     if (!id) continue;
     const pid = Object.keys(AI_PROVIDERS).find((k) => (getProviderAlias(k) || k) === alias) || alias;
     if (!eligibleProvider(pid)) continue;
-    if (!isChatKind({ id })) continue;
+    if (classifyModelCategory({ id }, AI_PROVIDERS[pid]) !== "chat") continue;
     if (!out.has(fullModel)) {
       consider(pid, id, aliasName);
     }

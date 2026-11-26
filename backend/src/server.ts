@@ -1,3 +1,5 @@
+import "./lib/loadEnv.js";
+
 import express from "express";
 import cors from "cors";
 import cookieParser from "cookie-parser";
@@ -95,18 +97,18 @@ app.use((req, res, next) => {
 
 // ─── Auto-mount all routes ────────────────────────────────────────────────────
 async function start() {
+  console.log(process.env.INITIAL_PASSWORD
+    ? "[auth] Password protection: configured"
+    : "[auth] WARNING: INITIAL_PASSWORD not set");
+
+  await initDb();
+  console.log("[db] initialized");
+
   const apiRouter = await buildAutoRouter();
   app.use("/api", (req, res, next) => {
     console.log("API request:", req.method, req.url, req.originalUrl);
     apiRouter(req, res, next);
   });
-
-  // Initialize the database in the background: boot and health checks stay
-  // fast, while a broken DATABASE_URL surfaces in the logs immediately
-  // (with the pg connect timeout it errors within seconds, never hangs).
-  initDb()
-    .then(() => console.log("[DB] initialized"))
-    .catch((err: Error) => console.error("[DB] init failed:", err?.message || err));
 
   // LLM proxy remaps: /v1/* → /api/v1/*
   app.use("/v1", (req, res, next) => {

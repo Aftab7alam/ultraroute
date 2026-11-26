@@ -253,7 +253,9 @@ export async function runMigrationOnce(adapter, { dialect = "sqlite" } = {}) {
   const migInfo = await runVersionedMigrations(adapter, dialect);
 
   // 2. Additive sync (auto add missing columns/indexes declared in TABLES)
-  await syncSchemaFromTables(adapter, dialect);
+  await adapter.transaction(async () => {
+    await syncSchemaFromTables(adapter, dialect);
+  });
 
   // 3. One-time legacy JSON import (only if DB was fresh on entry)
   const alreadyImported = fs.existsSync(MIGRATED_MARKER);
