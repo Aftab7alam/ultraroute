@@ -247,7 +247,9 @@ function CodeBuddyTab() {
   useEffect(() => {
     if (!mounted) return;
     const delay = activeJobId ? 3000 : 15000;
-    const interval = setInterval(() => loadState(false), delay);
+    const interval = setInterval(() => {
+      if (document.visibilityState === "visible") loadState(false);
+    }, delay);
     return () => clearInterval(interval);
   }, [mounted, activeJobId]);
 
@@ -1414,7 +1416,9 @@ function AmmailTab() {
 
   useEffect(() => {
     loadState();
-    const interval = setInterval(loadState, 5000);
+    const interval = setInterval(() => {
+      if (document.visibilityState === "visible") loadState();
+    }, 5000);
     return () => clearInterval(interval);
   }, []);
 

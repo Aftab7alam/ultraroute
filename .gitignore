@@ -42,3 +42,7 @@ data/db/*.sqlite-shm
 data/db/*.sqlite-wal
 data/auth/cli-secret
 data/machine-id
+data/api-key-secret
+
+# Local tooling output
+graphify-out/

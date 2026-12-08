@@ -41,7 +41,7 @@ export async function GET(req, res, { params }) {
       };
 
       send("start", jobSnapshot(job));
-      if (job.status !== "running") {
+      if (job.status === "done" || job.status === "cancelled") {
         onDone(jobSnapshot(job));
         return;
       }

@@ -1,10 +1,10 @@
-import { useState, useEffect, useMemo, useCallback, useRef } from "react";
+import { useState, useEffect, useMemo, useCallback, useRef, startTransition } from "react";
 import { AI_PROVIDERS, getProviderAlias } from "@/shared/constants/providers";
 import { getModelsByProviderId } from "@/shared/constants/models";
 import { useCopyToClipboard } from "@/shared/hooks/useCopyToClipboard";
 import { ConfirmModal, Modal } from "@/shared/components";
-import { isModelBlocked, isModelHidden, matchesStatusFilter } from "@/shared/utils/modelEligibility";
-import { buildActiveModelCatalog } from "@/shared/utils/activeModelCatalog";
+import { matchesStatusFilter } from "@/shared/utils/modelEligibility";
+import { buildActiveModelCatalog, normalizeProviderKey, READY_NO_AUTH_PROVIDER_IDS } from "@/shared/utils/activeModelCatalog";
 import { modelPrimaryLabel, hasDistinctDisplayName } from "@/shared/utils/modelDisplay";
 import { cachedJson, invalidateCache } from "@/shared/utils/cachedJson";
 import ModelBatchTest from "../providers/components/ModelBatchTest";
@@ -105,8 +105,13 @@ export default function ModelsPage() {
     }
   });
   const [testResults, setTestResults] = useState({});
-  const [testingIds, setTestingIds] = useState([]);
+  const [, setTestingVersion] = useState(0);
+  const testingSetRef = useRef(null);
+  if (testingSetRef.current === null) testingSetRef.current = new Set();
   const [singleTestingIds, setSingleTestingIds] = useState([]);
+  const batchStatusBufferRef = useRef(null);
+  if (batchStatusBufferRef.current === null) batchStatusBufferRef.current = new Map();
+  const batchFlushTimerRef = useRef(null);
   const inflightSingleRef = useRef(null);
   if (inflightSingleRef.current === null) inflightSingleRef.current = new Set();
   const [compatEntry, setCompatEntry] = useState(null);
@@ -190,74 +195,70 @@ export default function ModelsPage() {
   // Reset to first page whenever the result set criteria change.
   useEffect(() => { setPage(1); }, [providerFilter, visibility, statusFilter, modelTypeFilter, price, freeFirst]);
 
-  // Providers that need no credentials (opencode, local-device, the local TTS
-  // engines, searxng...). They are usable with zero connections, so they must
-  // count as "connected" — otherwise the default Connected filter hides every
-  // one of their models and the page renders "0/0 active".
-  const noAuthProviderIds = useMemo(
-    () => new Set(Object.entries(AI_PROVIDERS).filter(([, p]) => p.noAuth).map(([id]) => id)),
-    []
-  );
-
   const connectedProviders = useMemo(() => {
-    const set = new Set(connections.filter((c) => c.isActive !== false).map((c) => c.provider));
-    for (const id of noAuthProviderIds) set.add(id);
+    const set = new Set(connections.filter((connection) => connection.isActive === true).map((connection) => connection.provider));
+    for (const id of READY_NO_AUTH_PROVIDER_IDS) set.add(id);
     return set;
-  }, [connections, noAuthProviderIds]);
+  }, [connections]);
 
-  const allEntries = useMemo(() => buildActiveModelCatalog({
+  // Build the full catalog once. Live batch statuses are overlaid below, so a
+  // result arriving does not rebuild every provider/model entry.
+  const catalogEntries = useMemo(() => buildActiveModelCatalog({
     providerIds,
-    providerFilter,
+    providerFilter: "all",
     connections,
     providerNodes,
     customModels,
     syncedModels,
     modelAliases,
-    testResults,
     hiddenMap,
     disabledMap,
     blocksMap,
   }), [
     providerIds,
-    providerFilter,
     connections,
     providerNodes,
     customModels,
     syncedModels,
     modelAliases,
-    testResults,
     hiddenMap,
     disabledMap,
     blocksMap,
   ]);
 
+  const allEntries = useMemo(() => {
+    if (providerFilter === "all") return catalogEntries;
+    if (providerFilter === "connected") return catalogEntries.filter((entry) => entry.hasConnection);
+    const selected = normalizeProviderKey(providerFilter);
+    return catalogEntries.filter((entry) => (
+      entry.providerKey === selected
+      || normalizeProviderKey(entry.providerId) === selected
+      || normalizeProviderKey(entry.providerAlias) === selected
+    ));
+  }, [catalogEntries, providerFilter]);
+
   const filteredByStatus = useMemo(() => {
     const q = debouncedSearch.trim().toLowerCase();
-    let list = allEntries.map((e) => {
-      const ts = testResults[e.key];
-      return {
-        ...e,
-        disabled: e.disabled
-          || isModelHidden(e.providerId, e.providerAlias, e.id, disabledMap)
-          || isModelBlocked(e.providerId, e.providerAlias, e.id, blocksMap),
-        testStatus: ts === "ok" ? "ok" : ts === "error" ? "error" : "untested",
-      };
-    }).filter((e) => {
+    const list = [];
+    for (const entry of allEntries) {
+      const isDisabled = entry.disabled || entry.blocked;
+      const ts = testResults[entry.key];
+      const testStatus = ts === "ok" ? "ok" : ts === "error" ? "error" : "untested";
       if (statusFilter === "disabled") {
-        if (!e.disabled) return false;
+        if (!isDisabled) continue;
       } else {
-        if (visibility === "visible" && e.hidden) return false;
-        if (visibility === "hidden" && !e.hidden) return false;
+        if (visibility === "visible" && entry.hidden) continue;
+        if (visibility === "hidden" && !entry.hidden) continue;
       }
-      if (!matchesStatusFilter({ testStatus: e.testStatus, hidden: e.hidden, disabled: e.disabled }, statusFilter)) return false;
-      if (price === "free" && !e.isFree) return false;
-      if (price === "paid" && e.isFree) return false;
-      if (q && !`${e.fullModel} ${e.name}`.toLowerCase().includes(q)) return false;
-      return true;
-    });
-    if (freeFirst) list = [...list].sort((a, b) => Number(b.isFree) - Number(a.isFree));
+      if (!matchesStatusFilter({ testStatus, hidden: entry.hidden, disabled: isDisabled }, statusFilter)) continue;
+      if (price === "free" && !entry.isFree) continue;
+      if (price === "paid" && entry.isFree) continue;
+      if (q && !`${entry.fullModel} ${entry.name}`.toLowerCase().includes(q)) continue;
+      list.push({ ...entry, disabled: isDisabled, testStatus });
+    }
+    if (freeFirst) list.sort((a, b) => Number(b.isFree) - Number(a.isFree));
     return list;
-  }, [allEntries, debouncedSearch, visibility, statusFilter, price, freeFirst, disabledMap, blocksMap, testResults]);
+  }, [allEntries, debouncedSearch, visibility, statusFilter, price, freeFirst, testResults]);
 
   const modelTypeCounts = useMemo(() => {
     const counts = Object.fromEntries(MODEL_TYPE_FILTERS.map(([type]) => [type, 0]));
@@ -276,17 +277,56 @@ export default function ModelsPage() {
   const safePage = Math.min(page, pageCount);
   const paged = useMemo(() => filtered.slice((safePage - 1) * PAGE_SIZE, safePage * PAGE_SIZE), [filtered, safePage]);
 
-  const visibleCount = allEntries.filter((e) => !e.hidden && !e.disabled
-    && !isModelHidden(e.providerId, e.providerAlias, e.id, disabledMap)
-    && !isModelBlocked(e.providerId, e.providerAlias, e.id, blocksMap)).length;
+  const visibleCount = useMemo(() => allEntries.reduce((count, entry) => (
+    !entry.hidden && !entry.disabled && !entry.blocked ? count + 1 : count
+  ), 0), [allEntries]);
+
+  const flushBatchResults = useCallback(() => {
+    batchFlushTimerRef.current = null;
+    const buffer = batchStatusBufferRef.current;
+    if (buffer.size === 0) return;
+    const changes = [...buffer.entries()];
+    buffer.clear();
+
+    let testingChanged = false;
+    const resultChanges = [];
+    for (const [fullModel, status] of changes) {
+      if (status === "testing") {
+        if (!testingSetRef.current.has(fullModel)) {
+          testingSetRef.current.add(fullModel);
+          testingChanged = true;
+        }
+      } else {
+        if (testingSetRef.current.delete(fullModel)) testingChanged = true;
+        resultChanges.push([fullModel, status]);
+      }
+    }
+
+    startTransition(() => {
+      if (resultChanges.length > 0) {
+        setTestResults((prev) => {
+          let next = prev;
+          for (const [fullModel, status] of resultChanges) {
+            if (next[fullModel] === status) continue;
+            if (next === prev) next = { ...prev };
+            next[fullModel] = status;
+          }
+          return next;
+        });
+      }
+      if (testingChanged) setTestingVersion((version) => version + 1);
+    });
+  }, []);
 
   const handleBatchResult = useCallback((fullModel, status) => {
-    if (status === "testing") {
-      setTestingIds((prev) => (prev.includes(fullModel) ? prev : [...prev, fullModel]));
-      return;
-    }
-    setTestingIds((prev) => prev.filter((k) => k !== fullModel));
-    setTestResults((prev) => ({ ...prev, [fullModel]: status }));
+    batchStatusBufferRef.current.set(fullModel, status);
+    if (batchFlushTimerRef.current) return;
+    batchFlushTimerRef.current = setTimeout(flushBatchResults, 150);
+  }, [flushBatchResults]);
+
+  useEffect(() => () => {
+    if (batchFlushTimerRef.current) clearTimeout(batchFlushTimerRef.current);
+    batchFlushTimerRef.current = null;
   }, []);
 
   const setHidden = useCallback((entry, hide) => {
@@ -354,6 +394,40 @@ export default function ModelsPage() {
     }
   }, [disabledMap, blocksMap, showNotice]);
 
+  const handleDisableReportedFailures = useCallback(async (report) => {
+    const groups = new Map();
+    for (const fullModel of report?.failedModels || []) {
+      const slash = fullModel.indexOf("/");
+      if (slash < 1 || slash === fullModel.length - 1) continue;
+      const alias = fullModel.slice(0, slash);
+      const id = fullModel.slice(slash + 1);
+      if (!groups.has(alias)) groups.set(alias, new Set());
+      groups.get(alias).add(id);
+    }
+    if (groups.size === 0) return;
+    try {
+      const responses = await Promise.all([...groups.entries()].map(([providerAlias, ids]) => fetch("/api/models/disabled", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ providerAlias, ids: [...ids] }),
+      })));
+      if (responses.some((response) => !response.ok)) throw new Error("Could not disable all failed models");
+      setDisabledMap((previous) => {
+        const next = { ...previous };
+        for (const [alias, ids] of groups) {
+          next[alias] = [...new Set([...(next[alias] || []), ...ids])];
+        }
+        return next;
+      });
+      invalidateCache("/api/models/disabled");
+      invalidateCache("/api/models/");
+      await refresh({ force: true });
+      showNotice("success", `Disabled ${report.failedCount} failed models.`);
+    } catch (error) {
+      showNotice("error", error.message || "Could not disable failed models.");
+    }
+  }, [refresh, showNotice]);
+
   const handleHideAll = useCallback(() => {
     const byAlias = {};
     for (const e of filtered.filter((e) => !e.hidden)) {
@@ -373,6 +447,12 @@ export default function ModelsPage() {
   }, []);
 
   const handleBatchEnd = useCallback((snapshot) => {
+    if (batchFlushTimerRef.current) {
+      clearTimeout(batchFlushTimerRef.current);
+      batchFlushTimerRef.current = null;
+    }
+    flushBatchResults();
+    invalidateCache("/api/models/test-results");
     refresh({ force: true });
     if (!autoHideFailed || !snapshot) return;
     const failed = (snapshot.results || []).filter((r) => r.status === "failed" || r.status === "timeout");
@@ -392,7 +472,7 @@ export default function ModelsPage() {
       }
       return next;
     });
-  }, [autoHideFailed, refresh]);
+  }, [autoHideFailed, flushBatchResults, refresh]);
 
   const handleSingleTest = useCallback(async (entry) => {
     if (entry.disabled) return;
@@ -419,7 +499,23 @@ export default function ModelsPage() {
     .filter((e) => !e.hidden && !e.disabled && e.hasConnection && TESTABLE_CATEGORIES.has(e.category))
     .map((e) => ({ id: e.key, fullModel: e.fullModel, kind: testKindOfCategory(e.category), isFree: e.isFree })),
     [filtered]);
+  const connectedEntries = useMemo(
+    () => catalogEntries.filter((entry) => entry.hasConnection),
+    [catalogEntries]
+  );
+  const retryTimeoutModels = useMemo(() => connectedEntries
+    .filter((entry) => !entry.hidden && !entry.disabled && !entry.blocked && entry.hasConnection && TESTABLE_CATEGORIES.has(entry.category))
+    .map((entry) => ({ id: entry.key, fullModel: entry.fullModel, kind: testKindOfCategory(entry.category), isFree: entry.isFree })),
+    [connectedEntries]);
   const hasOnlyUntestableModels = filtered.length > 0 && filtered.every((entry) => !TESTABLE_CATEGORIES.has(entry.category));
+  const batchTestResults = useMemo(
+    () => Object.fromEntries(batchModels.map((model) => [model.id, testResults[model.fullModel]])),
+    [batchModels, testResults]
+  );
+  const handleShowWorking = useCallback(() => {
+    setStatusFilter("working");
+    setPage(1);
+  }, []);
 
   const providerOptions = useMemo(() => {
     // Count what the user would actually see for each provider: static models
@@ -527,16 +623,19 @@ export default function ModelsPage() {
         models={batchModels}
         disabled={batchModels.length === 0}
         disabledReason={hasOnlyUntestableModels ? "Testing is unavailable for Video and Web Fetch & Search models." : undefined}
-        testResults={Object.fromEntries(batchModels.map((m) => [m.id, testResults[m.fullModel]]))}
+        testResults={batchTestResults}
         onResult={handleBatchResult}
         onBatchEnd={handleBatchEnd}
+        retryTimeoutModels={retryTimeoutModels}
+        onShowWorking={handleShowWorking}
+        onDisableFailed={handleDisableReportedFailures}
         scopeLocked
       />
 
       <div className="grid grid-cols-1 xl:grid-cols-2 gap-3">
         {paged.map((entry) => {
           const status = entry.testStatus;
-          const testing = testingIds.includes(entry.key) || singleTestingIds.includes(entry.key);
+          const testing = testingSetRef.current.has(entry.key) || singleTestingIds.includes(entry.key);
           // Primary label = the actual upstream model id (or a custom display
           // name). The full provider-prefixed identity stays one click away
           // via the tooltip and the copy button — never truncated away.

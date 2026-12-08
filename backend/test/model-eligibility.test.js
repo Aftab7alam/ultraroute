@@ -20,6 +20,7 @@ import {
 } from "../src/lib/models/eligibility.js";
 
 import {
+  DEFAULT_CONCURRENCY,
   normalizeModels,
   clampConcurrency,
   sanitizeErrorMessage,
@@ -114,7 +115,7 @@ describe("testBatch helpers", () => {
     assert.equal(clampConcurrency(0), 1);
     assert.equal(clampConcurrency(4), 4);
     assert.equal(clampConcurrency(99), 10);
-    assert.equal(clampConcurrency("x"), 4);
+    assert.equal(clampConcurrency("x"), DEFAULT_CONCURRENCY);
   });
 
   it("sanitizeErrorMessage redacts secrets", () => {

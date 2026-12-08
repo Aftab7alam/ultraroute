@@ -27,6 +27,11 @@ const PUBLIC_API_PATHS = [
   "/api/auth/login",
   "/api/auth/logout",
   "/api/auth/status",
+  // OIDC start/callback must be reachable before a dashboard session exists;
+  // they establish that session. (`/api/auth/oidc/test` stays protected and
+  // checks the session itself.)
+  "/api/auth/oidc/start",
+  "/api/auth/oidc/callback",
   "/api/version",
   "/api/settings/require-login",
   "/api/automation/ammail/webhook",

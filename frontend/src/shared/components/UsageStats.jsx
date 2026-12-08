@@ -264,6 +264,7 @@ export default function UsageStats({ period: periodProp, setPeriod: setPeriodPro
   const [providers, setProviders] = useState([]);
   const [periodLocal, setPeriodLocal] = useState("today");
   const isInitialLoad = useRef(true);
+  const lastStatsJson = useRef(null);
   const period = periodProp ?? periodLocal;
   const setPeriod = setPeriodProp ?? setPeriodLocal;
 
@@ -291,6 +292,7 @@ export default function UsageStats({ period: periodProp, setPeriod: setPeriodPro
 
   // Fetch filtered stats via REST when period changes
   useEffect(() => {
+    lastStatsJson.current = null;
     // First load: show full spinner; subsequent: show subtle fetching indicator
     if (isInitialLoad.current) {
       isInitialLoad.current = false;
@@ -322,7 +324,13 @@ export default function UsageStats({ period: periodProp, setPeriod: setPeriodPro
       try {
         const rawData = JSON.parse(e.data);
         const data = normalizeStatsData(rawData);
-        setStats(data);
+        // The SSE broadcaster pushes on every stats/pending change; only
+        // re-render when the payload actually differs from what is shown.
+        const serialized = JSON.stringify(data);
+        if (serialized !== lastStatsJson.current) {
+          lastStatsJson.current = serialized;
+          setStats(data);
+        }
         setLoading(false);
       } catch (err) {
         console.error("[SSE CLIENT] parse error:", err);

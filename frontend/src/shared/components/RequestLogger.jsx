@@ -15,6 +15,7 @@ export default function RequestLogger() {
     let interval;
     if (autoRefresh) {
       interval = setInterval(() => {
+        if (document.visibilityState !== "visible") return;
         fetchLogs(false);
       }, 3000);
     }

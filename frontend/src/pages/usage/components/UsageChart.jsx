@@ -1,5 +1,5 @@
 
-import { useState, useEffect, useCallback } from "react";
+import { useState, useEffect, useCallback, useRef } from "react";
 import PropTypes from "prop-types";
 import {
   AreaChart,
@@ -25,25 +25,46 @@ export default function UsageChart({ period = "7d", lastRequestTime }) {
   const [data, setData] = useState([]);
   const [loading, setLoading] = useState(true);
   const [viewMode, setViewMode] = useState("tokens");
+  const requestSeq = useRef(0);
+  const hasLoadedRef = useRef(false);
+  const lastRefreshKey = useRef(null);
 
   const fetchData = useCallback(async () => {
-    setLoading(true);
+    const seq = ++requestSeq.current;
+    if (!hasLoadedRef.current) setLoading(true);
     try {
       const res = await fetch(`/api/usage/chart?period=${period}`);
       if (res.ok) {
         const json = await res.json();
-        setData(json);
+        // Ignore out-of-order responses (period switches, debounced refreshes).
+        if (seq === requestSeq.current) setData(json);
       }
     } catch (e) {
       console.error("Failed to fetch chart data:", e);
     } finally {
-      setLoading(false);
+      if (seq === requestSeq.current) {
+        hasLoadedRef.current = true;
+        setLoading(false);
+      }
     }
   }, [period]);
 
+  // Full load when the period changes.
   useEffect(() => {
+    hasLoadedRef.current = false;
+    lastRefreshKey.current = null;
     fetchData();
-  }, [fetchData, lastRequestTime]);
+  }, [fetchData]);
+
+  // A burst of SSE-driven request timestamps must not turn into a fetch storm.
+  // Coalesce refreshes over a short window and skip the loading flicker.
+  useEffect(() => {
+    if (!lastRequestTime) return;
+    if (lastRefreshKey.current === lastRequestTime) return;
+    lastRefreshKey.current = lastRequestTime;
+    const timer = setTimeout(() => { void fetchData(); }, 2000);
+    return () => clearTimeout(timer);
+  }, [lastRequestTime, fetchData]);
 
   const hasData = data.some((d) => d.tokens > 0 || d.cost > 0);
 

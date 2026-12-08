@@ -56,6 +56,15 @@ const DEFAULT_SETTINGS = {
   codebuddy_2captcha_api_key: "",
 };
 
+// Short-lived cache: settings are read several times per chat request on the
+// hot path. Writers invalidate it, so a saved change is visible immediately.
+const CACHE_TTL_MS = 2000;
+let cache = { value: null, expiresAt: 0 };
+
+function invalidateCache() {
+  cache = { value: null, expiresAt: 0 };
+}
+
 async function readRaw() {
   const db = await getAdapter();
   const row = await db.get(`SELECT data FROM settings WHERE id = 1`);
@@ -82,8 +91,11 @@ function mergeWithDefaults(raw) {
 }
 
 export async function getSettings() {
-  const raw = await readRaw();
-  return mergeWithDefaults(raw);
+  const now = Date.now();
+  if (cache.value && cache.expiresAt > now) return { ...cache.value };
+  const merged = mergeWithDefaults(await readRaw());
+  cache = { value: merged, expiresAt: now + CACHE_TTL_MS };
+  return { ...merged };
 }
 
 // Atomic read-merge-write inside transaction (prevents losing concurrent updates)
@@ -99,6 +111,7 @@ export async function updateSettings(updates) {
       [stringifyJson(next)]
     );
   });
+  invalidateCache();
   return mergeWithDefaults(next);
 }
 

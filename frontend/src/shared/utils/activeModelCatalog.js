@@ -3,6 +3,15 @@ import { getModelsByProviderId } from "@/shared/constants/models";
 import { classifyModelCategory, isModelBlocked, isModelHidden } from "./modelEligibility";
 import { getProviderDisplayName } from "./providerNaming";
 
+// Providers that need no connection/API key to be used. Derived from the
+// provider registry so newly added no-auth providers (search, local TTS, ...)
+// are picked up automatically.
+export const READY_NO_AUTH_PROVIDER_IDS = new Set(
+  Object.entries(AI_PROVIDERS || {})
+    .filter(([, provider]) => provider?.noAuth === true)
+    .map(([id]) => id)
+);
+
 export function normalizeProviderKey(value) {
   return String(value || "").trim().toLowerCase().replace(/[^a-z0-9]/g, "");
 }
@@ -70,7 +79,7 @@ function buildProviderIndex(connections, providerNodes) {
       alias: provider.alias || id,
       name: provider.name || id,
       slug: provider.slug || id,
-      isConnected: !!provider.noAuth,
+      isConnected: READY_NO_AUTH_PROVIDER_IDS.has(id),
     });
     register(record, [id, provider.alias, provider.slug], true);
     register(record, [provider.name]);
@@ -109,7 +118,7 @@ function buildProviderIndex(connections, providerNodes) {
       connection,
     });
     if (!record) continue;
-    record.isConnected ||= connection.isActive !== false;
+    record.isConnected ||= connection.isActive === true;
     record.connection ||= connection;
     record.node ||= node || null;
     register(record, tokens, true);

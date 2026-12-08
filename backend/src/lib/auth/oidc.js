@@ -19,6 +19,28 @@ function normalizeScopes(value) {
   return (value || DEFAULT_SCOPES).trim() || DEFAULT_SCOPES;
 }
 
+// Works with both a Web `Request` (headers.get) and an Express request
+// (plain `headers` object, `req.get`, `req.protocol`).
+function readRequestHeader(request, name) {
+  return (
+    request?.headers?.get?.(name) ??
+    request?.headers?.[name] ??
+    request?.get?.(name) ??
+    ""
+  );
+}
+
+function readRequestProtocol(request) {
+  if (typeof request?.protocol === "string" && request.protocol) {
+    return `${request.protocol.replace(/:$/, "")}:`;
+  }
+  try {
+    return new URL(request?.url || "").protocol;
+  } catch {
+    return "";
+  }
+}
+
 export function getPublicOrigin(request) {
   const configuredBaseUrl =
     process.env.BASE_URL ||
@@ -32,15 +54,19 @@ export function getPublicOrigin(request) {
     return trimTrailingSlashes(configuredBaseUrl);
   }
 
-  const forwardedProto = request?.headers?.get?.("x-forwarded-proto") || "";
-  const forwardedHost = request?.headers?.get?.("x-forwarded-host") || "";
-  const host = forwardedHost || request?.headers?.get?.("host") || "";
+  const forwardedProto = readRequestHeader(request, "x-forwarded-proto");
+  const forwardedHost = readRequestHeader(request, "x-forwarded-host");
+  const host = forwardedHost || readRequestHeader(request, "host");
   if (host) {
-    const protocol = (forwardedProto || new URL(request.url).protocol || "http:").replace(/:$/, "");
+    const protocol = (forwardedProto || readRequestProtocol(request) || "http:").replace(/:$/, "");
     return `${protocol}://${host}`.replace(/\/+$/, "");
   }
 
-  return trimTrailingSlashes(new URL(request.url).origin);
+  try {
+    return trimTrailingSlashes(new URL(request?.url || "").origin);
+  } catch {
+    return "http://localhost";
+  }
 }
 
 export function isOidcConfigured(settings) {

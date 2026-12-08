@@ -23,15 +23,18 @@ export async function OPTIONS() {
 
 export async function POST_handler(req, res) {
   await ensureInitialized();
-  
-  const clonedReq = request.clone();
-  let modelName = "llama3.2";
-  try {
-    const body = await clonedReq.json();
-    modelName = body.model || "llama3.2";
-  } catch {}
 
-  const response = await handleChat(request);
+  const body = req.body && typeof req.body === "object" ? req.body : {};
+  const modelName = body.model || "llama3.2";
+
+  const fullUrl = `${req.protocol}://${req.get("host")}${req.originalUrl}`;
+  const webReq = new Request(fullUrl, {
+    method: req.method,
+    headers: new Headers(req.headers),
+    body: JSON.stringify(body)
+  });
+
+  const response = await handleChat(webReq);
   return transformToOllama(response, modelName);
 }
 

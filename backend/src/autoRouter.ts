@@ -152,7 +152,16 @@ export async function buildAutoRouter(): Promise<Router> {
                       while (!closed) {
                         const { done, value } = await reader.read();
                         if (done || closed) break;
-                        res.write(value);
+                        if (!res.write(value) && !closed) {
+                          // Respect backpressure so a slow client cannot make
+                          // Node buffer an unbounded amount of stream data.
+                          await new Promise<void>((resolve) => {
+                            const onDrain = () => { res.off("close", onClose); resolve(); };
+                            const onClose = () => { res.off("drain", onDrain); resolve(); };
+                            res.once("drain", onDrain);
+                            res.once("close", onClose);
+                          });
+                        }
                       }
                       res.end();
                     } catch (err) {

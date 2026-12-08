@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef, useCallback } from "react";
+import { useState, useEffect, useRef, useCallback, useMemo } from "react";
 import PropTypes from "prop-types";
 import { Button } from "@/shared/components";
 
@@ -18,25 +18,80 @@ function formatElapsed(ms) {
 //   testResults: { [modelId]: "ok" | "error" } — for retry-failed
 //   onResult(modelId, status): called per model ("testing" | "ok" | "error")
 //   onBatchActiveChange(active): called when a batch starts/finishes
-export default function ModelBatchTest({ models, disabled, disabledReason, testResults, onResult, onBatchActiveChange, onBatchEnd, scopeLocked }) {
+export default function ModelBatchTest({
+  models,
+  disabled,
+  disabledReason,
+  testResults,
+  onResult,
+  onBatchActiveChange,
+  onBatchEnd,
+  scopeLocked,
+  retryTimeoutModels = [],
+  onShowWorking,
+  onDisableFailed,
+}) {
   const [scope, setScope] = useState("all");
   const [timeoutMs, setTimeoutMs] = useState(15000);
-  const [concurrency, setConcurrency] = useState(4);
+  const [concurrency, setConcurrency] = useState(6);
   const [job, setJob] = useState(null); // { jobId, summary, current, startedAt }
   const [batchError, setBatchError] = useState("");
-  const [elapsedMs, setElapsedMs] = useState(0);
+  const [lastReport, setLastReport] = useState(null);
+  const [reportExpanded, setReportExpanded] = useState(false);
+  const [reportDismissed, setReportDismissed] = useState(false);
   const esRef = useRef(null);
   const pollRef = useRef(null);
+  const fallbackRef = useRef(null);
   const activeRef = useRef(false);
-  const cancelRef = useRef(false);
+  const mountedRef = useRef(true);
+  const startAbortRef = useRef(null);
   const onResultRef = useRef(onResult);
   const onBatchActiveChangeRef = useRef(onBatchActiveChange);
   const onBatchEndRef = useRef(onBatchEnd);
+  const endedJobsRef = useRef(new Set());
   onResultRef.current = onResult;
   onBatchActiveChangeRef.current = onBatchActiveChange;
   onBatchEndRef.current = onBatchEnd;
 
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      startAbortRef.current?.abort();
+    };
+  }, []);
+
+  useEffect(() => {
+    let active = true;
+    fetch("/api/models/test-batch/active", { cache: "no-store" })
+      .then(async (res) => {
+        if (!res.ok) throw new Error(`Failed to load batch status: ${res.status}`);
+        return res.json();
+      })
+      .then((data) => {
+        if (!active) return;
+        if (data.lastModelTestReport) setLastReport(data.lastModelTestReport);
+        if (data.activeJob) {
+          activeRef.current = true;
+          onBatchActiveChangeRef.current?.(true);
+          setJob({
+            jobId: data.activeJob.jobId,
+            startedAt: Date.parse(data.activeJob.createdAt) || Date.now(),
+            finished: false,
+            status: data.activeJob.status,
+          });
+          applySnapshot(data.activeJob);
+          subscribe(data.activeJob.jobId);
+        }
+      })
+      .catch((error) => {
+        if (active) setBatchError(error?.message || "Could not resume model test batch");
+      });
+    return () => { active = false; };
+  }, []);
+
   const stopTransports = useCallback(() => {
+    if (fallbackRef.current) { clearTimeout(fallbackRef.current); fallbackRef.current = null; }
     if (esRef.current) { try { esRef.current.close(); } catch {} esRef.current = null; }
     if (pollRef.current) { clearInterval(pollRef.current); pollRef.current = null; }
   }, []);
@@ -45,31 +100,40 @@ export default function ModelBatchTest({ models, disabled, disabledReason, testR
 
   // Elapsed timer while a batch is active
   useEffect(() => {
-    if (!job) return;
-    setElapsedMs(0);
-    const t = setInterval(() => setJob((j) => (j ? { ...j, elapsedMs: Date.now() - j.startedAt } : j)), 1000);
+    if (!job || job.finished) return;
+    const t = setInterval(() => setJob((j) => (j && !j.finished ? { ...j, elapsedMs: Date.now() - j.startedAt } : j)), 1000);
     return () => clearInterval(t);
-  }, [job?.jobId]);
+  }, [job?.jobId, job?.finished]);
 
   const applySnapshot = useCallback((snapshot) => {
     if (!snapshot) return;
-    for (const r of snapshot.results || []) {
+    const changedResults = snapshot.results
+      || (snapshot.recentResults?.length ? snapshot.recentResults : (snapshot.latestResult ? [snapshot.latestResult] : []));
+    for (const r of changedResults) {
       if (r.status === "passed") onResultRef.current?.(r.modelId, "ok");
       else if (r.status === "failed" || r.status === "timeout") onResultRef.current?.(r.modelId, "error");
       else if (r.status === "testing") onResultRef.current?.(r.modelId, "testing");
     }
+    const isFinished = snapshot.status === "done" || snapshot.status === "cancelled";
     setJob((j) => (j ? {
       ...j,
       summary: snapshot.summary,
       current: snapshot.current,
       elapsedMs: snapshot.elapsedMs ?? j.elapsedMs,
-      finished: snapshot.status !== "running",
+      finished: isFinished,
       status: snapshot.status,
     } : j));
-    if (snapshot.status !== "running") {
+    if (snapshot.report) {
+      setLastReport(snapshot.report);
+      setReportDismissed(false);
+    }
+    if (isFinished) {
       activeRef.current = false;
       onBatchActiveChangeRef.current?.(false);
-      onBatchEndRef.current?.(snapshot);
+      if (!endedJobsRef.current.has(snapshot.jobId)) {
+        endedJobsRef.current.add(snapshot.jobId);
+        onBatchEndRef.current?.(snapshot);
+      }
       stopTransports();
     }
   }, [stopTransports]);
@@ -93,13 +157,26 @@ export default function ModelBatchTest({ models, disabled, disabledReason, testR
   const subscribe = useCallback((jobId) => {
     stopTransports();
     let sseFailed = false;
+    const markAlive = () => {
+      if (fallbackRef.current) { clearTimeout(fallbackRef.current); fallbackRef.current = null; }
+    };
+    const fallbackToPolling = () => {
+      if (pollRef.current || !activeRef.current) return;
+      startPolling(jobId);
+    };
     try {
       const es = new EventSource(`/api/models/test-batch/${encodeURIComponent(jobId)}/stream`);
       esRef.current = es;
+      es.addEventListener("start", (e) => {
+        markAlive();
+        try { applySnapshot(JSON.parse(e.data)); } catch {}
+      });
       es.addEventListener("update", (e) => {
+        markAlive();
         try { applySnapshot(JSON.parse(e.data)); } catch {}
       });
       es.addEventListener("done", (e) => {
+        markAlive();
         try { applySnapshot(JSON.parse(e.data)); } catch {}
         stopTransports();
       });
@@ -108,26 +185,17 @@ export default function ModelBatchTest({ models, disabled, disabledReason, testR
         sseFailed = true;
         try { es.close(); } catch {}
         esRef.current = null;
-        startPolling(jobId); // SSE unavailable (proxy buffering?) — fall back to polling
+        fallbackToPolling(); // SSE unavailable (proxy buffering?) — fall back to polling
       };
+      // SSE-first: only start polling if nothing arrives promptly.
+      fallbackRef.current = setTimeout(() => {
+        fallbackRef.current = null;
+        fallbackToPolling();
+      }, 3000);
     } catch {
-      startPolling(jobId);
+      fallbackToPolling();
     }
   }, [applySnapshot, startPolling, stopTransports]);
-
-  // Resolves when a job leaves "running" (used to sequence >200-model chunks).
-  const waitForJobDone = useCallback((jobId) => new Promise((resolve) => {
-    const check = async () => {
-      try {
-        const res = await fetch(`/api/models/test-batch/${encodeURIComponent(jobId)}`, { cache: "no-store" });
-        const snap = await res.json().catch(() => ({}));
-        applySnapshot(snap);
-        if (!activeRef.current || (snap && snap.status && snap.status !== "running")) return resolve();
-      } catch { /* keep polling */ }
-      setTimeout(check, 2000);
-    };
-    check();
-  }), [applySnapshot]);
 
   const startBatch = useCallback(async (entries) => {
     if (activeRef.current || entries.length === 0) return;
@@ -135,43 +203,33 @@ export default function ModelBatchTest({ models, disabled, disabledReason, testR
     activeRef.current = true;
     onBatchActiveChangeRef.current?.(true);
     setJob({ jobId: null, summary: null, current: null, startedAt: Date.now(), elapsedMs: 0, finished: false, status: "running" });
-    // Backend caps a single job at 200 models: run larger lists as sequential chunks.
-    const CHUNK = 200;
-    const chunks = [];
-    for (let i = 0; i < entries.length; i += CHUNK) chunks.push(entries.slice(i, i + CHUNK));
-    let cancelled = false;
-    cancelRef.current = false;
+    startAbortRef.current?.abort();
+    const controller = new AbortController();
+    startAbortRef.current = controller;
     try {
-      for (const chunk of chunks) {
-        if (cancelled || cancelRef.current) { cancelled = true; break; }
-        activeRef.current = true; // applySnapshot flips it false at each chunk end
-        const res = await fetch("/api/models/test-batch", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            models: chunk.map((m) => ({ model: m.fullModel, kind: m.kind || "llm" })),
-            concurrency,
-            timeoutMs,
-          }),
-        });
-        const data = await res.json().catch(() => ({}));
-        if (!res.ok) throw new Error(data.error || `Failed to start batch (HTTP ${res.status})`);
-        setJob((j) => ({ ...j, jobId: data.jobId, finished: false, status: "running", summary: null, current: null }));
-        subscribe(data.jobId);
-        await waitForJobDone(data.jobId);
-        if (chunks.length > 1) pollSnapshot(data.jobId);
-      }
+      const res = await fetch("/api/models/test-batch", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          models: entries.map((model) => ({ model: model.fullModel, kind: model.kind || "llm" })),
+          concurrency,
+          timeoutMs,
+        }),
+        signal: controller.signal,
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || `Failed to start batch (HTTP ${res.status})`);
+      if (!mountedRef.current || controller.signal.aborted) return;
+      setJob((current) => ({ ...current, jobId: data.jobId, finished: false, status: "running", summary: null, current: null }));
+      subscribe(data.jobId);
     } catch (e) {
-      if (activeRef.current) setBatchError(e.message);
-      cancelled = true;
-    } finally {
-      if (cancelled || !activeRef.current) {
-        activeRef.current = false;
-        onBatchActiveChangeRef.current?.(false);
-        if (cancelled) setJob(null);
-      }
+      if (e?.name === "AbortError" || !mountedRef.current) return;
+      setBatchError(e.message);
+      activeRef.current = false;
+      onBatchActiveChangeRef.current?.(false);
+      setJob(null);
     }
-  }, [pollSnapshot, subscribe, timeoutMs, concurrency]);
+  }, [subscribe, timeoutMs, concurrency]);
 
   const scopedModels = (s) => {
     if (s === "free") return models.filter((m) => m.isFree);
@@ -186,18 +244,27 @@ export default function ModelBatchTest({ models, disabled, disabledReason, testR
     startBatch(failed);
   };
 
-  const handleCancel = async () => {
+  const sendJobControl = async (action) => {
     const jobId = job?.jobId;
-    cancelRef.current = true;
     if (!jobId) return;
     try {
-      await fetch(`/api/models/test-batch/${encodeURIComponent(jobId)}/cancel`, { method: "POST" });
-    } catch {}
-    pollSnapshot(jobId);
+      const res = await fetch(`/api/models/test-batch/${encodeURIComponent(jobId)}/${action}`, { method: "POST" });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || `Could not ${action} batch`);
+      if (data && (data.summary || data.results)) applySnapshot(data);
+      else if (data?.status) setJob((j) => (j ? { ...j, status: data.status } : j));
+    } catch (error) {
+      setBatchError(error.message);
+    }
   };
 
   const failedCount = scopedModels(scope).filter((m) => testResults?.[m.id] === "error").length;
   const active = !!job && !job.finished;
+  const canControl = active && !!job.jobId;
+  const retryableTimeoutModels = useMemo(() => {
+    const modelsById = new Map(retryTimeoutModels.map((entry) => [entry.fullModel, entry]));
+    return (lastReport?.timeoutModels || []).map((fullModel) => modelsById.get(fullModel)).filter(Boolean);
+  }, [lastReport, retryTimeoutModels]);
   const summary = job?.summary;
   const done = summary ? (summary.passed + summary.failed + summary.skipped + summary.cancelled) : 0;
   const total = summary?.total ?? 0;
@@ -221,7 +288,7 @@ export default function ModelBatchTest({ models, disabled, disabledReason, testR
         )}
         <Button onClick={handleTestAll} disabled={active || disabled || scopedModels(scope).length === 0} variant="secondary">
           <span className="material-symbols-outlined text-sm mr-1">science</span>
-          {active ? "Testing..." : `Test all (${scopedModels(scope).length})`}
+          {active ? (job.status === "paused" || job.status === "pausing" ? "Paused" : "Testing...") : `Test all (${scopedModels(scope).length})`}
         </Button>
         <select
           value={String(timeoutMs)}
@@ -254,10 +321,16 @@ export default function ModelBatchTest({ models, disabled, disabledReason, testR
             Retry failed ({failedCount})
           </Button>
         )}
-        {active && (
-          <Button onClick={handleCancel} variant="ghost">
-            <span className="material-symbols-outlined text-sm mr-1">cancel</span>
-            Cancel
+        {canControl && job.status !== "paused" && job.status !== "pausing" && (
+          <Button onClick={() => sendJobControl("pause")} variant="ghost">Pause</Button>
+        )}
+        {canControl && (job.status === "paused" || job.status === "pausing") && (
+          <Button onClick={() => sendJobControl("resume")} variant="ghost">Resume</Button>
+        )}
+        {canControl && (
+          <Button onClick={() => sendJobControl("cancel")} variant="ghost">
+            <span className="material-symbols-outlined text-sm mr-1">stop</span>
+            Stop
           </Button>
         )}
         {active && summary && (
@@ -292,6 +365,54 @@ export default function ModelBatchTest({ models, disabled, disabledReason, testR
         </p>
       )}
 
+      {lastReport && !reportDismissed && (
+        <section className="mt-3 rounded-lg border border-border bg-background/60 p-3 text-xs">
+          <div className="flex flex-wrap items-center gap-2">
+            <strong className="mr-auto">Last Test Report</strong>
+            <span>{lastReport.total} tested</span>
+            <span className="text-green-500">{lastReport.workingCount} working</span>
+            <span className="text-red-500">{lastReport.failedCount} failed</span>
+            <span className="text-amber-500">{lastReport.timeoutCount} timeout</span>
+            <button type="button" onClick={() => setReportDismissed(true)} aria-label="Dismiss last test report" className="text-text-muted hover:text-primary">×</button>
+          </div>
+          <div className="mt-2 flex flex-wrap gap-2">
+            {onShowWorking && <Button onClick={onShowWorking} variant="ghost">Show Working ({lastReport.workingCount})</Button>}
+            {onDisableFailed && (
+              <Button onClick={() => onDisableFailed(lastReport)} disabled={!lastReport.failedCount} variant="ghost">
+                Disable Failed ({lastReport.failedCount})
+              </Button>
+            )}
+            {retryableTimeoutModels.length > 0 && (
+              <Button
+                onClick={() => startBatch(retryableTimeoutModels)}
+                disabled={!retryableTimeoutModels.length || active}
+                variant="ghost"
+              >
+                Retry Timeouts
+              </Button>
+            )}
+            <button type="button" onClick={() => setReportExpanded((expanded) => !expanded)} className="px-2 text-text-muted hover:text-primary">
+              {reportExpanded ? "Hide provider breakdown" : "Provider breakdown"}
+            </button>
+          </div>
+          {reportExpanded && (
+            <div className="mt-2 grid gap-1 sm:grid-cols-2">
+              {(lastReport.providers || []).map((provider) => (
+                <div key={provider.provider} className="text-text-muted">
+                  <span className="font-medium text-text-main">{provider.provider}</span>
+                  {" · "}{provider.passed} passed · {provider.failed} failed · {provider.timeout} timeout
+                </div>
+              ))}
+              {(lastReport.errorCategories || []).length > 0 && (
+                <div className="sm:col-span-2 mt-1 text-text-muted">
+                  Error categories: {lastReport.errorCategories.map((error) => `${error.category} (${error.count})`).join(", ")}
+                </div>
+              )}
+            </div>
+          )}
+        </section>
+      )}
+
       {batchError && <p className="mt-2 text-xs text-red-500 break-words">{batchError}</p>}
       {disabled && <p className="mt-2 text-[11px] text-text-muted">{disabledReason || "Add a connection for this provider to enable testing."}</p>}
     </div>
@@ -312,4 +433,7 @@ ModelBatchTest.propTypes = {
   onBatchActiveChange: PropTypes.func,
   onBatchEnd: PropTypes.func,
   scopeLocked: PropTypes.bool,
+  retryTimeoutModels: PropTypes.array,
+  onShowWorking: PropTypes.func,
+  onDisableFailed: PropTypes.func,
 };

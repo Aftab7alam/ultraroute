@@ -7,6 +7,7 @@ export async function saveModelTestResult(fullModel, result) {
   await store.set(fullModel, {
     status: result.status,
     latencyMs: result.latencyMs ?? null,
+    statusCode: result.statusCode ?? null,
     errorCode: result.errorCode ?? null,
     errorMessage: result.errorMessage ?? null,
     testedAt: result.testedAt ?? new Date().toISOString(),
@@ -26,9 +27,5 @@ export async function getModelTestResults(providerAlias) {
 
 export async function clearModelTestResults(providerAlias) {
   if (!providerAlias) return;
-  const all = await store.getAll();
-  const prefix = `${providerAlias}/`;
-  for (const key of Object.keys(all)) {
-    if (key.startsWith(prefix)) await store.remove(key);
-  }
+  await store.removeByPrefix(`${providerAlias}/`);
 }

@@ -10,6 +10,21 @@ import {
 } from "../../../../lib/auth/oidc.js";
 import { setDashboardAuthCookie } from "../../../../lib/auth/dashboardSession.js";
 
+function makeCookieStore(req, res) {
+  return {
+    get(name) {
+      const value = req.cookies?.[name];
+      return value ? { value } : undefined;
+    },
+    set(name, value, options) {
+      res.cookie(name, value, options);
+    },
+    delete(name) {
+      res.clearCookie(name, { path: "/" });
+    },
+  };
+}
+
 function clearOidcCookies(cookieStore) {
   cookieStore.delete("oidc_state");
   cookieStore.delete("oidc_nonce");
@@ -17,38 +32,38 @@ function clearOidcCookies(cookieStore) {
 }
 
 export async function GET_handler(req, res) {
-  const url = new URL('http://localhost' + req.originalUrl);
+  const url = new URL("http://localhost" + req.originalUrl);
   const error = url.searchParams.get("error");
   if (error) {
-    return res.redirect(new URL(`/login?error=${encodeURIComponent(error)}`, getPublicOrigin(request)));
+    return res.redirect(new URL(`/login?error=${encodeURIComponent(error)}`, getPublicOrigin(req)).toString());
   }
 
   const code = url.searchParams.get("code");
   const state = url.searchParams.get("state");
   if (!code || !state) {
-    return res.redirect(new URL("/login?error=oidc_missing_code", getPublicOrigin(request)));
+    return res.redirect(new URL("/login?error=oidc_missing_code", getPublicOrigin(req)).toString());
   }
 
-  const cookieStore = { get: (k) => ({ value: (req).cookies?.[k] }) };
+  const cookieStore = makeCookieStore(req, res);
   const storedState = cookieStore.get("oidc_state")?.value;
   const storedNonce = cookieStore.get("oidc_nonce")?.value;
   const codeVerifier = cookieStore.get("oidc_code_verifier")?.value;
 
   if (!storedState || !storedNonce || !codeVerifier || storedState !== state) {
     clearOidcCookies(cookieStore);
-    return res.redirect(new URL("/login?error=oidc_invalid_state", getPublicOrigin(request)));
+    return res.redirect(new URL("/login?error=oidc_invalid_state", getPublicOrigin(req)).toString());
   }
 
   try {
     const config = await getOidcRuntimeConfig();
     if (!config) {
       clearOidcCookies(cookieStore);
-      return res.redirect(new URL("/login?error=oidc_not_configured", getPublicOrigin(request)));
+      return res.redirect(new URL("/login?error=oidc_not_configured", getPublicOrigin(req)).toString());
     }
 
     const discovery = await fetchOidcDiscovery(config.issuerUrl);
     const discoveredIssuer = discovery.issuer || config.issuerUrl;
-    const redirectUri = `${getPublicOrigin(request)}/api/auth/oidc/callback`;
+    const redirectUri = `${getPublicOrigin(req)}/api/auth/oidc/callback`;
     const tokenData = await exchangeOidcCode({
       tokenEndpoint: discovery.token_endpoint,
       clientId: config.clientId,
@@ -71,16 +86,16 @@ export async function GET_handler(req, res) {
     });
 
     clearOidcCookies(cookieStore);
-    await setDashboardAuthCookie(cookieStore, request, {
+    await setDashboardAuthCookie(res, req, {
       oidc: true,
       oidcSub: payload.sub || null,
       oidcEmail: pickOidcEmail(payload) || null,
       oidcName: pickOidcDisplayName(payload),
     });
 
-    return res.redirect(new URL("/dashboard", getPublicOrigin(request)));
+    return res.redirect(new URL("/dashboard", getPublicOrigin(req)).toString());
   } catch (error) {
     clearOidcCookies(cookieStore);
-    return res.redirect(new URL(`/login?error=${encodeURIComponent(error.message || "oidc_callback_failed")}`, getPublicOrigin(request)));
+    return res.redirect(new URL(`/login?error=${encodeURIComponent(error.message || "oidc_callback_failed")}`, getPublicOrigin(req)).toString());
   }
 }

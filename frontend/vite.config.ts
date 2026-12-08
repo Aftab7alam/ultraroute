@@ -71,11 +71,22 @@ export default defineConfig(() => {
           entryFileNames: "assets/[name].[hash].js",
           chunkFileNames: "assets/[name].[hash].js",
           assetFileNames: "assets/[name].[hash][extname]",
-          // Split vendor chunks for better caching
+          // Split vendor chunks for better caching. Heavy, rarely-used libraries
+          // are isolated so routes that don't touch them never download them.
           manualChunks: {
             react: ["react", "react-dom"],
             router: ["react-router-dom"],
             zustand: ["zustand"],
+            charts: ["recharts"],
+            flow: ["@xyflow/react"],
+            editor: ["@monaco-editor/react", "monaco-editor"],
+            markdown: ["marked"],
+            dnd: [
+              "@dnd-kit/core",
+              "@dnd-kit/sortable",
+              "@dnd-kit/modifiers",
+              "@dnd-kit/utilities",
+            ],
           },
         },
       },

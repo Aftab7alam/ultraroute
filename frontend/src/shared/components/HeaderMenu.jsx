@@ -1,9 +1,11 @@
 
-import { useState, useEffect, useRef } from "react";
+import { lazy, Suspense, useState, useEffect, useRef } from "react";
 import PropTypes from "prop-types";
 import { useTheme } from "@/shared/hooks/useTheme";
-import ChangelogModal from "./ChangelogModal";
 import { ConfirmModal } from "./Modal";
+
+// Changelog pulls in `marked`; only download it when the user opens it.
+const ChangelogModal = lazy(() => import("./ChangelogModal"));
 
 function MenuItem({ icon, label, onClick, trailing, danger }) {
   return (
@@ -114,7 +116,11 @@ export default function HeaderMenu({ onLogout, isLoggedIn = true }) {
         )}
       </div>
 
-      <ChangelogModal isOpen={changelogOpen} onClose={() => setChangelogOpen(false)} />
+      {changelogOpen && (
+        <Suspense fallback={null}>
+          <ChangelogModal isOpen onClose={() => setChangelogOpen(false)} />
+        </Suspense>
+      )}
       <ConfirmModal
         isOpen={shutdownOpen}
         onClose={() => setShutdownOpen(false)}

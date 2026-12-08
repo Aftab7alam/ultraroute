@@ -19,7 +19,7 @@ export async function POST_handler(req, res) {
       defaults: { concurrency: DEFAULT_CONCURRENCY, timeoutMs: DEFAULT_TIMEOUT_MS },
     });
   } catch (error) {
-    const statusCode = error?.statusCode === 400 ? 400 : 500;
-    return res.status(statusCode).json({ error: statusCode === 400 ? error.message : "Failed to start test batch" });
+    const statusCode = [400, 409].includes(error?.statusCode) ? error.statusCode : 500;
+    return res.status(statusCode).json({ error: statusCode !== 500 ? error.message : "Failed to start test batch" });
   }
 }

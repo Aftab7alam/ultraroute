@@ -251,6 +251,11 @@ export async function saveRequestUsage(entry) {
     const promptTokens = tokens.prompt_tokens || tokens.input_tokens || 0;
     const completionTokens = tokens.completion_tokens || tokens.output_tokens || 0;
 
+    // PostgreSQL runs at READ COMMITTED, so the read-modify-write below needs a
+    // row lock (SQLite already serializes writers). Create the row first so
+    // FOR UPDATE always has something to lock.
+    const lockRows = db.driver === "postgresql";
+
     // All 3 writes (history insert, daily upsert, lifetime counter) in one transaction.
     await db.transaction(async () => {
       await db.run(
@@ -264,7 +269,19 @@ export async function saveRequestUsage(entry) {
       );
 
       const dateKey = getLocalDateKey(entry.timestamp);
-      const row = await db.get(`SELECT data FROM usageDaily WHERE dateKey = ?`, [dateKey]);
+      if (lockRows) {
+        await db.run(
+          `INSERT INTO usageDaily(dateKey, data) VALUES(?, ?) ON CONFLICT(dateKey) DO NOTHING`,
+          [dateKey, stringifyJson({
+            requests: 0, promptTokens: 0, completionTokens: 0, cost: 0,
+            byProvider: {}, byModel: {}, byAccount: {}, byApiKey: {}, byEndpoint: {},
+          })]
+        );
+      }
+      const row = await db.get(
+        `SELECT data FROM usageDaily WHERE dateKey = ?${lockRows ? " FOR UPDATE" : ""}`,
+        [dateKey]
+      );
       const day = row ? parseJson(row.data, {}) : {
         requests: 0, promptTokens: 0, completionTokens: 0, cost: 0,
         byProvider: {}, byModel: {}, byAccount: {}, byApiKey: {}, byEndpoint: {},
@@ -273,7 +290,12 @@ export async function saveRequestUsage(entry) {
       await db.run(`INSERT INTO usageDaily(dateKey, data) VALUES(?, ?) ON CONFLICT(dateKey) DO UPDATE SET data = excluded.data`, [dateKey, stringifyJson(day)]);
 
       // Atomic counter increment in same transaction
-      const cur = await db.get(`SELECT value FROM _meta WHERE key = 'totalRequestsLifetime'`);
+      if (lockRows) {
+        await db.run(`INSERT INTO _meta(key, value) VALUES('totalRequestsLifetime', '0') ON CONFLICT(key) DO NOTHING`);
+      }
+      const cur = await db.get(
+        `SELECT value FROM _meta WHERE key = 'totalRequestsLifetime'${lockRows ? " FOR UPDATE" : ""}`
+      );
       const next = (cur ? parseInt(cur.value, 10) : 0) + 1;
       await db.run(`INSERT INTO _meta(key, value) VALUES('totalRequestsLifetime', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`, [String(next)]);
     });

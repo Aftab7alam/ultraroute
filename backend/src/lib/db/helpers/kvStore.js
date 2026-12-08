@@ -31,6 +31,11 @@ export function makeKv(scope) {
       const db = await getAdapter();
       await db.run(`DELETE FROM kv WHERE scope = ? AND key = ?`, [scope, key]);
     },
+    async removeByPrefix(prefix) {
+      const db = await getAdapter();
+      const escaped = String(prefix).replace(/[\\%_]/g, (ch) => `\\${ch}`);
+      await db.run(`DELETE FROM kv WHERE scope = ? AND key LIKE ? ESCAPE '\\'`, [scope, `${escaped}%`]);
+    },
     async clear() {
       const db = await getAdapter();
       await db.run(`DELETE FROM kv WHERE scope = ?`, [scope]);

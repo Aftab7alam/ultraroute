@@ -105,8 +105,9 @@ async function start() {
   console.log("[db] initialized");
 
   const apiRouter = await buildAutoRouter();
+  const logApiRequests = process.env.ENABLE_REQUEST_LOGS === "true" || process.env.ENABLE_REQUEST_LOGS === "1";
   app.use("/api", (req, res, next) => {
-    console.log("API request:", req.method, req.url, req.originalUrl);
+    if (logApiRequests) console.log("API request:", req.method, req.url, req.originalUrl);
     apiRouter(req, res, next);
   });
 

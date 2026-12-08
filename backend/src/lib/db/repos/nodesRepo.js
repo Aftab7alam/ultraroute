@@ -38,13 +38,29 @@ async function upsert(db, n) {
   );
 }
 
+// Provider nodes are read on every chat request (alias/prefix resolution);
+// cache them briefly and invalidate on writes.
+const CACHE_TTL_MS = 5000;
+const nodesCache = new Map();
+
+function invalidateNodesCache() {
+  nodesCache.clear();
+}
+
 export async function getProviderNodes(filter = {}) {
+  const cacheKey = filter.type ? `type:${filter.type}` : "all";
+  const now = Date.now();
+  const hit = nodesCache.get(cacheKey);
+  if (hit && hit.expiresAt > now) return hit.value;
+
   const db = await getAdapter();
   const where = [];
   const params = [];
   if (filter.type) { where.push("type = ?"); params.push(filter.type); }
   const sql = `SELECT * FROM providerNodes${where.length ? ` WHERE ${where.join(" AND ")}` : ""}`;
-  return (await db.all(sql, params)).map(rowToNode);
+  const nodes = (await db.all(sql, params)).map(rowToNode);
+  nodesCache.set(cacheKey, { value: nodes, expiresAt: now + CACHE_TTL_MS });
+  return nodes;
 }
 
 export async function getProviderNodeById(id) {
@@ -66,6 +82,7 @@ export async function createProviderNode(data) {
     updatedAt: now,
   };
   await upsert(db, node);
+  invalidateNodesCache();
   return node;
 }
 
@@ -79,6 +96,7 @@ export async function updateProviderNode(id, data) {
     await upsert(db, merged);
     result = merged;
   });
+  invalidateNodesCache();
   return result;
 }
 
@@ -91,5 +109,6 @@ export async function deleteProviderNode(id) {
     removed = rowToNode(row);
     await db.run(`DELETE FROM providerNodes WHERE id = ?`, [id]);
   });
+  invalidateNodesCache();
   return removed;
 }

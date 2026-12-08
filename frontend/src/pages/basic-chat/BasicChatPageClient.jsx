@@ -364,15 +364,21 @@ export default function BasicChatPageClient() {
 
   useEffect(() => {
     if (!isHydrated) return;
-    try {
-      globalThis.localStorage.setItem(STORAGE_KEYS.sessions, JSON.stringify(sessions));
-      globalThis.localStorage.setItem(STORAGE_KEYS.activeSessionId, activeSessionId);
-      globalThis.localStorage.setItem(STORAGE_KEYS.activeProviderId, activeProviderId);
-      globalThis.localStorage.setItem(STORAGE_KEYS.draft, draft);
-    } catch {
-      // Ignore storage errors.
-    }
-  }, [isHydrated, sessions, activeSessionId, activeProviderId, draft]);
+    // Skip the serialization + write for every streamed token; the debounce
+    // below saves once the burst settles, and completing the send saves again.
+    if (isSending) return;
+    const timer = setTimeout(() => {
+      try {
+        globalThis.localStorage.setItem(STORAGE_KEYS.sessions, JSON.stringify(sessions));
+        globalThis.localStorage.setItem(STORAGE_KEYS.activeSessionId, activeSessionId);
+        globalThis.localStorage.setItem(STORAGE_KEYS.activeProviderId, activeProviderId);
+        globalThis.localStorage.setItem(STORAGE_KEYS.draft, draft);
+      } catch {
+        // Ignore storage errors.
+      }
+    }, 400);
+    return () => clearTimeout(timer);
+  }, [isHydrated, isSending, sessions, activeSessionId, activeProviderId, draft]);
 
   useEffect(() => {
     if (!isHydrated || loadingData || initializedRef.current) return;

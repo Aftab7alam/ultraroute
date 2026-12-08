@@ -20,7 +20,7 @@ describe("DATA_DIR fallback warning", () => {
       delete process.env.DATABASE_URL;
       const { getDataDir } = await import("../src/lib/dataDir.js?eacces-test");
       const resolved = getDataDir();
-      assert.ok(resolved.includes(".9router-v3"), `expected home fallback, got: ${resolved}`);
+      assert.ok(resolved.includes("9router-v3"), `expected home fallback, got: ${resolved}`);
     } finally {
       restore.mock.restore();
       delete process.env.DATA_DIR;

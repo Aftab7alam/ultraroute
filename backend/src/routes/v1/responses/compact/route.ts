@@ -26,11 +26,13 @@ export async function OPTIONS() {
  */
 export async function POST_handler(req, res) {
   await ensureInitialized();
-  const body = req.body;
+  const body = req.body && typeof req.body === "object" ? req.body : {};
   body._compact = true;
-  const newRequest = new Request(req.url, {
+
+  const fullUrl = `${req.protocol}://${req.get("host")}${req.originalUrl}`;
+  const newRequest = new Request(fullUrl, {
     method: "POST",
-    headers: request.headers,
+    headers: new Headers(req.headers),
     body: JSON.stringify(body)
   });
   return await handleChat(newRequest);

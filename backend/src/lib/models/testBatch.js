@@ -2,15 +2,21 @@ import { EventEmitter } from "node:events";
 import { randomUUID } from "node:crypto";
 import { pingModelByKind } from "../../routes/models/test/ping.js";
 import { saveModelTestResult } from "./modelTestRepo.js";
+import { makeKv } from "../db/helpers/kvStore.js";
 
-export const DEFAULT_CONCURRENCY = 4;
+export const DEFAULT_CONCURRENCY = 6;
 export const MIN_CONCURRENCY = 1;
 export const MAX_CONCURRENCY = 10;
 export const DEFAULT_TIMEOUT_MS = 15000;
 export const MIN_TIMEOUT_MS = 5000;
 export const MAX_TIMEOUT_MS = 120000;
-export const MAX_MODELS_PER_JOB = 200;
+export const MAX_MODELS_PER_JOB = 20000;
 export const JOB_TTL_MS = 30 * 60 * 1000;
+
+// Per-model transitions are coalesced into one SSE event per window; control
+// actions and completion always flush immediately.
+const UPDATE_INTERVAL_MS = 120;
+const RECENT_RESULTS_LIMIT = 10;
 
 const SECRET_PATTERNS = [
   /sk-[A-Za-z0-9-_]{8,}/g,
@@ -99,23 +105,196 @@ export function summarizeResults(results) {
   return counters;
 }
 
+function addToCounter(counters, status, delta) {
+  if (status === "passed") counters.passed += delta;
+  else if (status === "failed") counters.failed += delta;
+  else if (status === "timeout") { counters.timeout += delta; counters.failed += delta; }
+  else if (status === "skipped") counters.skipped += delta;
+  else if (status === "cancelled") counters.cancelled += delta;
+  else if (status === "testing") counters.testing += delta;
+  else counters.pending += delta;
+}
+
 const jobs = new Map();
+const persistence = makeKv("modelTestBatch");
+const jobResultStore = makeKv("modelTestBatchResults");
+let restorePromise = null;
+// Serializes cross-job cleanup (checkpoint + result rows) so a finishing job
+// can never wipe the results of the job that replaced it.
+let cleanupChain = Promise.resolve();
+
+function enqueueCleanup(task) {
+  cleanupChain = cleanupChain.catch(() => {}).then(task).catch((error) => {
+    console.error("[test-batch] cleanup failed:", error?.message || error);
+  });
+  return cleanupChain;
+}
+
+function providerKey(model) {
+  const slash = model.indexOf("/");
+  return slash > 0 ? model.slice(0, slash).toLowerCase() : "__unscoped__";
+}
+
+function serializeJob(job) {
+  return {
+    id: job.id,
+    status: job.status,
+    concurrency: job.concurrency,
+    timeoutMs: job.timeoutMs,
+    entries: job.entries,
+    createdAt: job.createdAt,
+    startedAt: job.startedAt,
+    finishedAt: job.finishedAt,
+    paused: job.paused,
+    stopping: job.stopping,
+    report: job.report,
+  };
+}
+
+// Self-healing write chain: one failed checkpoint must not block later writes,
+// and writes stay ordered so the final clear cannot be overtaken.
+function persistJob(job) {
+  job.persistChain = job.persistChain
+    .catch(() => {})
+    .then(() => persistence.set("activeJob", serializeJob(job)))
+    .catch((error) => {
+      console.error("[test-batch] checkpoint failed:", error?.message || error);
+    });
+  return job.persistChain;
+}
+
+function clearActiveCheckpoint(job) {
+  job.persistChain = job.persistChain
+    .catch(() => {})
+    .then(() => persistence.set("activeJob", null))
+    .catch((error) => {
+      console.error("[test-batch] checkpoint clear failed:", error?.message || error);
+    });
+  return job.persistChain;
+}
+
+function wakeJob(job) {
+  for (const wake of job.waiters) wake();
+  job.waiters.clear();
+}
+
+function waitForJobChange(job) {
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      job.waiters.delete(wake);
+      resolve();
+    }, 1000);
+    const wake = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    job.waiters.add(wake);
+  });
+}
+
+function emitSnapshot(job) {
+  job.emitter.emit("update", jobSnapshot(job));
+}
+
+function publishUpdate(job) {
+  if (job.updateTimer) return;
+  job.updateTimer = setTimeout(() => {
+    job.updateTimer = null;
+    emitSnapshot(job);
+  }, UPDATE_INTERVAL_MS);
+  job.updateTimer.unref?.();
+}
+
+function flushUpdate(job) {
+  if (job.updateTimer) {
+    clearTimeout(job.updateTimer);
+    job.updateTimer = null;
+  }
+  emitSnapshot(job);
+}
+
+function buildReport(job) {
+  const perProvider = new Map();
+  const errors = new Map();
+  const failedModels = [];
+  const timeoutModels = [];
+  let workingCount = 0;
+  let failedCount = 0;
+  let timeoutCount = 0;
+
+  for (const result of job.results) {
+    const provider = providerKey(result.modelId);
+    let summary = perProvider.get(provider);
+    if (!summary) {
+      summary = { provider, passed: 0, failed: 0, timeout: 0 };
+      perProvider.set(provider, summary);
+    }
+
+    if (result.status === "passed") {
+      summary.passed += 1;
+      workingCount += 1;
+      continue;
+    }
+    if (result.status !== "failed" && result.status !== "timeout") continue;
+
+    if (result.status === "timeout") {
+      summary.timeout += 1;
+      timeoutCount += 1;
+      timeoutModels.push(result.modelId);
+    } else {
+      summary.failed += 1;
+      failedCount += 1;
+      failedModels.push(result.modelId);
+    }
+
+    let category = "Other";
+    if (result.errorCode === "timeout" || result.status === "timeout") category = "Timeout";
+    else if (result.statusCode === 401) category = "401 Auth";
+    else if (result.statusCode === 403) category = "403 Restricted";
+    else if (result.statusCode === 429) category = "429 Quota";
+    else if (result.statusCode === 404) category = "404 Unsupported";
+    errors.set(category, (errors.get(category) || 0) + 1);
+  }
+
+  const errorCategories = [...errors.entries()]
+    .map(([category, count]) => ({ category, count }))
+    .sort((a, b) => b.count - a.count);
+
+  return {
+    startedAt: job.createdAt,
+    finishedAt: new Date(job.finishedAt).toISOString(),
+    durationMs: Math.max(0, job.finishedAt - job.startedAt),
+    total: job.results.length,
+    workingCount,
+    failedCount,
+    timeoutCount,
+    stopped: job.stopping,
+    providers: [...perProvider.values()].sort((a, b) => a.provider.localeCompare(b.provider)),
+    errorCategories,
+    failedModels,
+    timeoutModels,
+  };
+}
 
 function sweepExpiredJobs() {
   const now = Date.now();
   for (const [id, job] of jobs) {
-    if (job.finishedAt && now - job.finishedAt > JOB_TTL_MS) {
-      job.emitter.removeAllListeners();
-      jobs.delete(id);
-    }
+    if (!job.finishedAt || job.finalizing) continue;
+    if (now - job.finishedAt <= JOB_TTL_MS) continue;
+    if (job.updateTimer) clearTimeout(job.updateTimer);
+    job.updateTimer = null;
+    job.emitter.removeAllListeners();
+    jobs.delete(id);
   }
 }
 
 export function getJob(jobId) {
+  sweepExpiredJobs();
   return jobs.get(jobId) || null;
 }
 
 export function jobSnapshot(job) {
+  const terminal = job.status === "done" || job.status === "cancelled";
   return {
     jobId: job.id,
     status: job.status,
@@ -125,24 +304,14 @@ export function jobSnapshot(job) {
     startedAt: job.startedAt,
     finishedAt: job.finishedAt,
     elapsedMs: (job.finishedAt || Date.now()) - job.startedAt,
-    current: job.current,
-    summary: summarizeResults(job.results),
-    results: job.results,
+    current: job.testingModels.size > 0 ? job.testingModels.values().next().value : null,
+    activeModels: [...job.testingModels],
+    summary: { ...(job.summary || summarizeResults(job.results)) },
+    latestResult: job.latestResult || null,
+    recentResults: [...(job.recentResults || [])],
+    results: terminal ? job.results : undefined,
+    report: job.report || null,
   };
-}
-
-async function runPingWithRetry({ pingFn, model, kind, timeoutMs, isCancelled }) {
-  const attempts = [];
-  for (let attempt = 0; attempt < 2; attempt += 1) {
-    if (isCancelled()) return { cancelled: true, attempts };
-    const outcome = await pingFn(model, kind, timeoutMs);
-    attempts.push(outcome);
-    const code = classifyTestError(outcome);
-    if (outcome.ok) return { ok: true, outcome, code: null, attempts };
-    if (attempt === 0 && isRetriableCode(code) && !isCancelled()) continue;
-    return { ok: false, outcome, code, attempts };
-  }
-  return { ok: false, outcome: attempts[attempts.length - 1], code: "unknown", attempts };
 }
 
 function toResultRecord(entry, status, outcome, code) {
@@ -151,55 +320,292 @@ function toResultRecord(entry, status, outcome, code) {
     kind: entry.kind,
     status,
     latencyMs: outcome?.latencyMs ?? null,
+    statusCode: outcome?.status ?? null,
     errorCode: status === "passed" ? null : (code || "unknown"),
     errorMessage: status === "passed" ? null : sanitizeErrorMessage(outcome?.error),
     testedAt: new Date().toISOString(),
   };
 }
 
-async function workerLoop(job) {
-  while (true) {
-    if (job.cancelled) return;
-    const entry = job.queue.shift();
-    if (!entry) return;
-    const record = job.results.find((r) => r.modelId === entry.model);
-    record.status = "testing";
-    job.current = entry.model;
-    job.emitter.emit("update", jobSnapshot(job));
-
-    let finalRecord;
-    try {
-      const { cancelled, ok, outcome, code } = await runPingWithRetry({
-        pingFn: job.pingFn,
-        model: entry.model,
-        kind: entry.kind,
-        timeoutMs: job.timeoutMs,
-        isCancelled: () => job.cancelled,
-      });
-      if (cancelled || job.cancelled) {
-        finalRecord = { ...record, status: "cancelled", testedAt: new Date().toISOString() };
-      } else if (ok) {
-        finalRecord = toResultRecord(entry, "passed", outcome, null);
-      } else {
-        finalRecord = toResultRecord(entry, code === "timeout" ? "timeout" : "failed", outcome, code);
-      }
-    } catch (err) {
-      const message = err?.message || String(err);
-      const code = classifyTestError({ status: null, error: message });
-      finalRecord = toResultRecord(entry, "failed", { error: message }, code);
-    }
-
-    Object.assign(record, finalRecord);
-    job.current = null;
-    if (finalRecord.status === "passed" || finalRecord.status === "failed" || finalRecord.status === "timeout") {
-      try {
-        await job.persistFn(entry.model, finalRecord);
-      } catch (err) {
-        console.error("[test-batch] persist failed:", err?.message || err);
-      }
-    }
-    job.emitter.emit("update", jobSnapshot(job));
+// Applies a result patch and keeps the O(1) maps/counters in sync.
+function applyResult(job, record, patch) {
+  const previousStatus = record.status;
+  Object.assign(record, patch);
+  const nextStatus = record.status;
+  if (nextStatus !== previousStatus) {
+    addToCounter(job.summary, previousStatus, -1);
+    addToCounter(job.summary, nextStatus, 1);
+    if (nextStatus === "testing") job.testingModels.add(record.modelId);
+    else job.testingModels.delete(record.modelId);
   }
+  return previousStatus;
+}
+
+function rememberResult(job, record) {
+  job.latestResult = { ...record };
+  const copy = { ...record };
+  job.recentResults.push(copy);
+  if (job.recentResults.length > RECENT_RESULTS_LIMIT) job.recentResults.shift();
+}
+
+async function runPingWithRetry({ pingFn, model, kind, timeoutMs }) {
+  const attempts = [];
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const outcome = await pingFn(model, kind, timeoutMs);
+    attempts.push(outcome);
+    const code = classifyTestError(outcome);
+    if (outcome.ok) return { ok: true, outcome, code: null };
+    if (attempt === 0 && isRetriableCode(code)) continue;
+    return { ok: false, outcome, code };
+  }
+  return { ok: false, outcome: attempts[attempts.length - 1], code: "unknown" };
+}
+
+async function runOneModel(job, entry) {
+  const record = job.resultsByModel.get(entry.model);
+  if (!record) return;
+  applyResult(job, record, { status: "testing" });
+  publishUpdate(job);
+
+  let finalRecord;
+  try {
+    const { ok, outcome, code } = await runPingWithRetry({
+      pingFn: job.pingFn,
+      model: entry.model,
+      kind: entry.kind,
+      timeoutMs: job.timeoutMs,
+    });
+    finalRecord = ok
+      ? toResultRecord(entry, "passed", outcome, null)
+      : toResultRecord(entry, code === "timeout" ? "timeout" : "failed", outcome, code);
+  } catch (err) {
+    const message = err?.message || String(err);
+    const code = classifyTestError({ status: err?.status || null, error: message });
+    finalRecord = toResultRecord(entry, code === "timeout" ? "timeout" : "failed", {
+      error: message,
+      status: err?.status || null,
+    }, code);
+  }
+
+  applyResult(job, record, finalRecord);
+  rememberResult(job, record);
+  await job.persistFn(entry.model, finalRecord);
+  await jobResultStore.set(`${job.id}:${entry.model}`, finalRecord);
+  publishUpdate(job);
+}
+
+async function finalizeJob(job, status) {
+  if (job.finalizing || job.finishedAt) return;
+  job.finalizing = true;
+  job.finishedAt = Date.now();
+  job.status = status;
+  job.report = buildReport(job);
+
+  // Enqueue cleanup before notifying so a replacement job waits for it.
+  const cleanupPromise = enqueueCleanup(async () => {
+    try {
+      await persistence.set("lastModelTestReport", job.report);
+    } catch (error) {
+      console.error("[test-batch] report persistence failed:", error?.message || error);
+    }
+    await clearActiveCheckpoint(job);
+    await jobResultStore.clear();
+  });
+
+  if (job.updateTimer) {
+    clearTimeout(job.updateTimer);
+    job.updateTimer = null;
+  }
+  const snapshot = jobSnapshot(job);
+  job.emitter.emit("update", snapshot);
+  job.emitter.emit("done", snapshot);
+
+  try {
+    await cleanupPromise;
+  } finally {
+    job.finalizing = false;
+  }
+}
+
+async function runScheduler(job) {
+  if (job.schedulerRunning) return;
+  job.schedulerRunning = true;
+  try {
+    while (true) {
+      if (job.stopping) {
+        if (job.activeTasks.size === 0) break;
+        await Promise.race(job.activeTasks);
+        continue;
+      }
+      if (job.paused) {
+        if (job.activeTasks.size > 0) {
+          await Promise.race(job.activeTasks);
+          continue;
+        }
+        if (job.status !== "paused") {
+          job.status = "paused";
+          await persistJob(job);
+          flushUpdate(job);
+        }
+        await waitForJobChange(job);
+        continue;
+      }
+
+      while (job.activeTasks.size < job.concurrency && job.queue.length > 0) {
+        const index = job.queue.findIndex((entry) => (job.providerCounts.get(providerKey(entry.model)) || 0) < 2);
+        if (index < 0) break;
+        const [entry] = job.queue.splice(index, 1);
+        const key = providerKey(entry.model);
+        job.providerCounts.set(key, (job.providerCounts.get(key) || 0) + 1);
+        let task;
+        task = runOneModel(job, entry)
+          .catch(async (error) => {
+            console.error("[test-batch] model test failed:", error?.message || error);
+            const result = job.resultsByModel.get(entry.model);
+            if (result?.status === "testing") {
+              applyResult(job, result, toResultRecord(entry, "failed", { error: error?.message || String(error) }, "unknown"));
+              rememberResult(job, result);
+              await job.persistFn(entry.model, result);
+              await jobResultStore.set(`${job.id}:${entry.model}`, result);
+              publishUpdate(job);
+            }
+          })
+          .finally(() => {
+            job.activeTasks.delete(task);
+            const count = job.providerCounts.get(key) || 1;
+            if (count <= 1) job.providerCounts.delete(key);
+            else job.providerCounts.set(key, count - 1);
+            wakeJob(job);
+          });
+        job.activeTasks.add(task);
+      }
+
+      if (job.queue.length === 0 && job.activeTasks.size === 0) break;
+      if (job.activeTasks.size > 0) await Promise.race(job.activeTasks);
+      else await waitForJobChange(job);
+    }
+
+    if (job.stopping) {
+      const testedAt = new Date().toISOString();
+      for (const result of job.results) {
+        if (result.status === "pending" || result.status === "testing") {
+          applyResult(job, result, { status: "cancelled", testedAt });
+        }
+      }
+    }
+    await finalizeJob(job, job.stopping ? "cancelled" : "done");
+  } catch (error) {
+    console.error("[test-batch] scheduler failed:", error?.message || error);
+    await finalizeJob(job, "done");
+  } finally {
+    job.schedulerRunning = false;
+  }
+}
+
+function attachRuntimeState(job, results) {
+  job.results = results;
+  job.resultsByModel = new Map(results.map((result) => [result.modelId, result]));
+  job.testingModels = new Set(results.filter((result) => result.status === "testing").map((result) => result.modelId));
+  job.summary = summarizeResults(results);
+  job.recentResults = [];
+  job.latestResult = null;
+  job.updateTimer = null;
+  job.finalizing = false;
+  job.emitter = new EventEmitter();
+  job.emitter.setMaxListeners(0);
+  job.activeTasks = new Set();
+  job.providerCounts = new Map();
+  job.waiters = new Set();
+  job.persistChain = Promise.resolve();
+  job.schedulerRunning = false;
+  return job;
+}
+
+async function clearJobResults() {
+  await jobResultStore.clear();
+}
+
+function isTerminal(job) {
+  return job.status === "done" || job.status === "cancelled";
+}
+
+function isControllable(job) {
+  return !!job && !job.finalizing && !isTerminal(job);
+}
+
+async function createJobFromCheckpoint(checkpoint) {
+  const entries = checkpoint.entries || [];
+  const storedResults = await jobResultStore.getAll();
+  const results = entries.map((entry) => ({
+    modelId: entry.model,
+    kind: entry.kind,
+    status: "pending",
+    latencyMs: null,
+    statusCode: null,
+    errorCode: null,
+    errorMessage: null,
+    testedAt: null,
+    ...(storedResults[`${checkpoint.id}:${entry.model}`] || {}),
+  }));
+  const completedModels = new Set(results
+    .filter((result) => result.status === "passed" || result.status === "failed" || result.status === "timeout")
+    .map((result) => result.modelId));
+  const queue = entries.filter((entry) => !completedModels.has(entry.model));
+  const paused = checkpoint.status === "paused" || checkpoint.status === "pausing";
+  const stopping = checkpoint.status === "stopping";
+
+  const job = {
+    id: checkpoint.id,
+    status: stopping ? "stopping" : (paused ? "paused" : "running"),
+    concurrency: checkpoint.concurrency,
+    timeoutMs: checkpoint.timeoutMs,
+    entries,
+    queue,
+    createdAt: checkpoint.createdAt,
+    startedAt: checkpoint.startedAt,
+    finishedAt: null,
+    paused,
+    stopping,
+    report: null,
+    pingFn: (model, kind, ms) => pingModelByKind(model, kind, undefined, ms),
+    persistFn: saveModelTestResult,
+  };
+  return attachRuntimeState(job, results);
+}
+
+async function restoreActiveJob() {
+  if (!restorePromise) {
+    restorePromise = (async () => {
+      const checkpoint = await persistence.get("activeJob");
+      if (!checkpoint?.id || !Array.isArray(checkpoint.entries)) return;
+      if (checkpoint.report || checkpoint.status === "done" || checkpoint.status === "cancelled") {
+        await persistence.set("activeJob", null);
+        await jobResultStore.clear();
+        return;
+      }
+      const job = await createJobFromCheckpoint(checkpoint);
+      jobs.set(job.id, job);
+      void runScheduler(job);
+    })().catch((error) => {
+      restorePromise = null;
+      throw error;
+    });
+  }
+  await restorePromise;
+}
+
+export async function getActiveTestJob() {
+  await restoreActiveJob();
+  sweepExpiredJobs();
+  let job = null;
+  for (const item of jobs.values()) {
+    if (!isTerminal(item) && !item.finalizing) job = item;
+  }
+  return job;
+}
+
+export async function getLastTestReportRecord() {
+  return persistence.get("lastModelTestReport");
 }
 
 export async function createTestJob({ models, concurrency, timeoutMs, pingFn, persistFn }) {
@@ -210,65 +616,88 @@ export async function createTestJob({ models, concurrency, timeoutMs, pingFn, pe
   if (entries.length > MAX_MODELS_PER_JOB) {
     throw Object.assign(new Error(`Too many models (max ${MAX_MODELS_PER_JOB})`), { statusCode: 400 });
   }
+  await restoreActiveJob();
   sweepExpiredJobs();
+  const activeJob = [...jobs.values()].find((item) => !isTerminal(item) && !item.finalizing);
+  if (activeJob) throw Object.assign(new Error("A model test batch is already active"), { statusCode: 409 });
+
+  // Wait for the previous job's checkpoint/result cleanup before writing ours.
+  await cleanupChain.catch(() => {});
+  await clearJobResults();
 
   const job = {
     id: randomUUID(),
     status: "running",
     concurrency: clampConcurrency(concurrency),
     timeoutMs: clampTimeoutMs(timeoutMs),
+    entries,
     queue: [...entries],
-    results: entries.map((e) => ({
-      modelId: e.model,
-      kind: e.kind,
-      status: "pending",
-      latencyMs: null,
-      errorCode: null,
-      errorMessage: null,
-      testedAt: null,
-    })),
-    current: null,
-    cancelled: false,
     createdAt: new Date().toISOString(),
     startedAt: Date.now(),
     finishedAt: null,
-    emitter: new EventEmitter(),
+    paused: false,
+    stopping: false,
+    report: null,
     pingFn: pingFn || ((model, kind, ms) => pingModelByKind(model, kind, undefined, ms)),
     persistFn: persistFn || saveModelTestResult,
   };
+  attachRuntimeState(job, entries.map((entry) => ({
+    modelId: entry.model,
+    kind: entry.kind,
+    status: "pending",
+    latencyMs: null,
+    statusCode: null,
+    errorCode: null,
+    errorMessage: null,
+    testedAt: null,
+  })));
+
   jobs.set(job.id, job);
+  await persistJob(job);
+  void runScheduler(job);
+  return job;
+}
 
-  const workers = Array.from({ length: Math.min(job.concurrency, entries.length) }, () => workerLoop(job));
-  Promise.all(workers).then(() => {
-    if (job.cancelled) {
-      for (const r of job.results) {
-        if (r.status === "pending" || r.status === "testing") {
-          r.status = "cancelled";
-          r.testedAt = new Date().toISOString();
-        }
-      }
-      job.status = "cancelled";
-    } else {
-      job.status = "done";
-    }
-    job.current = null;
-    job.finishedAt = Date.now();
-    job.emitter.emit("update", jobSnapshot(job));
-    job.emitter.emit("done", jobSnapshot(job));
-  }).catch((err) => {
-    console.error("[test-batch] worker error:", err?.message || err);
-    job.status = "done";
-    job.finishedAt = Date.now();
-    job.emitter.emit("done", jobSnapshot(job));
-  });
+function requestJobChange(job) {
+  persistJob(job);
+  wakeJob(job);
+  flushUpdate(job);
+}
 
+export function pauseTestJob(jobId) {
+  const job = jobs.get(jobId);
+  if (!isControllable(job) || job.stopping) return null;
+  if (job.paused || job.status === "pausing") return job;
+  job.paused = true;
+  job.status = "pausing";
+  requestJobChange(job);
+  return job;
+}
+
+export function resumeTestJob(jobId) {
+  const job = jobs.get(jobId);
+  if (!isControllable(job)) return null;
+  if (!job.paused && !job.stopping && job.status === "running") return job;
+  job.paused = false;
+  job.stopping = false;
+  job.status = "running";
+  requestJobChange(job);
+  void runScheduler(job);
   return job;
 }
 
 export function cancelTestJob(jobId) {
   const job = jobs.get(jobId);
-  if (!job) return null;
-  if (job.status !== "running") return job;
-  job.cancelled = true;
+  if (!isControllable(job)) return null;
+  if (job.stopping) return job;
+  job.stopping = true;
+  job.paused = false;
+  job.status = "stopping";
+  requestJobChange(job);
+  void runScheduler(job);
   return job;
 }
+
+// Unref'd periodic sweep so finished jobs expire even when nobody polls.
+const sweepTimer = setInterval(sweepExpiredJobs, 60 * 1000);
+sweepTimer.unref?.();
