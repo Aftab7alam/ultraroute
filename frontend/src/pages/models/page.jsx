@@ -8,6 +8,7 @@ import { buildActiveModelCatalog, normalizeProviderKey, READY_NO_AUTH_PROVIDER_I
 import { modelPrimaryLabel, hasDistinctDisplayName } from "@/shared/utils/modelDisplay";
 import { cachedJson, invalidateCache } from "@/shared/utils/cachedJson";
 import ModelBatchTest from "../providers/components/ModelBatchTest";
+import AutoTestPanel from "./components/AutoTestPanel";
 
 const MODEL_TYPE_FILTERS = [
   ["chat", "Chat"],
@@ -619,6 +620,12 @@ export default function ModelsPage() {
     setStatusFilter("working");
     setPage(1);
   }, []);
+  // A scheduled or manual auto-test changes disabled flags and test results,
+  // so refresh everything the page reads once the run ends.
+  const handleAutoRunFinished = useCallback(() => {
+    invalidateCache("/api/models/");
+    refresh({ force: true });
+  }, [refresh]);
 
   const providerOptions = useMemo(() => {
     // Count what the user would actually see for each provider: static models
@@ -731,6 +738,8 @@ export default function ModelsPage() {
           </button>
         ))}
       </div>
+
+      <AutoTestPanel providers={providerOptions} onRunFinished={handleAutoRunFinished} />
 
       <ModelBatchTest
         models={batchModels}

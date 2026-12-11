@@ -221,22 +221,36 @@ export async function getAutoTestSettings() {
   return merged;
 }
 
-export async function updateAutoTestSettings(patch = {}) {
-  const current = await getAutoTestSettings();
-  const merged = sanitizeAutoTestSettings({ ...current, ...(patch || {}) });
-  if (!merged.enabled) {
-    merged.nextRunAt = null;
-  } else if (
-    patch.enabled === true
-    || patch.runAt !== undefined
-    || patch.timezone !== undefined
-    || !merged.nextRunAt
-  ) {
-    merged.nextRunAt = computeNextRunAt(merged.runAt, merged.timezone);
-  }
-  await updateSettings({ [AUTO_TEST_CACHE_KEY]: merged });
-  return merged;
+/**
+ * Builds the settings updater around a settings store so the merge and
+ * schedule-anchor rules can be tested with an in-memory store (no database).
+ */
+export function createAutoTestSettingsUpdater({ read, write }) {
+  return async (patch = {}) => {
+    const current = sanitizeAutoTestSettings(await read());
+    if (current.enabled && !current.nextRunAt) {
+      current.nextRunAt = computeNextRunAt(current.runAt, current.timezone);
+    }
+    const merged = sanitizeAutoTestSettings({ ...current, ...(patch || {}) });
+    if (!merged.enabled) {
+      merged.nextRunAt = null;
+    } else if (
+      patch.enabled === true
+      || patch.runAt !== undefined
+      || patch.timezone !== undefined
+      || !merged.nextRunAt
+    ) {
+      merged.nextRunAt = computeNextRunAt(merged.runAt, merged.timezone);
+    }
+    await write({ [AUTO_TEST_CACHE_KEY]: merged });
+    return merged;
+  };
 }
+
+export const updateAutoTestSettings = createAutoTestSettingsUpdater({
+  read: async () => (await getSettings())[AUTO_TEST_CACHE_KEY],
+  write: (patch) => updateSettings(patch),
+});
 
 export function publicAutoTestSettings(settings) {
   const { failureStreaks, ...rest } = settings || {};

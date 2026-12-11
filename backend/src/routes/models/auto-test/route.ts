@@ -4,6 +4,7 @@ import {
   runAutoTest,
   cancelAutoTestRun,
 } from "../../../lib/models/autoTest.js";
+import { getActiveTestJob, getLastTestReportRecord } from "../../../lib/models/testBatch.js";
 
 export const dynamic = "force-dynamic";
 export const revalidate = 0;
@@ -14,7 +15,16 @@ const NO_STORE = { "Cache-Control": "no-store" };
 export async function GET_handler(req, res) {
   try {
     res.set(NO_STORE);
-    return res.json(await getAutoTestStatus());
+    const status = await getAutoTestStatus();
+    const [lastModelTestReport, progress] = await Promise.all([
+      getLastTestReportRecord().catch(() => null),
+      getActiveTestJob().catch(() => null),
+    ]);
+    return res.json({
+      ...status,
+      lastModelTestReport: lastModelTestReport ?? null,
+      progress: progress ?? null,
+    });
   } catch (error) {
     console.error("[auto-test] status failed:", error);
     return res.status(500).json({ error: "Could not read auto-test settings" });

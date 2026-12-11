@@ -10,6 +10,7 @@ import { authMiddleware } from "./middleware/auth.js";
 import { buildAutoRouter } from "./autoRouter.js";
 import { getDbDiagnostics } from "./lib/db/diagnostics.js";
 import { initDb } from "./lib/db/index.js";
+import { startAutoTestScheduler } from "./lib/models/autoTest.js";
 
 const PORT = Number(process.env.PORT) || 3001;
 const FRONTEND_ORIGIN = process.env.FRONTEND_ORIGIN || "http://localhost:5177";
@@ -103,6 +104,16 @@ async function start() {
 
   await initDb();
   console.log("[db] initialized");
+
+  // The auto-test scheduler reads its settings on the first tick, so it must
+  // start after initDb(). A failure here must never keep the API from booting.
+  try {
+    startAutoTestScheduler();
+    console.log("[auto-test] scheduler started (30s tick)");
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    console.error(`[auto-test] scheduler failed to start: ${message}`);
+  }
 
   const apiRouter = await buildAutoRouter();
   const logApiRequests = process.env.ENABLE_REQUEST_LOGS === "true" || process.env.ENABLE_REQUEST_LOGS === "1";
