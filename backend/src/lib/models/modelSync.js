@@ -4,6 +4,8 @@ import { makeKv } from "../db/helpers/kvStore.js";
 import { getProviderConnections } from "../localDb.js";
 import { fetchConnectionModels, mergeConnectionModels } from "./modelDiscovery.js";
 import { normalizeSyncSettings } from "./autoAdd.js";
+import { upsertModelMetadata } from "./modelMetadata.js";
+import { normalizeModelKind } from "./modelKind.js";
 
 export { normalizeSyncSettings };
 
@@ -70,6 +72,30 @@ export async function clearSyncedModels(storageAlias) {
   return removed;
 }
 
+/**
+ * Record everything the provider itself declared, with `source: "provider"`.
+ * Missing values are skipped, never defaulted — an absent context window stays
+ * unknown instead of becoming a fabricated 200k.
+ */
+async function persistDiscoveredMetadata(storageAlias, discovered) {
+  const tasks = [];
+  for (const m of discovered || []) {
+    if (!m?.id) continue;
+    const patch = {};
+    if (m.contextLength !== null && m.contextLength !== undefined) patch.contextLength = m.contextLength;
+    if (m.maxOutputTokens !== null && m.maxOutputTokens !== undefined) patch.maxOutputTokens = m.maxOutputTokens;
+    if (m.pricing) patch.pricing = m.pricing;
+    if (m.modalities) patch.modalities = m.modalities;
+    const kind = normalizeModelKind(m.type);
+    if (kind) patch.kind = kind;
+    if (Object.keys(patch).length === 0) continue;
+    tasks.push(
+      upsertModelMetadata(`${storageAlias}/${m.id}`, patch, "provider").catch(() => null)
+    );
+  }
+  if (tasks.length > 0) await Promise.allSettled(tasks);
+}
+
 // Persist discovered models: add new, update changed metadata, mark stale ones
 // that disappeared upstream. Manual stores (aliases/custom) are never touched.
 export async function persistDiscovered({ storageAlias, discovered, manualIds }) {
@@ -126,7 +152,18 @@ export async function persistDiscovered({ storageAlias, discovered, manualIds })
     stale += 1;
   }
 
+  await persistDiscoveredMetadata(storageAlias, discovered);
+
   return { added, updated, stale };
+}
+
+// Catalog enrichment is optional and must never delay or fail a sync. The
+// dynamic import avoids a cycle (modelCatalog reads synced models).
+function afterSyncCatalogEnrich() {
+  if (String(process.env.MODEL_CATALOG_ENRICH || "").trim().toLowerCase() === "off") return;
+  import("./modelCatalog.js")
+    .then((mod) => mod.enrichModelsWithCatalog())
+    .catch(() => {});
 }
 
 const jobs = new Map();
@@ -211,6 +248,7 @@ async function runSyncJob(job) {
           job.summary.added = persist.added;
           job.summary.updated = persist.updated;
           job.summary.stale = persist.stale;
+          afterSyncCatalogEnrich();
           const stamped = await markSyncTimestamp(job.providerId);
           job.summary.lastSyncAt = stamped.lastSyncAt;
           job.summary.durationMs = Date.now() - startedAt;
@@ -299,6 +337,7 @@ async function runSyncJob(job) {
     job.summary.added = persist.added;
     job.summary.updated = persist.updated;
     job.summary.stale = persist.stale;
+    afterSyncCatalogEnrich();
     // A partial sync (some connections failed) still refreshes the catalog from
     // the connections that DID answer, so this is recorded explicitly.
     job.summary.partial = job.summary.failed > 0;

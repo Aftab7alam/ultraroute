@@ -24,9 +24,70 @@ function baseUrl() {
 function inferType(id) {
   const lower = String(id || "").toLowerCase();
   if (lower.includes("embed")) return "embedding";
-  if (lower.includes("tts") || lower.includes("whisper") || lower.includes("transcri")) return "stt";
-  if (lower.includes("image") || lower.includes("dall-e") || lower.includes("t2i") || lower.includes("i2i")) return "image";
+  // Speech-to-text before text-to-speech: "whisper", "transcribe" and
+  // "speech-to-text" are all transcription models.
+  if (lower.includes("whisper") || lower.includes("transcri") || lower.includes("speech-to-text") || lower.includes("speechtotext") || /\bstt\b/.test(lower)) return "stt";
+  if (lower.includes("tts") || lower.includes("text-to-speech") || lower.includes("texttospeech") || lower.includes("voice") || lower.includes("polly")) return "tts";
+  if (lower.includes("image") || lower.includes("dall-e") || lower.includes("flux") || lower.includes("t2i") || lower.includes("i2i")) return "image";
+  if (lower.includes("video") || lower.includes("veo") || lower.includes("kling") || lower.includes("sora")) return "video";
   return "llm";
+}
+
+function positiveNumber(value) {
+  const n = Number(value);
+  return Number.isFinite(n) && n >= 0 ? n : null;
+}
+
+/**
+ * Pricing as declared by the upstream discovery response, normalised int
+ * dollars per 1M tokens. Two conventions exist and are told apart by key name,
+ * never by guessing a magnitude:
+ *   - `prompt` / `completion` are per-token (OpenRouter convention) → ×1e6
+ *   - `input` / `output` are already per-1M (models.dev convention)
+ * Returns null when the upstream declared nothing numeric.
+ */
+export function normalizeDiscoveredPricing(pricing) {
+  if (!pricing || typeof pricing !== "object") return null;
+  const perToken = Object.prototype.hasOwnProperty.call(pricing, "prompt")
+    || Object.prototype.hasOwnProperty.call(pricing, "completion");
+  const scale = perToken ? 1e6 : 1;
+  const pick = (...keys) => {
+    for (const key of keys) {
+      const n = positiveNumber(pricing[key]);
+      if (n !== null) return n * scale;
+    }
+    return null;
+  };
+  const input = pick("prompt", "input");
+  const output = pick("completion", "output");
+  const cacheRead = pick("input_cache_read", "cache_read", "cacheRead");
+  const cacheWrite = pick("input_cache_write", "cache_write", "cacheWrite");
+  if (input === null && output === null && cacheRead === null && cacheWrite === null) return null;
+  return { input, output, cacheRead, cacheWrite, per: "1M", currency: "USD" };
+}
+
+function normalizeStringList(value) {
+  if (!Array.isArray(value)) return null;
+  const list = [...new Set(value
+    .map((item) => String(item || "").trim().toLowerCase())
+    .filter((item) => item && item.length <= 40))];
+  return list.length > 0 ? list : null;
+}
+
+/**
+ * Declared modalities only. `architecture.input_modalities` is the OpenRouter
+ * shape; `input_modalities` / `modalities` cover OpenAI-compatible extras.
+ */
+export function normalizeDiscoveredModalities(entry) {
+  const input = normalizeStringList(entry?.architecture?.input_modalities)
+    || normalizeStringList(entry?.input_modalities)
+    || normalizeStringList(entry?.modalities?.input)
+    || normalizeStringList(Array.isArray(entry?.modalities) ? entry.modalities : null);
+  const output = normalizeStringList(entry?.architecture?.output_modalities)
+    || normalizeStringList(entry?.output_modalities)
+    || normalizeStringList(entry?.modalities?.output);
+  if (!input && !output) return null;
+  return { input: input || [], output: output || [] };
 }
 
 function inferApiFormat(provider) {
@@ -65,6 +126,8 @@ export function normalizeDiscoveredModel(entry, { provider, connectionId }) {
     type: entry?.type || inferType(id),
     contextLength: toNumberOrNull(entry?.context_length ?? entry?.contextLength ?? entry?.context_window),
     maxOutputTokens: toNumberOrNull(entry?.max_output_tokens ?? entry?.maxOutputTokens),
+    pricing: normalizeDiscoveredPricing(entry?.pricing),
+    modalities: normalizeDiscoveredModalities(entry),
     isFree: inferFree(entry),
     upstreamModelId: entry?.upstreamModelId || null,
     quotaFamily: entry?.quotaFamily || null,

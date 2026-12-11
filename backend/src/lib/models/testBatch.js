@@ -31,49 +31,111 @@ export function sanitizeErrorMessage(message) {
   return out;
 }
 
+// Verdict codes that must never cost a model its place in the catalog. A
+// provider connection problem is not a model problem.
+export const NEVER_DISABLE_CODES = Object.freeze(new Set([
+  "timeout",
+  "rate_limited",
+  "network",
+  "not_configured",
+  "not_applicable",
+  "auth",
+  "billing",
+  "probe_mismatch",
+]));
+
+// Codes whose failure is caused by the provider connection rather than the
+// model itself. After one of these the provider is treated as dead for the
+// rest of the run and its remaining models are skipped without a network call.
+const DEAD_PROVIDER_CODES = new Set(["auth", "billing"]);
+
+const PARAMETER_WORDS = /(size|voice|duration|prompt|input|unsupported parameter|invalid parameter|required field|response_format|max_tokens|temperature|aspect|dimension)/i;
+
+/**
+ * Ordered error classification. Each row is intentional: the first match wins.
+ * `auth` and `billing` are connection-level facts, never model verdicts.
+ * `probe_mismatch` means our probe payload did not fit the provider — it says
+ * nothing bad about the model.
+ */
 export function classifyTestError({ status, error }) {
   const msg = String(error || "").toLowerCase();
+
+  // 1. timeout
   if (msg.includes("timeout") || msg.includes("timed out") || msg.includes("aborted") || msg.includes("timeouterror")) {
     return "timeout";
   }
-  // Configuration, not a model verdict: the provider has no usable
-  // connection, so nothing about the model was actually tested.
-  if (msg.includes("no active credentials") || msg.includes("no credentials for")
-    || msg.includes("not configured") || msg.includes("missing api key")) {
-    return "not_configured";
+
+  // 2. network / transport
+  if (msg.includes("econnrefused") || msg.includes("econnreset") || msg.includes("etimedout")
+    || msg.includes("enotfound") || msg.includes("econn") || msg.includes("socket")
+    || msg.includes("fetch failed") || msg.includes("network") || msg.includes("dns")) {
+    return "network";
   }
-  if (status === 401 || status === 403 || msg.includes("unauthorized") || msg.includes("invalid api key")
-    || msg.includes("authentication") || msg.includes("forbidden")) {
+
+  // 3. authentication (non-retriable; never disables a model)
+  if (status === 401 || status === 403
+    || msg.includes("unauthorized") || msg.includes("authorized")
+    || msg.includes("invalid api key") || msg.includes("authentication")
+    || msg.includes("forbidden") || msg.includes("401") || msg.includes("403")) {
     return "auth";
   }
-  if (status === 429 || msg.includes("rate limit") || msg.includes("too many requests") || msg.includes("quota")) {
+
+  // 4. billing / plan / free-tier quota (non-retriable, not a model failure)
+  if (msg.includes("insufficient") || msg.includes("no credits") || msg.includes("credit")
+    || msg.includes("quota exceeded") || msg.includes("billing") || msg.includes("payment required")
+    || msg.includes("free tier") || msg.includes("freetier") || msg.includes("plan required")
+    || msg.includes("subscription required") || msg.includes("upgrade")) {
+    return "billing";
+  }
+
+  // 5. missing configuration / no connection
+  if (msg.includes("no active credentials") || msg.includes("no credentials")
+    || msg.includes("missing api key") || msg.includes("api key not set")
+    || msg.includes("not configured") || msg.includes("no connection")
+    || msg.includes("credentials not found")) {
+    return "not_configured";
+  }
+
+  // 6. rate limiting
+  if (status === 429 || msg.includes("rate limit") || msg.includes("too many requests")) {
     return "rate_limited";
   }
-  // A 404 that names the model means the id is gone/renamed upstream —
-  // "deprecated" (amber), not a broken provider.
+
+  // 7. a 404 that names the model means the id is gone/renamed upstream.
   if (status === 404 && msg.includes("model")) return "deprecated";
+
+  // 8. any other 404
   if (status === 404 || msg.includes("not found") || msg.includes("no such model") || msg.includes("unknown model")) {
     return "not_found";
   }
-  if (msg.includes("econnrefused") || msg.includes("enotfound") || msg.includes("network")
-    || msg.includes("fetch failed") || msg.includes("socket") || msg.includes("econnreset") || msg.includes("etimedout")) {
-    return "network";
+
+  // 9. 400/422 naming a request parameter: our probe payload is wrong for this
+  // provider, not the model. Never retried, never disables, never a failure.
+  if ((status === 400 || status === 422) && PARAMETER_WORDS.test(msg)) {
+    return "probe_mismatch";
   }
-  // Provider/route refusals are not failures: the model exists, the provider
-  // just does not serve this kind on this route. Never retried, never counted
-  // as failed, never a strike for auto-disable.
+
+  // 10. provider does not offer this kind/route — the model exists.
   if (msg.includes("does not support") || msg.includes("not supported")
     || msg.includes("unsupported model") || msg.includes("unsupported type")
-    || msg.includes("unsupported route") || msg.includes("not_applicable")) {
+    || msg.includes("unsupported route") || msg.includes("not_applicable")
+    // Phase B3: STT providers reject the probe tone as "silence"/"no speech".
+    // That is a probe-audio limitation, not a broken model.
+    || msg.includes("no speech") || msg.includes("empty audio") || msg.includes("silence")
+    || msg.includes("unsupported audio") || msg.includes("invalid audio")) {
     return "not_applicable";
   }
+
+  // 11. other HTTP errors
   if (status && status >= 400) return "provider";
+
+  // 12. unknown
   return "unknown";
 }
 
 // Retried once on a second attempt with a trivial prompt. Transient/ambiguous
-// verdicts qualify; auth, quota, configuration and not-applicable do not —
-// retrying those only spends money or burns a quota-limited account.
+// verdicts qualify; auth, billing, quota, configuration and not-applicable do
+// not — retrying those only spends money or burns a quota-limited account.
 export function isRetriableCode(code) {
   return code === "timeout" || code === "network"
     || code === "provider" || code === "unknown";
@@ -261,6 +323,7 @@ function buildReport(job) {
   const failedModels = [];
   const timeoutModels = [];
   const deprecatedModels = [];
+  const skippedByReason = { needsConnection: 0, deadProvider: 0, probeMismatch: 0, notApplicable: 0 };
   let workingCount = 0;
   let failedCount = 0;
   let timeoutCount = 0;
@@ -275,6 +338,12 @@ function buildReport(job) {
       summary = { provider, passed: 0, failed: 0, timeout: 0, notApplicable: 0, notConfigured: 0, deprecated: 0 };
       perProvider.set(provider, summary);
     }
+
+    // Honest skip accounting: a row can be "not_configured" because the run
+    // drained a dead provider, because the account cannot pay, or because no
+    // connection exists — those are different problems for the operator.
+    const reason = result.skipReason || skipReasonForCode(result.errorCode, null);
+    if (reason) skippedByReason[reason] = (skippedByReason[reason] || 0) + 1;
 
     if (result.status === "passed") {
       summary.passed += 1;
@@ -319,6 +388,9 @@ function buildReport(job) {
     else if (result.statusCode === 404) category = "404 Unsupported";
     else if (result.errorCode === "network") category = "Network";
     else if (result.errorCode === "not_configured") category = "Not configured";
+    else if (result.errorCode === "billing") category = "Billing / plan";
+    else if (result.errorCode === "probe_mismatch") category = "Probe mismatch";
+    else if (result.errorCode === "auth") category = "Auth";
     errors.set(category, (errors.get(category) || 0) + 1);
   }
 
@@ -337,6 +409,7 @@ function buildReport(job) {
     notApplicableCount,
     notConfiguredCount,
     deprecatedCount,
+    skippedByReason,
     stopped: job.stopping,
     providers: [...perProvider.values()].sort((a, b) => a.provider.localeCompare(b.provider)),
     errorCategories,
@@ -386,10 +459,23 @@ export function jobSnapshot(job) {
 
 function statusForErrorCode(code) {
   if (code === "timeout") return "timeout";
-  if (code === "not_applicable") return "not_applicable";
-  if (code === "not_configured") return "not_configured";
+  // probe_mismatch: our payload was wrong for this provider. Honest skip,
+  // never a model failure. billing: the account cannot pay, which says
+  // nothing about the model either.
+  if (code === "not_applicable" || code === "probe_mismatch") return "not_applicable";
+  if (code === "not_configured" || code === "billing") return "not_configured";
   if (code === "deprecated") return "deprecated";
   return "failed";
+}
+
+// Why a row was not actually a model verdict. Surfaced in the report so the
+// UI can say "needs connection" instead of red "failed".
+function skipReasonForCode(code, explicit) {
+  if (explicit) return explicit;
+  if (code === "probe_mismatch") return "probeMismatch";
+  if (code === "not_applicable") return "notApplicable";
+  if (code === "auth" || code === "billing" || code === "not_configured") return "needsConnection";
+  return null;
 }
 
 function providerAliasOf(model) {
@@ -414,6 +500,12 @@ function toResultRecord(entry, status, outcome, code) {
     connectionName: outcome?.connectionName ?? null,
     upstreamModel: outcome?.upstreamModel ?? null,
     attemptCount: outcome?.attemptCount ?? 1,
+    // One short sentence explaining the verdict (e.g. image size variant
+    // used), so the UI never shows a bare red cross without evidence.
+    verdictNote: outcome?.verdictNote ?? null,
+    // Which metadata fields the probe itself confirmed (Phase A5).
+    metadataSources: outcome?.metadataSources ?? null,
+    skipReason: passed ? null : skipReasonForCode(code || "unknown"),
     testedAt: new Date().toISOString(),
   };
 }
@@ -485,9 +577,45 @@ async function runOneModel(job, entry) {
 
   applyResult(job, record, finalRecord);
   rememberResult(job, record);
-  await job.persistFn(entry.model, finalRecord);
-  await jobResultStore.set(`${job.id}:${entry.model}`, finalRecord);
+  await job.persistFn(entry.model, record);
+  await jobResultStore.set(`${job.id}:${entry.model}`, record);
   publishUpdate(job);
+
+  // One auth/billing failure condemns the whole provider for this run: every
+  // remaining model is written as a non-verdict without a network call.
+  await drainDeadProvider(job, entry);
+}
+
+async function writeDrainedRows(job, queued) {
+  const testedAt = new Date().toISOString();
+  for (const pendingEntry of queued) {
+    const pendingRecord = job.resultsByModel.get(pendingEntry.model);
+    if (!pendingRecord || pendingRecord.status !== "pending") continue;
+    const row = {
+      ...toResultRecord(pendingEntry, "not_configured", null, "not_configured"),
+      errorMessage: "Provider connection failed earlier in this run",
+      skipReason: "deadProvider",
+      attemptCount: 0,
+      testedAt,
+    };
+    applyResult(job, pendingRecord, row);
+    await job.persistFn(pendingEntry.model, pendingRecord);
+    await jobResultStore.set(`${job.id}:${pendingEntry.model}`, pendingRecord);
+  }
+  publishUpdate(job);
+}
+
+async function drainDeadProvider(job, entry) {
+  const code = job.resultsByModel.get(entry.model)?.errorCode;
+  if (!DEAD_PROVIDER_CODES.has(code)) return;
+  const alias = providerKey(entry.model);
+  if (job.deadProviders.has(alias)) return;
+  job.deadProviders.add(alias);
+
+  const queued = job.queue.filter((pending) => providerKey(pending.model) === alias);
+  if (queued.length === 0) return;
+  job.queue = job.queue.filter((pending) => providerKey(pending.model) !== alias);
+  await writeDrainedRows(job, queued);
 }
 
 async function finalizeJob(job, status) {
@@ -558,8 +686,21 @@ async function runScheduler(job) {
       }
 
       while (job.activeTasks.size < job.concurrency && job.queue.length > 0) {
-        const index = job.queue.findIndex((entry) => (job.providerCounts.get(providerKey(entry.model)) || 0) < 2);
-        if (index < 0) break;
+        const index = job.queue.findIndex((entry) => {
+          const key = providerKey(entry.model);
+          return !job.deadProviders.has(key) && (job.providerCounts.get(key) || 0) < 2;
+        });
+        if (index < 0) {
+          // Queue only holds dead-provider rows (e.g. restored checkpoint):
+          // write them now instead of spinning forever.
+          const dead = job.queue.filter((pending) => job.deadProviders.has(providerKey(pending.model)));
+          if (dead.length > 0) {
+            job.queue = job.queue.filter((pending) => !job.deadProviders.has(providerKey(pending.model)));
+            await writeDrainedRows(job, dead);
+            continue;
+          }
+          break;
+        }
         const [entry] = job.queue.splice(index, 1);
         const key = providerKey(entry.model);
         job.providerCounts.set(key, (job.providerCounts.get(key) || 0) + 1);
@@ -577,6 +718,7 @@ async function runScheduler(job) {
               await job.persistFn(entry.model, result);
               await jobResultStore.set(`${job.id}:${entry.model}`, result);
               publishUpdate(job);
+              await drainDeadProvider(job, entry);
             }
           })
           .finally(() => {
@@ -624,6 +766,8 @@ function attachRuntimeState(job, results) {
   job.emitter.setMaxListeners(0);
   job.activeTasks = new Set();
   job.providerCounts = new Map();
+  // Providers whose credentials failed an auth/billing check this run.
+  job.deadProviders = new Set();
   job.waiters = new Set();
   job.persistChain = Promise.resolve();
   job.schedulerRunning = false;

@@ -105,6 +105,22 @@ async function start() {
   await initDb();
   console.log("[db] initialized");
 
+  // Catalog enrichment is optional and fire-and-forget: it must never delay or
+  // break boot, and MODEL_CATALOG_ENRICH=off makes no outbound call at all.
+  if (String(process.env.MODEL_CATALOG_ENRICH || "").trim().toLowerCase() !== "off") {
+    import("./lib/models/modelCatalog.js")
+      .then((mod) => mod.enrichModelsWithCatalog())
+      .then((result) => {
+        if (result?.enabled && result.enriched > 0) {
+          console.log(`[model-catalog] enriched ${result.enriched} models`);
+        }
+      })
+      .catch((error) => {
+        const message = error instanceof Error ? error.message : String(error);
+        console.warn(`[model-catalog] enrichment skipped: ${message}`);
+      });
+  }
+
   // The auto-test scheduler reads its settings on the first tick, so it must
   // start after initDb(). A failure here must never keep the API from booting.
   try {

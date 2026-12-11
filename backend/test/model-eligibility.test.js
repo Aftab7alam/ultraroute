@@ -66,14 +66,15 @@ describe("modelEligibility", () => {
 
   it("keeps backend and frontend category classifiers in sync", () => {
     const cases = [
-      [{ id: "en-US-AriaNeural", type: "llm" }, { id: "google-tts", name: "Google TTS", serviceKinds: ["tts"] }, "tts"],
+      [{ id: "en-US-AriaNeural", type: "llm" }, { id: "google-tts", name: "Google TTS", serviceKinds: ["tts"] }, "chat"],
+      [{ id: "en-US-AriaNeural" }, { id: "google-tts", name: "Google TTS", serviceKinds: ["tts"] }, "tts"],
       [{ id: "nova-3" }, { id: "deepgram", serviceKinds: ["stt", "tts"], sttConfig: { models: [{ id: "nova-3" }] } }, "stt"],
       [{ id: "whisper-large-v3" }, {}, "stt"],
       [{ id: "flux-2-pro" }, {}, "image"],
       [{ id: "bge-small-en-v1.5" }, {}, "embedding"],
       [{ id: "sora-2" }, {}, "video"],
       [{ id: "sonar-pro" }, {}, "search"],
-      [{ id: "endpoint" }, { mediaType: "Web Fetch & Search" }, "search"],
+      [{ id: "endpoint" }, { serviceKinds: ["webSearch"] }, "search"],
       [{ id: "gpt-4.1" }, {}, "chat"],
     ];
     for (const [model, provider, expected] of cases) {

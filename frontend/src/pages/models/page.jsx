@@ -41,6 +41,8 @@ function testStatusFromRecord(record) {
 
 function statusFromPingResult(data) {
   if (data?.ok) return "passed";
+  if (data?.errorCode === "not_configured") return "not_configured";
+  if (data?.errorCode === "not_applicable") return "not_applicable";
   const message = String(data?.error || "");
   if (/no active credentials|no credentials for|not configured|missing api key/i.test(message)) return "not_configured";
   if (/not supported for model kind|not applicable/i.test(message)) return "not_applicable";
@@ -61,63 +63,413 @@ function describeTestRecord(record) {
   return parts.join(" · ");
 }
 
-// ── Compatibility modal: connections + cooldown locks for one model ──
+// ── Compatibility modal ──────────────────────────────────────
+const CAPABILITY_LABELS = {
+  tools: "Tool calling",
+  vision: "Vision",
+  jsonSchema: "JSON schema",
+  reasoning: "Reasoning",
+  streaming: "Streaming",
+};
+
+const CAPABILITY_FILTERS = [
+  ["tools", "Tools"],
+  ["vision", "Vision"],
+  ["jsonSchema", "JSON"],
+  ["reasoning", "Reasoning"],
+];
+
+const SOURCE_STYLE = {
+  probe: "text-green-500 border-green-500/40 bg-green-500/10",
+  provider: "text-primary border-primary/40 bg-primary/10",
+  static: "text-text-main border-border bg-sidebar",
+  catalog: "text-amber-500 border-amber-500/40 bg-amber-500/10",
+  unknown: "text-text-muted border-border bg-sidebar",
+};
+
+function SourceBadge({ source, confidence }) {
+  if (!source) return <span className="text-[9px] px-1.5 py-0.5 rounded border border-border text-text-muted">unknown</span>;
+  return (
+    <span
+      className={`text-[9px] px-1.5 py-0.5 rounded border ${SOURCE_STYLE[source] || SOURCE_STYLE.unknown}`}
+      title={typeof confidence === "number" && confidence < 1 ? `Matched with ${Math.round(confidence * 100)}% confidence` : undefined}
+    >
+      {source}{typeof confidence === "number" && confidence < 1 ? ` ${Math.round(confidence * 100)}%` : ""}
+    </span>
+  );
+}
+
+function formatTokens(value) {
+  if (value === null || value === undefined || !Number.isFinite(Number(value))) return "unknown";
+  const n = Number(value);
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(n % 1_000_000 === 0 ? 0 : 1)}M`;
+  if (n >= 1_000) return `${Math.round(n / 1_000)}k`;
+  return String(n);
+}
+
+function formatPrice(value) {
+  if (value === null || value === undefined || !Number.isFinite(Number(value))) return "unknown";
+  const n = Number(value);
+  if (n === 0) return "$0";
+  return `$${n >= 1 ? n.toFixed(2) : n.toPrecision(3)}`;
+}
+
+function formatWhen(value) {
+  if (!value) return null;
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return String(value);
+  return date.toLocaleString();
+}
+
+function useNow(active) {
+  const [now, setNow] = useState(Date.now());
+  useEffect(() => {
+    if (!active) return;
+    const timer = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, [active]);
+  return now;
+}
+
+function countdownText(until, now) {
+  const target = new Date(until).getTime();
+  if (!Number.isFinite(target)) return null;
+  const remaining = target - now;
+  if (remaining <= 0) return "now";
+  const seconds = Math.ceil(remaining / 1000);
+  if (seconds < 60) return `${seconds}s`;
+  const minutes = Math.floor(seconds / 60);
+  return `${minutes}m ${seconds % 60}s`;
+}
+
+function StatCard({ title, value, provenance, note }) {
+  const entryValue = provenance || null;
+  return (
+    <div className="rounded-xl border border-border bg-sidebar p-3 flex flex-col gap-1">
+      <span className="text-[10px] uppercase tracking-wide text-text-muted">{title}</span>
+      <span className={`text-sm font-mono ${value === "unknown" ? "text-text-muted" : "text-text-main"}`}>{value}</span>
+      <div className="flex items-center gap-1 flex-wrap">
+        <SourceBadge source={entryValue?.source} confidence={entryValue?.confidence} />
+        {note && <span className="text-[9px] text-text-muted">{note}</span>}
+      </div>
+    </div>
+  );
+}
+
 function CompatibilityModal({ entry, onClose }) {
-  const [info, setInfo] = useState(null);
+  const { copied, copy } = useCopyToClipboard();
+  const [data, setData] = useState(null);
+  const [error, setError] = useState(null);
+  const [reloadKey, setReloadKey] = useState(0);
+  const [testing, setTesting] = useState(false);
+  const [testNotice, setTestNotice] = useState(null);
+  const [usedBy, setUsedBy] = useState({ aliases: [], combos: [] });
+  const probeKind = testKindOfCategory(entry.category);
+
+  const load = useCallback(async () => {
+    setError(null);
+    try {
+      const query = new URLSearchParams({
+        fullModel: entry.fullModel,
+        kind: probeKind,
+        hidden: entry.hidden ? "1" : "0",
+      });
+      const res = await fetch(`/api/models/compatibility?${query.toString()}`, { cache: "no-store" });
+      if (!res.ok) throw new Error(`Compatibility request failed (HTTP ${res.status})`);
+      const body = await res.json();
+      setData(body);
+    } catch (err) {
+      setError(err?.message || "Could not load compatibility data");
+    }
+  }, [entry.fullModel, entry.hidden, probeKind]);
+
+  useEffect(() => { load(); }, [load, reloadKey]);
+
   useEffect(() => {
     let cancelled = false;
     (async () => {
       try {
-        const [connRes, availRes] = await Promise.all([
-          fetch("/api/providers", { cache: "no-store" }),
-          fetch("/api/models/availability", { cache: "no-store" }),
+        const [aliasRes, comboRes] = await Promise.all([
+          fetch("/api/models/alias", { cache: "no-store" }),
+          fetch("/api/combos", { cache: "no-store" }),
         ]);
-        const conns = connRes.ok ? (await connRes.json().catch(() => ({}))).connections || [] : [];
-        const avail = availRes.ok ? await availRes.json().catch(() => ({})) : {};
-        const locks = Array.isArray(avail.models)
-          ? avail.models.filter((l) => l.provider === entry.providerId
-            && (l.model === entry.id || l.model === "__all" || l.model === entry.fullModel))
-          : [];
-        if (!cancelled) setInfo({
-          connections: conns.filter((c) => c.provider === entry.providerId),
-          locks,
-        });
+        const aliases = aliasRes.ok ? (await aliasRes.json().catch(() => ({}))).aliases || {} : {};
+        const combos = comboRes.ok ? (await comboRes.json().catch(() => ({}))).combos || [] : [];
+        const aliasNames = Object.entries(aliases)
+          .filter(([, target]) => target === entry.fullModel)
+          .map(([name]) => name);
+        const comboNames = combos
+          .filter((combo) => (combo.models || []).some((member) => (
+            (typeof member === "string" ? member : member?.model || member?.fullModel) === entry.fullModel
+          )))
+          .map((combo) => combo.name)
+          .filter(Boolean);
+        if (!cancelled) setUsedBy({ aliases: aliasNames, combos: comboNames });
       } catch {
-        if (!cancelled) setInfo({ connections: [], locks: [] });
+        if (!cancelled) setUsedBy({ aliases: [], combos: [] });
       }
     })();
     return () => { cancelled = true; };
-  }, [entry]);
+  }, [entry.fullModel]);
+
+  const metadata = data?.metadata || null;
+  const locks = data?.locks || [];
+  const ticking = locks.some((lock) => lock.until) || data?.connections?.some((c) => c.usage?.rateLimitedUntil);
+  const now = useNow(ticking);
+
+  const handleTestNow = useCallback(async () => {
+    setTesting(true);
+    setTestNotice(null);
+    try {
+      const res = await fetch("/api/models/test", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ model: entry.fullModel, kind: probeKind }),
+      });
+      const result = await res.json().catch(() => ({}));
+      setTestNotice(result?.ok
+        ? `Probe passed in ${result.latencyMs ?? "?"}ms.`
+        : `Probe failed: ${String(result?.error || "no answer").slice(0, 160)}`);
+      setReloadKey((key) => key + 1);
+    } catch (err) {
+      setTestNotice(err?.message || "Probe request failed");
+    } finally {
+      setTesting(false);
+    }
+  }, [entry.fullModel, probeKind]);
+
+  const readiness = data?.readiness || null;
+  const failingChecks = (readiness?.checks || []).filter((check) => !check.ok);
+  const pricing = metadata?.pricing?.value || null;
+  const contextValue = metadata?.contextLength?.value;
+  const maxOutputValue = metadata?.maxOutputTokens?.value;
+  const modalities = metadata?.modalities?.value;
+  const kindValue = metadata?.kind?.value || data?.model?.kind || "unknown";
+  const capabilities = metadata?.capabilities || {};
 
   return (
     <Modal isOpen title={`Compatibility — ${entry.fullModel}`} onClose={onClose}>
-      {!info && <p className="text-xs text-text-muted">Loading...</p>}
-      {info && (
-        <div className="flex flex-col gap-3">
-          <div>
-            <p className="text-xs font-semibold mb-1">Connections ({info.connections.length})</p>
-            {info.connections.length === 0 && <p className="text-xs text-text-muted">No connections for this provider.</p>}
-            {info.connections.map((c) => (
-              <div key={c.id} className="text-xs text-text-muted border border-border rounded-lg px-2 py-1.5 mb-1">
-                <span className="font-mono">{c.name || c.email || c.id}</span>
-                {" · "}status: {c.testStatus || "unknown"}
-                {c.lastError && <span className="text-red-500 break-words"> · {String(c.lastError).slice(0, 160)}</span>}
-              </div>
-            ))}
+      <div className="flex flex-col gap-4 max-h-[78vh] overflow-y-auto pr-1">
+        {/* 1. Header + readiness */}
+        <div className="rounded-xl border border-border bg-card p-3">
+          <div className="flex items-start gap-2 flex-wrap">
+            <div className="min-w-0 flex-1">
+              <p className="text-sm font-mono text-text-main break-all">{entry.fullModel}</p>
+              <p className="text-[11px] text-text-muted mt-0.5">
+                {data?.provider?.name || entry.providerId} · kind: <span className="font-mono">{kindValue}</span>
+              </p>
+            </div>
+            {readiness ? (
+              <span className={`text-[10px] font-semibold px-2 py-1 rounded-lg border ${readiness.status === "ready"
+                ? "text-green-500 border-green-500/40 bg-green-500/10"
+                : readiness.status === "needs_key" || readiness.status === "needs_connection"
+                  ? "text-amber-500 border-amber-500/40 bg-amber-500/10"
+                  : "text-text-muted border-border bg-sidebar"}`}>
+                {readiness.status.replace(/_/g, " ")}
+              </span>
+            ) : (
+              <span className="text-[10px] text-text-muted">checking…</span>
+            )}
           </div>
-          <div>
-            <p className="text-xs font-semibold mb-1">Cooldowns / locks</p>
-            {info.locks.length === 0 && <p className="text-xs text-text-muted">No active cooldowns for this model.</p>}
-            {info.locks.map((l, i) => (
-              <div key={i} className="text-xs text-text-muted border border-border rounded-lg px-2 py-1.5 mb-1">
-                <span className="font-mono">{l.model}</span> · {l.status}
-                {l.until && ` until ${l.until}`}
-                {l.lastError && <span className="text-red-500 break-words"> · {String(l.lastError).slice(0, 160)}</span>}
+          <p className="text-xs text-text-muted mt-2">{readiness?.reason || (error ? "Readiness could not be computed." : "Checking readiness…")}</p>
+          {error && (
+            <div className="mt-2 text-xs text-red-500 flex items-center gap-2">
+              {error}
+              <button type="button" onClick={() => setReloadKey((key) => key + 1)} className="underline hover:text-red-400">Retry</button>
+            </div>
+          )}
+        </div>
+
+        {/* 2. Stat cards with source badges */}
+        <div className="grid grid-cols-2 md:grid-cols-4 gap-2">
+          <StatCard title="Context window" value={formatTokens(contextValue)} provenance={metadata?.contextLength} />
+          <StatCard title="Max output" value={formatTokens(maxOutputValue)} provenance={metadata?.maxOutputTokens} />
+          <StatCard
+            title="Pricing / 1M"
+            value={pricing ? `${formatPrice(pricing.input)} in · ${formatPrice(pricing.output)} out` : "unknown"}
+            provenance={metadata?.pricing}
+          />
+          <StatCard
+            title="Modalities"
+            value={modalities ? `${(modalities.input || []).join(", ") || "?"} → ${(modalities.output || []).join(", ") || "?"}` : "unknown"}
+            provenance={metadata?.modalities}
+          />
+        </div>
+
+        {/* 3. Last probe */}
+        <div className="rounded-xl border border-border bg-card p-3 flex flex-col gap-2">
+          <div className="flex items-center gap-2 flex-wrap">
+            <p className="text-xs font-semibold mr-auto">Last probe</p>
+            <button type="button" onClick={() => copy(data?.probe?.curl || entry.fullModel, `compat-${entry.key}`)} className="text-[10px] text-text-muted hover:text-primary flex items-center gap-1">
+              <span className="material-symbols-outlined text-sm">{copied === `compat-${entry.key}` ? "check" : "content_copy"}</span> Copy curl
+            </button>
+            <button type="button" onClick={handleTestNow} disabled={testing} className="text-[10px] px-2 py-1 rounded-lg border border-border text-text-muted hover:text-primary hover:border-primary/40 disabled:opacity-40 flex items-center gap-1">
+              <span className="material-symbols-outlined text-sm" style={testing ? { animation: "spin 1s linear infinite" } : undefined}>{testing ? "progress_activity" : "play_arrow"}</span> Test now
+            </button>
+          </div>
+          {data?.lastProbe ? (
+            <div className="text-xs text-text-muted flex flex-col gap-1">
+              <span className={data.lastProbe.status === "passed" ? "text-green-500" : data.lastProbe.status === "not_configured" || data.lastProbe.status === "not_applicable" ? "text-text-muted" : "text-red-500"}>
+                {data.lastProbe.status || "unknown"}
+                {data.lastProbe.latencyMs != null ? ` · ${data.lastProbe.latencyMs}ms` : ""}
+                {data.lastProbe.statusCode ? ` · HTTP ${data.lastProbe.statusCode}` : ""}
+              </span>
+              <span>{formatWhen(data.lastProbe.testedAt) || "time unknown"}</span>
+              {data.lastProbe.verdictNote && <span className="text-text-main break-words">{data.lastProbe.verdictNote}</span>}
+              {data.lastProbe.errorMessage && <span className="text-red-500 break-words">{String(data.lastProbe.errorMessage).slice(0, 200)}</span>}
+            </div>
+          ) : (
+            <p className="text-xs text-text-muted">This model has not been probed yet.</p>
+          )}
+          {testNotice && <p className="text-[11px] text-text-main break-words">{testNotice}</p>}
+        </div>
+
+        {/* 4. Capabilities */}
+        <div className="rounded-xl border border-border bg-card p-3">
+          <p className="text-xs font-semibold mb-2">Capabilities</p>
+          <div className="overflow-x-auto">
+            <table className="w-full text-xs">
+              <thead>
+                <tr className="text-text-muted text-[10px] uppercase tracking-wide">
+                  <th className="text-left py-1 pr-2">Capability</th>
+                  <th className="text-left py-1 pr-2">State</th>
+                  <th className="text-left py-1 pr-2">Evidence / source</th>
+                  <th className="text-left py-1">Checked</th>
+                </tr>
+              </thead>
+              <tbody>
+                {Object.entries(CAPABILITY_LABELS).map(([name, label]) => {
+                  const capability = capabilities[name];
+                  const verified = capability && capability.supported === true;
+                  const unsupported = capability && capability.supported === false;
+                  return (
+                    <tr key={name} className="border-t border-border/60">
+                      <td className="py-1.5 pr-2 text-text-main">{label}</td>
+                      <td className="py-1.5 pr-2">
+                        {verified && <span className="text-green-500">Verified</span>}
+                        {unsupported && <span className="text-amber-500">Unsupported</span>}
+                        {!verified && !unsupported && <span className="text-text-muted">Not verified</span>}
+                      </td>
+                      <td className="py-1.5 pr-2 text-text-muted break-words">
+                        {capability?.note || (capability ? "Observed by probe" : "No probe has confirmed this.")}
+                      </td>
+                      <td className="py-1.5 text-text-muted whitespace-nowrap">
+                        {capability?.source && <SourceBadge source={capability.source} />}
+                        {capability?.fetchedAt ? ` ${formatWhen(capability.fetchedAt)}` : ""}
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+          <p className="text-[10px] text-text-muted mt-2">
+            “Not verified” means no probe has run. Absence of evidence is not evidence of absence.
+          </p>
+        </div>
+
+        {/* 5. Failing checks with live countdown */}
+        {failingChecks.length > 0 && (
+          <div className="rounded-xl border border-amber-500/40 bg-amber-500/10 p-3">
+            <p className="text-xs font-semibold text-amber-500 mb-1">Failing checks</p>
+            <div className="flex flex-col gap-1">
+              {failingChecks.map((check) => (
+                <p key={check.name} className="text-[11px] text-text-main break-words">
+                  <span className="font-semibold">{check.name}:</span> {check.detail}
+                </p>
+              ))}
+              {locks.map((lock, index) => (
+                <p key={`lock-${index}`} className="text-[11px] text-amber-500">
+                  Cooldown ends in {countdownText(lock.until, now) || "unknown"} ({formatWhen(lock.until)}).
+                </p>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {/* 6. Connections + noAuth notice */}
+        <div className="rounded-xl border border-border bg-card p-3">
+          <p className="text-xs font-semibold mb-2">Connections ({data?.connections?.length || 0})</p>
+          {data?.provider?.notice && (
+            <div className="rounded-lg border border-border bg-sidebar px-2 py-1.5 mb-2 text-[11px] text-text-muted">
+              <p>{data.provider.notice.text || "This provider has an upstream notice."}</p>
+              {data.provider.notice.apiKeyUrl && (
+                <a href={data.provider.notice.apiKeyUrl} target="_blank" rel="noreferrer" className="text-primary underline">Get a key</a>
+              )}
+            </div>
+          )}
+          {(data?.connections || []).length === 0 && (
+            <p className="text-xs text-text-muted">
+              {data?.provider?.noAuth ? "This provider works without a connection." : "No connection is configured for this provider."}
+            </p>
+          )}
+          {(data?.connections || []).map((connection) => (
+            <div key={connection.id} className="text-[11px] border border-border rounded-lg px-2 py-1.5 mb-1 text-text-muted">
+              <div className="flex items-center gap-2 flex-wrap">
+                <span className="font-mono text-text-main">{connection.name}</span>
+                <span>{connection.testStatus || "unknown"}</span>
+                {connection.maskedKey && <span className="font-mono">{connection.maskedKey}</span>}
+                {connection.usage?.lastBalance != null && <span>balance: {connection.usage.lastBalance}</span>}
               </div>
-            ))}
+              {connection.lastError && <p className="text-red-500 break-words">{String(connection.lastError).slice(0, 200)}</p>}
+              {connection.usage?.rateLimitedUntil && (
+                <p className="text-amber-500">Rate limited — resets in {countdownText(connection.usage.rateLimitedUntil, now) || "unknown"}.</p>
+              )}
+            </div>
+          ))}
+        </div>
+
+        {/* 7. Pricing & limits */}
+        <div className="rounded-xl border border-border bg-card p-3">
+          <p className="text-xs font-semibold mb-2">Pricing & limits</p>
+          {pricing ? (
+            <div className="grid grid-cols-2 gap-x-4 gap-y-1 text-[11px] text-text-muted">
+              <span>Input: <span className="text-text-main font-mono">{formatPrice(pricing.input)}</span> / 1M</span>
+              <span>Output: <span className="text-text-main font-mono">{formatPrice(pricing.output)}</span> / 1M</span>
+              <span>Cache read: <span className="text-text-main font-mono">{formatPrice(pricing.cacheRead)}</span></span>
+              <span>Cache write: <span className="text-text-main font-mono">{formatPrice(pricing.cacheWrite)}</span></span>
+              <span className="col-span-2"><SourceBadge source={metadata.pricing.source} confidence={metadata.pricing.confidence} /> Declared per 1M tokens, USD.</span>
+            </div>
+          ) : (
+            <p className="text-xs text-text-muted">No pricing was published by the provider or catalog. Unknown, not assumed free.</p>
+          )}
+          <div className="text-[11px] text-text-muted mt-2 flex flex-wrap gap-3">
+            <span>Context: <span className="text-text-main">{formatTokens(contextValue)}</span></span>
+            <span>Max output: <span className="text-text-main">{formatTokens(maxOutputValue)}</span></span>
           </div>
         </div>
-      )}
+
+        {/* 8. Used by */}
+        <div className="rounded-xl border border-border bg-card p-3">
+          <p className="text-xs font-semibold mb-1">Used by</p>
+          {usedBy.aliases.length === 0 && usedBy.combos.length === 0 ? (
+            <p className="text-xs text-text-muted">Not referenced by an alias or combo.</p>
+          ) : (
+            <div className="text-[11px] text-text-muted flex flex-col gap-1">
+              {usedBy.aliases.length > 0 && <span>Aliases: <span className="font-mono text-text-main">{usedBy.aliases.join(", ")}</span></span>}
+              {usedBy.combos.length > 0 && <span>Combos: <span className="font-mono text-text-main">{usedBy.combos.join(", ")}</span></span>}
+            </div>
+          )}
+        </div>
+
+        {/* 9. Masked curl */}
+        <div className="rounded-xl border border-border bg-card p-3">
+          <div className="flex items-center gap-2 mb-1">
+            <p className="text-xs font-semibold mr-auto">Probe this model</p>
+            <button type="button" onClick={() => copy(data?.probe?.curl || "", `curl-${entry.key}`)} className="text-[10px] text-text-muted hover:text-primary flex items-center gap-1">
+              <span className="material-symbols-outlined text-sm">{copied === `curl-${entry.key}` ? "check" : "content_copy"}</span> Copy
+            </button>
+          </div>
+          <pre className="text-[10px] whitespace-pre-wrap break-all bg-sidebar border border-border rounded-lg p-2 text-text-muted">
+            {data?.probe?.curl || "curl unavailable — load the modal again"}
+          </pre>
+          <p className="text-[10px] text-text-muted mt-1">API keys are masked. Replace the masked value with your own key to run it.</p>
+        </div>
+
+        <p className="text-[10px] text-text-muted">
+          Source precedence: probe &gt; provider &gt; static &gt; catalog &gt; unknown. A value shown as unknown was not published by the provider or confirmed by a probe; nothing here is filled in from a default.
+        </p>
+      </div>
     </Modal>
   );
 }
@@ -165,6 +517,11 @@ export default function ModelsPage() {
   const [modelTypeFilter, setModelTypeFilter] = useState("chat");
   const [price, setPrice] = useState("all"); // all | free | paid
   const [freeFirst, setFreeFirst] = useState(false);
+  // Capability filters are backed by probe evidence only: a model matches only
+  // when a probe has positively verified the capability. No value -> excluded.
+  const [capabilityFilter, setCapabilityFilter] = useState("all");
+  const [capabilityMap, setCapabilityMap] = useState({});
+  const [metadataById, setMetadataById] = useState({});
   const [autoHideFailed, setAutoHideFailed] = useState(false);
   // Models hidden by the last auto-hide run, so one click can undo exactly
   // those (and not hidden models the user chose by hand).
@@ -237,7 +594,7 @@ export default function ModelsPage() {
   }, [search]);
 
   // Reset to first page whenever the result set criteria change.
-  useEffect(() => { setPage(1); }, [providerFilter, visibility, statusFilter, modelTypeFilter, price, freeFirst]);
+  useEffect(() => { setPage(1); }, [providerFilter, visibility, statusFilter, modelTypeFilter, price, freeFirst, capabilityFilter]);
 
   const connectedProviders = useMemo(() => {
     const set = new Set(connections.filter((connection) => connection.isActive === true).map((connection) => connection.provider));
@@ -311,14 +668,77 @@ export default function ModelsPage() {
     counts.all = filteredByStatus.length;
     return counts;
   }, [filteredByStatus]);
-  const filtered = useMemo(
-    () => modelTypeFilter === "all" ? filteredByStatus : filteredByStatus.filter((entry) => entry.category === modelTypeFilter),
-    [filteredByStatus, modelTypeFilter]
+
+  // Load only probe-verified capabilities for chat models currently in view.
+  // Unprobed capabilities come back as null and are never treated as support.
+  const capabilitySignature = useMemo(
+    () => filteredByStatus.filter((entry) => entry.category === "chat").map((entry) => entry.fullModel).join("|"),
+    [filteredByStatus]
   );
+  useEffect(() => {
+    if (!capabilitySignature) { setCapabilityMap({}); return; }
+    const ids = capabilitySignature.split("|");
+    let cancelled = false;
+    const timer = setTimeout(async () => {
+      const merged = {};
+      for (let i = 0; i < ids.length; i += 200) {
+        const chunk = ids.slice(i, i + 200);
+        try {
+          const res = await fetch(`/api/models/capabilities?ids=${encodeURIComponent(chunk.join(","))}`, { cache: "no-store" });
+          if (!res.ok) continue;
+          const body = await res.json().catch(() => ({}));
+          Object.assign(merged, body.capabilities || {});
+        } catch { /* leave the chunk unknown */ }
+      }
+      if (!cancelled) setCapabilityMap(merged);
+    }, 400);
+    return () => { cancelled = true; clearTimeout(timer); };
+  }, [capabilitySignature]);
+
+  const capabilityCounts = useMemo(() => {
+    const counts = { tools: 0, vision: 0, jsonSchema: 0, reasoning: 0 };
+    for (const entry of filteredByStatus) {
+      if (entry.category !== "chat") continue;
+      const caps = capabilityMap[entry.fullModel];
+      if (!caps) continue;
+      for (const [name] of CAPABILITY_FILTERS) {
+        if (caps[name]?.supported === true) counts[name] += 1;
+      }
+    }
+    return counts;
+  }, [filteredByStatus, capabilityMap]);
+
+  const filtered = useMemo(() => {
+    let list = filteredByStatus;
+    if (capabilityFilter !== "all") {
+      list = list.filter((entry) => (
+        entry.category === "chat" && capabilityMap[entry.fullModel]?.[capabilityFilter]?.supported === true
+      ));
+    }
+    if (modelTypeFilter !== "all") list = list.filter((entry) => entry.category === modelTypeFilter);
+    return list;
+  }, [filteredByStatus, modelTypeFilter, capabilityFilter, capabilityMap]);
 
   const pageCount = Math.max(1, Math.ceil(filtered.length / PAGE_SIZE));
   const safePage = Math.min(page, pageCount);
   const paged = useMemo(() => filtered.slice((safePage - 1) * PAGE_SIZE, safePage * PAGE_SIZE), [filtered, safePage]);
+
+  // Metadata is fetched only for the visible page (one batched request). The
+  // chips render "unknown" until a real provenance-carrying value arrives.
+  const pagedSignature = useMemo(() => paged.map((entry) => entry.fullModel).join("|"), [paged]);
+  useEffect(() => {
+    if (!pagedSignature) return;
+    let cancelled = false;
+    (async () => {
+      try {
+        const res = await fetch(`/api/models/metadata?ids=${encodeURIComponent(pagedSignature)}`, { cache: "no-store" });
+        if (!res.ok) return;
+        const body = await res.json().catch(() => ({}));
+        if (!cancelled) setMetadataById((prev) => ({ ...prev, ...(body.metadata || {}) }));
+      } catch { /* chips stay unknown */ }
+    })();
+    return () => { cancelled = true; };
+  }, [pagedSignature]);
 
   const visibleCount = useMemo(() => allEntries.reduce((count, entry) => (
     !entry.hidden && !entry.disabled && !entry.blocked ? count + 1 : count
@@ -739,6 +1159,28 @@ export default function ModelsPage() {
         ))}
       </div>
 
+      <div className="flex flex-wrap items-center gap-2" aria-label="Capabilities">
+        <span className="text-xs font-medium text-text-muted mr-1" title="Counts include only capabilities a probe has positively verified">Verified capabilities</span>
+        <button
+          onClick={() => setCapabilityFilter("all")}
+          aria-pressed={capabilityFilter === "all"}
+          className={`px-2.5 py-1.5 text-xs rounded-lg border transition-colors ${capabilityFilter === "all" ? "bg-red-500 text-white border-red-500" : "border-border text-text-muted hover:text-primary"}`}
+        >
+          Any
+        </button>
+        {CAPABILITY_FILTERS.map(([name, label]) => (
+          <button
+            key={`capability-${name}`}
+            onClick={() => setCapabilityFilter(name)}
+            aria-pressed={capabilityFilter === name}
+            title={`Show chat models where a probe verified ${label.toLowerCase()}`}
+            className={`px-2.5 py-1.5 text-xs rounded-lg border transition-colors ${capabilityFilter === name ? "bg-red-500 text-white border-red-500" : "border-border text-text-muted hover:text-primary"}`}
+          >
+            {label} <span className="opacity-75">({capabilityCounts[name] || 0})</span>
+          </button>
+        ))}
+      </div>
+
       <AutoTestPanel providers={providerOptions} onRunFinished={handleAutoRunFinished} />
 
       <ModelBatchTest
@@ -765,9 +1207,24 @@ export default function ModelsPage() {
           const secondaryName = hasDistinctDisplayName(entry.name, { id: entry.id, fullModel: entry.fullModel })
             ? entry.name
             : "";
+          // A failed probe that never reached the model is a skip, not a model
+          // failure: auth/billing problems become "NEEDS KEY", a provider with
+          // no usable connection becomes "NO CONNECTION" — never a red cross.
+          const errorCode = entry.testRecord?.errorCode || null;
+          const skipChip = errorCode === "auth" || errorCode === "billing"
+            ? { label: "NEEDS KEY", className: "text-amber-500 bg-amber-500/10", title: "The provider rejected credentials or has no credit — the model itself was not judged." }
+            : errorCode === "not_configured" || (status === "not_configured" && !errorCode)
+              ? { label: "NO CONNECTION", className: "text-text-muted bg-sidebar", title: "No usable connection exists — the model itself was not tested." }
+              : null;
+          const metadata = metadataById[entry.fullModel] || null;
+          const contextWindow = metadata?.contextLength?.value;
+          const pricingValue = metadata?.pricing?.value;
+          const declaredFree = !!pricingValue
+            && Number(pricingValue.input) === 0
+            && Number(pricingValue.output) === 0;
           return (
-            <div key={entry.key} className={`flex items-center gap-2 px-3 py-2.5 rounded-xl border bg-card ${entry.disabled ? "border-amber-500/40 opacity-80" : status === "ok" ? "border-green-500/40" : status === "error" ? "border-red-500/40" : status === "deprecated" ? "border-amber-500/40" : "border-border"}`}>
-              <span className="material-symbols-outlined text-lg shrink-0" style={status === "ok" ? { color: "#22c55e" } : status === "error" ? { color: "#ef4444" } : status === "deprecated" ? { color: "#f59e0b" } : status === "not_configured" ? { color: "#9ca3af" } : undefined} title={describeTestRecord(entry.testRecord) || undefined}>smart_toy</span>
+            <div key={entry.key} className={`flex items-center gap-2 px-3 py-2.5 rounded-xl border bg-card ${entry.disabled ? "border-amber-500/40 opacity-80" : status === "ok" ? "border-green-500/40" : skipChip ? "border-border" : status === "error" ? "border-red-500/40" : status === "deprecated" ? "border-amber-500/40" : "border-border"}`}>
+              <span className="material-symbols-outlined text-lg shrink-0" style={status === "ok" ? { color: "#22c55e" } : status === "error" && !skipChip ? { color: "#ef4444" } : status === "deprecated" ? { color: "#f59e0b" } : status === "not_configured" || skipChip ? { color: "#9ca3af" } : undefined} title={describeTestRecord(entry.testRecord) || undefined}>smart_toy</span>
               <div className="flex flex-col gap-1 min-w-0 flex-1">
                 <span
                   className="text-xs text-text-muted font-mono truncate"
@@ -781,10 +1238,22 @@ export default function ModelsPage() {
                   {entry.disabled && <span className="text-[9px] font-bold text-amber-500 bg-amber-500/10 px-1.5 py-0.5 rounded">DISABLED</span>}
                   {entry.hidden && !entry.disabled && <span className="text-[9px] font-bold text-text-muted bg-sidebar px-1.5 py-0.5 rounded">HIDDEN</span>}
                   {secondaryName && <span className="text-[10px] text-text-muted/70 italic truncate">{secondaryName}</span>}
+                  {contextWindow != null && (
+                    <span
+                      className="text-[9px] px-1.5 py-0.5 rounded bg-sidebar text-text-muted"
+                      title={`Context window declared by ${metadata.contextLength.source}`}
+                    >
+                      {formatTokens(contextWindow)}
+                    </span>
+                  )}
+                  {declaredFree && (
+                    <span className="text-[9px] px-1.5 py-0.5 rounded bg-sidebar text-text-muted" title={`Pricing declared as $0 by ${metadata.pricing.source}`}>$0</span>
+                  )}
                   {status === "ok" && <span className="material-symbols-outlined text-sm" style={{ color: "#22c55e" }} title={describeTestRecord(entry.testRecord) || "Passed"}>check_circle</span>}
-                  {status === "error" && <span className="material-symbols-outlined text-sm" style={{ color: "#ef4444" }} title={describeTestRecord(entry.testRecord) || "Failed"}>cancel</span>}
+                  {skipChip && <span className={`text-[9px] font-bold px-1.5 py-0.5 rounded ${skipChip.className}`} title={skipChip.title}>{skipChip.label}</span>}
+                  {status === "error" && !skipChip && <span className="material-symbols-outlined text-sm" style={{ color: "#ef4444" }} title={describeTestRecord(entry.testRecord) || "Failed"}>cancel</span>}
                   {status === "deprecated" && <span className="material-symbols-outlined text-sm" style={{ color: "#f59e0b" }} title={describeTestRecord(entry.testRecord) || "Model not found upstream (404)"}>warning</span>}
-                  {status === "not_configured" && <span className="material-symbols-outlined text-sm" style={{ color: "#9ca3af" }} title={describeTestRecord(entry.testRecord) || "Provider has no active connection — model was not tested"}>link_off</span>}
+                  {status === "not_configured" && !skipChip && <span className="material-symbols-outlined text-sm" style={{ color: "#9ca3af" }} title={describeTestRecord(entry.testRecord) || "Provider has no active connection — model was not tested"}>link_off</span>}
                 </div>
               </div>
               <button onClick={() => handleSingleTest(entry)} disabled={testing || !entry.hasConnection || entry.disabled || !TESTABLE_CATEGORIES.has(entry.category)} title={entry.disabled ? "Disabled — re-enable to test" : !TESTABLE_CATEGORIES.has(entry.category) ? "Testing is unavailable for this model type" : entry.hasConnection ? "Test model" : "No connection"} className="p-1 rounded text-text-muted hover:text-primary hover:bg-sidebar disabled:opacity-40">

@@ -69,6 +69,11 @@ const NEVER_DISABLE_CODES = new Set([
   "network",
   "not_configured",
   "not_applicable",
+  // Connection/account problems and probe-payload mismatches say nothing
+  // about whether the model works.
+  "auth",
+  "billing",
+  "probe_mismatch",
 ]);
 
 const NEVER_DISABLE_STATUSES = new Set(["timeout", "not_configured", "not_applicable"]);
@@ -408,7 +413,7 @@ async function applyAutoTestOutcome({ settings, report, job, disabledBefore, sta
     if (!providerStats.has(alias)) providerStats.set(alias, { passed: 0, fatal: 0 });
     const stat = providerStats.get(alias);
     if (result.status === "passed") stat.passed += 1;
-    if (result.errorCode === "auth" || result.errorCode === "network") stat.fatal += 1;
+    if (result.errorCode === "auth" || result.errorCode === "billing" || result.errorCode === "network") stat.fatal += 1;
   }
   const circuitBroken = new Set(
     [...providerStats.entries()]

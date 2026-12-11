@@ -30,6 +30,15 @@ export async function saveModelTestResult(fullModel, result) {
     statusCode: result.statusCode ?? null,
     errorCode: result.errorCode ?? null,
     errorMessage: result.errorMessage ?? null,
+    // Evidence, not just a verdict: one short sentence describing what the
+    // probe observed, and which metadata fields it confirmed.
+    verdictNote: typeof result.verdictNote === "string" ? result.verdictNote.slice(0, 160) : null,
+    metadataSources: result.metadataSources && typeof result.metadataSources === "object"
+      ? result.metadataSources
+      : null,
+    // Why the row is not a model verdict (needsConnection / deadProvider /
+    // probeMismatch / notApplicable) — drives the honest skip counters.
+    skipReason: result.skipReason ?? null,
     // Attribution: which connection answered and what upstream model it hit.
     providerAlias: result.providerAlias ?? (slash > 0 ? fullModel.slice(0, slash) : null),
     connectionId: result.connectionId ?? null,

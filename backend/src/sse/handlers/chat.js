@@ -147,13 +147,12 @@ export async function handleChat(request, clientRawRequest = null) {
   // Internal model probes ask for an untransformed request so gateway-side
   // rewriting (RTK, caveman, naming filters, forced thinking) cannot turn a
   // healthy model into a false failure.
-  const probeHeader = request.headers?.[INTERNAL_PROBE_HEADER]
-    ?? request.headers?.get?.(INTERNAL_PROBE_HEADER);
+  const headerValue = (name) =>
+    request?.headers?.[name] ?? request?.headers?.get?.(name) ?? null;
+  const probeHeader = headerValue(INTERNAL_PROBE_HEADER);
   const isProbe = !!probeHeader && await hasInternalToken(request);
   // A probe may pin the account it tests ("Test on this connection").
-  const pinnedConnectionId = isProbe
-    ? (request.headers?.[PROBE_PIN_HEADER] ?? request.headers?.get?.(PROBE_PIN_HEADER) ?? null)
-    : null;
+  const pinnedConnectionId = isProbe ? headerValue(PROBE_PIN_HEADER) : null;
   const access = await authorizeClientRequest(request, apiKey, settings);
   if (!access.allowed) {
     log.warn("AUTH", `${access.message} (requireApiKey=true)`);
@@ -185,7 +184,7 @@ export async function handleChat(request, clientRawRequest = null) {
     return handleComboChat({
       body,
       models: eligibleModels,
-      handleSingleModel: (b, m) => handleSingleModelChat(b, m, clientRawRequest, request, apiKey),
+      handleSingleModel: (b, m) => handleSingleModelChat(b, m, clientRawRequest, request, apiKey, { isProbe, pinnedConnectionId }),
       log,
       comboName: modelStr,
       comboStrategy,
@@ -194,13 +193,17 @@ export async function handleChat(request, clientRawRequest = null) {
   }
 
   // Single model request
-  return handleSingleModelChat(body, modelStr, clientRawRequest, request, apiKey);
+  return handleSingleModelChat(body, modelStr, clientRawRequest, request, apiKey, { isProbe, pinnedConnectionId });
 }
 
 /**
  * Handle single model chat request
  */
-async function handleSingleModelChat(body, modelStr, clientRawRequest = null, request = null, apiKey = null) {
+async function handleSingleModelChat(body, modelStr, clientRawRequest = null, request = null, apiKey = null, probe = {}) {
+  // Probe context is computed once in handleChat (it needs the original
+  // request headers) and threaded through every single-model path, including
+  // combos. Defaults keep non-probe callers working unchanged.
+  const { isProbe = false, pinnedConnectionId = null } = probe;
   const modelInfo = await getModelInfo(modelStr);
 
   // If provider is null, this might be a combo name - check and handle
@@ -217,7 +220,7 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
       return handleComboChat({
         body,
         models: eligibleModels,
-        handleSingleModel: (b, m) => handleSingleModelChat(b, m, clientRawRequest, request, apiKey),
+        handleSingleModel: (b, m) => handleSingleModelChat(b, m, clientRawRequest, request, apiKey, { isProbe, pinnedConnectionId }),
         log,
         comboName: modelStr,
         comboStrategy,

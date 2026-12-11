@@ -15,17 +15,27 @@
 const MODEL_CATEGORY_ALIASES = {
   chat: "chat",
   llm: "chat",
+  completion: "chat",
+  completions: "chat",
+  generation: "chat",
   image: "image",
+  images: "image",
   text2img: "image",
   texttoimage: "image",
+  imagegeneration: "image",
+  imagetotext: "chat",
+  vision: "chat",
   tts: "tts",
   texttospeech: "tts",
+  speechsynthesis: "tts",
   stt: "stt",
   asr: "stt",
   speechtotext: "stt",
+  transcription: "stt",
   embedding: "embedding",
   embeddings: "embedding",
   video: "video",
+  text2video: "video",
   websearch: "search",
   webfetch: "search",
   webfetchsearch: "search",
@@ -37,60 +47,59 @@ function normalizeModelCategory(value) {
   return MODEL_CATEGORY_ALIASES[key] || null;
 }
 
-export function classifyModelCategory(model, provider = {}) {
-  const providerCategory = normalizeModelCategory(
-    provider.mediaType || provider.mediaKind || provider.category
-  );
-  if (providerCategory) return providerCategory;
+function explicitKind(value) {
+  if (Array.isArray(value)) return normalizeModelCategory(value[0]);
+  return normalizeModelCategory(value);
+}
 
+// Mirrors backend/src/lib/models/modelKind.js. Keep the precedence identical:
+// explicit model type → provider config lists → single serviceKind → strict id
+// keywords → chat.
+const PROVIDER_CONFIG_LISTS = [
+  ["tts", "ttsConfig"],
+  ["stt", "sttConfig"],
+  ["image", "imageConfig"],
+  ["embedding", "embeddingConfig"],
+  ["video", "videoConfig"],
+  ["search", "searchConfig"],
+];
+
+const ID_KIND_PATTERNS = [
+  ["stt", /(?:whisper|transcribe|\bstt\b|\basr\b)/i],
+  ["tts", /(?:\btts\b|text[-_\s]?to[-_\s]?speech|speech|voice|polly)/i],
+  ["image", /(?:flux|dall[-_\s]?e|imagen|sdxl|seedream|gpt[-_\s]?image)/i],
+  ["embedding", /(?:embed|bge[-_]|gte[-_]|e5[-_]|text[-_\s]?embedding)/i],
+  ["video", /(?:veo|kling|sora|runway|seedance|hailuo)/i],
+  ["search", /(?:sonar|tavily|serper|brave[-_\s]?search|\bexa\b|jina|search)/i],
+];
+
+export function classifyModelCategory(model, provider = {}) {
   const modelId = String(model?.id || model?.model || "");
-  for (const [category, configKey] of [
-    ["tts", "ttsConfig"],
-    ["stt", "sttConfig"],
-    ["image", "imageConfig"],
-    ["embedding", "embeddingConfig"],
-    ["video", "videoConfig"],
-  ]) {
-    const configModels = provider[configKey]?.models;
-    if (Array.isArray(configModels) && configModels.some((entry) => entry?.id === modelId)) {
+
+  const explicit = explicitKind(model?.type)
+    || explicitKind(model?.kinds)
+    || explicitKind(model?.kind)
+    || explicitKind(model?.category);
+  if (explicit) return explicit;
+
+  for (const [category, configKey] of PROVIDER_CONFIG_LISTS) {
+    const configModels = provider?.[configKey]?.models;
+    if (Array.isArray(configModels) && configModels.some((entry) => String(entry?.id || entry) === modelId)) {
       return category;
     }
   }
 
   const serviceKinds = Array.isArray(provider.serviceKinds) ? provider.serviceKinds : [];
-  const mappedKinds = [...new Set(serviceKinds.map(normalizeModelCategory).filter((kind) => kind && kind !== "chat"))];
-  if (!serviceKinds.some((kind) => normalizeModelCategory(kind) === "chat") && mappedKinds.length === 1) {
-    return mappedKinds[0];
+  if (serviceKinds.length > 0) {
+    const mapped = [...new Set(serviceKinds.map(normalizeModelCategory).filter(Boolean))];
+    const nonChat = mapped.filter((kind) => kind !== "chat");
+    if (!mapped.includes("chat") && nonChat.length === 1) return nonChat[0];
   }
 
-  const providerText = [provider.id, provider.alias, provider.name].filter(Boolean).join(" ").toLowerCase();
-  if (/\b(?:google[-\s]?tts|edge[-\s]?tts|elevenlabs|aws[-\s]?polly|polly|local[-\s]?device|tortoise|coqui|playht|inworld[-\s]?tts)\b/.test(providerText)) {
-    return "tts";
+  const haystack = String(modelId || model?.name || "");
+  for (const [category, pattern] of ID_KIND_PATTERNS) {
+    if (pattern.test(haystack)) return category;
   }
-
-  const explicitModelCategory = normalizeModelCategory(
-    model?.mediaType || model?.category || model?.type || model?.kind || model?.kinds?.[0]
-  );
-  if (explicitModelCategory && explicitModelCategory !== "chat") return explicitModelCategory;
-
-  const metadataValues = [
-    model?.id,
-    model?.model,
-    model?.name,
-    model?.displayName,
-    model?.description,
-    ...(Array.isArray(model?.capabilities) ? model.capabilities : []),
-    ...(Array.isArray(model?.modalities) ? model.modalities : []),
-    ...(Array.isArray(model?.tags) ? model.tags : []),
-  ];
-  const metadata = metadataValues.filter(Boolean).join(" ").toLowerCase();
-
-  if (/\b(?:whisper|stt|asr|speech[-_\s]?to[-_\s]?text|transcription)\b/.test(metadata)) return "stt";
-  if (/\b(?:tts|text[-_\s]?to[-_\s]?speech|speech|voice[-_\s]?synthesis)\b/.test(metadata)) return "tts";
-  if (/\b(?:flux|dall-?e|imagen|stable[-_\s]?diffusion|sdxl|text[-_\s]?to[-_\s]?image|image[-_\s]?generation)\b/.test(metadata)) return "image";
-  if (/\b(?:embed|bge|e5|embedding|vector)\b/.test(metadata)) return "embedding";
-  if (/\b(?:sora|veo|kling|video|runway|seedance|hailuo)\b/.test(metadata)) return "video";
-  if (/\b(?:sonar|search|perplexity|web[-_\s]?(?:fetch|search))\b/.test(metadata)) return "search";
 
   return "chat";
 }

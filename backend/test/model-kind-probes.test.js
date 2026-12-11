@@ -15,7 +15,8 @@ delete process.env.DATABASE_URL;
 
 const { pingModelByKind } = await import("../src/routes/models/test/ping.js");
 const {
-  getKindTimeoutMs, PROBE_CHAT_MAX_TOKENS, PROBE_CHAT_PROMPT, PROBE_ATTR_HEADERS, resolveProbeTimeoutMs,
+  getKindTimeoutMs, PROBE_CHAT_MAX_TOKENS, PROBE_CHAT_RETRY_MAX_TOKENS, PROBE_CHAT_PROMPT,
+  PROBE_CHAT_RETRY_PROMPT, PROBE_ATTR_HEADERS, resolveProbeTimeoutMs, pickProbeVoice,
 } = await import("../src/lib/models/kindProbes.js");
 const {
   saveModelTestResult, getModelTestResults, clearModelTestResults,
@@ -99,7 +100,7 @@ describe("pingModelByKind probes", () => {
     const body = JSON.parse(calls[0].init.body);
     assert.equal(body.model, "openai/gpt-x");
     assert.equal(body.max_tokens, PROBE_CHAT_MAX_TOKENS);
-    assert.equal(PROBE_CHAT_MAX_TOKENS, 16);
+    assert.equal(PROBE_CHAT_MAX_TOKENS, 32, "reasoning models need headroom beyond 16 tokens");
     assert.equal(body.messages[0].content, PROBE_CHAT_PROMPT);
     assert.equal(body.temperature, 0);
     assert.equal(body.stream, false);
@@ -111,12 +112,13 @@ describe("pingModelByKind probes", () => {
     assert.equal(result.ok, true);
     assert.equal(result.attempt, 1);
     const body = JSON.parse(calls[0].init.body);
-    assert.equal(body.messages[0].content, "ok");
-    assert.equal(body.max_tokens, PROBE_CHAT_MAX_TOKENS);
+    assert.equal(body.messages[0].content, PROBE_CHAT_RETRY_PROMPT);
+    assert.equal(body.max_tokens, PROBE_CHAT_RETRY_MAX_TOKENS);
+    assert.equal(PROBE_CHAT_RETRY_MAX_TOKENS, 256);
   });
 
   it("reads attribution headers from the gateway response", async () => {
-    captureFetch(() => new Response(JSON.stringify({ choices: [] }), {
+    captureFetch(() => new Response(JSON.stringify({ choices: [{ message: { content: "ok" } }] }), {
       status: 200,
       headers: {
         "content-type": "application/json",
@@ -126,7 +128,7 @@ describe("pingModelByKind probes", () => {
       },
     }));
     const result = await pingModelByKind("openai/gpt-x", "llm", "http://127.0.0.1:9", 5000);
-    assert.equal(result.ok, true, "an empty choices array is still a pass (reasoning model)");
+    assert.equal(result.ok, true);
     assert.equal(result.connectionId, "conn-1");
     assert.equal(result.connectionName, "Main account");
     assert.equal(result.upstreamModel, "openai/gpt-x-2025");
@@ -147,7 +149,31 @@ describe("pingModelByKind probes", () => {
     fetchHandler = () => jsonResponse({ data: [] });
     result = await pingModelByKind("openai/dall-e", "image", "http://127.0.0.1:9", 5000);
     assert.equal(result.ok, false);
-    assert.match(result.error, /no image data/);
+    assert.match(result.error, /no image URL or base64 data/);
+  });
+
+  it("passes an empty choices array as a failure but accepts a length finish", async () => {
+    fetchHandler = () => jsonResponse({ choices: [] });
+    let result = await pingModelByKind("openai/gpt-x", "llm", "http://127.0.0.1:9", 5000);
+    assert.equal(result.ok, false, "200 without choices is not a pass");
+
+    fetchHandler = () => jsonResponse({ choices: [{ message: { content: "" }, finish_reason: "length" }] });
+    result = await pingModelByKind("openai/gpt-x", "llm", "http://127.0.0.1:9", 5000);
+    assert.equal(result.ok, true);
+    assert.match(result.verdictNote, /finish_reason: length/);
+  });
+
+  it("accepts reasoning_content and sends reasoning_effort only when declared", async () => {
+    let body = { choices: [{ message: { content: "", reasoning_content: "thinking..." } }] };
+    const calls = captureFetch(() => jsonResponse(body));
+    let result = await pingModelByKind("openai/o3", "llm", "http://127.0.0.1:9", 5000, 0, { reasoningDeclared: true });
+    assert.equal(result.ok, true);
+    assert.match(result.verdictNote, /reasoning/);
+    assert.equal(JSON.parse(calls[0].init.body).reasoning_effort, "low");
+
+    body = { choices: [{ message: { content: "ok" } }] };
+    await pingModelByKind("openai/gpt-x", "llm", "http://127.0.0.1:9", 5000);
+    assert.equal(JSON.parse(calls[1].init.body).reasoning_effort, undefined);
   });
 
   it("tests embedding and requires an embedding array", async () => {
@@ -202,8 +228,8 @@ describe("pingModelByKind probes", () => {
     assert.match(calls[0].url, /\/api\/v1\/video\/generations$/);
     const body = JSON.parse(calls[0].init.body);
     assert.equal(body.prompt, "a red dot");
-    assert.equal(body.size, "480x480");
-    assert.equal(body.duration, 2);
+    assert.equal(body.size, "512x512");
+    assert.equal(body.duration, undefined, "duration is sent only when the provider declares it");
   });
 
   it("fails video without a job id, url or status", async () => {
@@ -222,7 +248,7 @@ describe("pingModelByKind probes", () => {
     const body = JSON.parse(calls[0].init.body);
     assert.equal(body.model, "searxng");
     assert.equal(body.query, "test");
-    assert.equal(body.max_results, 1);
+    assert.equal(body.max_results, 3);
   });
 
   it("fails search without a results array", async () => {
@@ -253,7 +279,8 @@ describe("pingModelByKind probes", () => {
     fetchHandler = () => { called = true; return jsonResponse({}); };
     const result = await pingModelByKind("openai/gpt-x", "hologram", "http://127.0.0.1:9", 5000);
     assert.equal(result.ok, false);
-    assert.match(result.error, /not supported/);
+    assert.equal(result.errorCode, "not_applicable");
+    assert.match(result.error, /probe unsupported/);
     assert.equal(called, false);
   });
 });
@@ -298,7 +325,7 @@ describe("error classification", () => {
     for (const code of ["timeout", "network", "provider", "unknown"]) {
       assert.equal(isRetriableCode(code), true, `${code} should retry`);
     }
-    for (const code of ["auth", "rate_limited", "not_found", "deprecated", "not_applicable", "not_configured"]) {
+    for (const code of ["auth", "billing", "probe_mismatch", "rate_limited", "not_found", "deprecated", "not_applicable", "not_configured"]) {
       assert.equal(isRetriableCode(code), false, `${code} must not retry`);
     }
   });
@@ -345,7 +372,9 @@ describe("batch retry and attribution", () => {
   it("does not retry auth or quota failures", async () => {
     let calls = 0;
     const job = await createTestJob({
-      models: [{ model: "prov/a", kind: "llm" }, { model: "prov/b", kind: "llm" }],
+      // Different providers so the auth dead-provider short-circuit (which is
+      // the correct behavior) cannot hide the quota retry assertion.
+      models: [{ model: "prov/a", kind: "llm" }, { model: "quotaprov/b", kind: "llm" }],
       concurrency: 1,
       pingFn: async (model) => {
         calls += 1;

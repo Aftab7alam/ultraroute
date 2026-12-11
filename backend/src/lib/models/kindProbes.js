@@ -6,18 +6,30 @@
  * (routes/models/test/ping.js) is a thin wrapper over this table, so adding a
  * kind means adding one entry here.
  *
- * `validate` receives the already-parsed response and returns `{ ok, error? }`.
- * HTTP-level failures are handled by the wrapper before validate is called.
+ * `validate` receives the already-parsed response and returns
+ * `{ ok, error?, verdictNote? }`. HTTP-level failures are handled by the
+ * wrapper before validate is called. A probe NEVER throws.
  */
+
+import { getModelImageParams, PROVIDER_MODELS } from "../../../open-sse/config/providerModels.js";
+import { getTtsVoicesForModel } from "../../../open-sse/config/ttsModels.js";
 
 export const MIN_PROBE_TIMEOUT_MS = 5000;
 export const MAX_PROBE_TIMEOUT_MS = 120000;
 
 const FALLBACK_TIMEOUT_MS = 15000;
 
-// Chat probes must cost almost nothing while still being a real turn.
-export const PROBE_CHAT_MAX_TOKENS = 16;
-export const PROBE_CHAT_PROMPT = "Reply with the single word: ok";
+// Chat probes must cost almost nothing while still being a real turn. 16 was
+// too small for reasoning models: they spent the whole budget on hidden
+// thinking and were reported as failures. 32 is still cheap and leaves room
+// for the one-word answer; the retry gets more headroom.
+export const PROBE_CHAT_MAX_TOKENS = 32;
+export const PROBE_CHAT_RETRY_MAX_TOKENS = 256;
+export const PROBE_CHAT_PROMPT = "Reply with exactly: ok";
+export const PROBE_CHAT_RETRY_PROMPT = "ok";
+export const PROBE_IMAGE_PROMPT = "a solid red square";
+export const PROBE_TTS_INPUT = "Hello, this is a test.";
+export const PROBE_STT_LANGUAGE = "en";
 
 // Header the internal probe path uses to ask the gateway to skip request
 // transforms (RTK, caveman, naming filters, forced provider thinking). Only
@@ -94,11 +106,10 @@ export function extractErrorDetail(parsed, rawText) {
     || rawText;
 }
 
-export function createSilentWavFile() {
+function createWavBuffer({ durationMs, amplitude }) {
   const sampleRate = 16000;
   const channels = 1;
   const bitsPerSample = 16;
-  const durationMs = 250;
   const sampleCount = Math.max(1, Math.floor((sampleRate * durationMs) / 1000));
   const dataSize = sampleCount * channels * (bitsPerSample / 8);
   const buffer = new ArrayBuffer(44 + dataSize);
@@ -124,7 +135,99 @@ export function createSilentWavFile() {
   writeAscii(36, "data");
   view.setUint32(40, dataSize, true);
 
-  return new Blob([buffer], { type: "audio/wav" });
+  if (amplitude > 0) {
+    // 200ms of silence first: some STT providers trim leading audio and would
+    // report an empty transcript for an immediately-starting tone.
+    const silenceSamples = Math.floor(sampleRate * 0.2);
+    for (let i = silenceSamples; i < sampleCount; i += 1) {
+      const t = (i - silenceSamples) / sampleRate;
+      const sample = Math.sin(2 * Math.PI * 440 * t) * amplitude;
+      view.setInt16(44 + i * 2, Math.round(sample * 32767), true);
+    }
+  }
+
+  return buffer;
+}
+
+export function createSilentWavFile() {
+  return new Blob([createWavBuffer({ durationMs: 250, amplitude: 0 })], { type: "audio/wav" });
+}
+
+// A real 440 Hz tone (0.6 s, 16 kHz mono 16-bit) with 200 ms of leading
+// silence. Providers that reject silence accept this as speech; providers
+// that cannot transcribe a tone reject it as "no speech", which the verdict
+// table reports as not_applicable instead of a model failure.
+export function createToneWavFile() {
+  return new Blob([createWavBuffer({ durationMs: 600, amplitude: 0.25 })], { type: "audio/wav" });
+}
+
+function providerAliasOf(model) {
+  const raw = String(model || "");
+  const slash = raw.indexOf("/");
+  return slash > 0 ? raw.slice(0, slash) : raw;
+}
+
+function modelIdOf(model) {
+  const raw = String(model || "");
+  const slash = raw.indexOf("/");
+  return slash > 0 ? raw.slice(slash + 1) : raw;
+}
+
+/**
+ * Pick a declared voice for a TTS probe. Never invent a voice id: use the
+ * model's own declared voice list, then a declared provider TTS entry, then
+ * the documented default for the provider family.
+ */
+export function pickProbeVoice(providerId, modelId) {
+  const alias = String(providerId || "").toLowerCase();
+  const providerIdLower = alias;
+  const candidates = [...new Set([
+    alias,
+    providerIdLower,
+    // `openai-compatible-x` still speaks the OpenAI voice vocabulary.
+    alias.replace(/^openai-compatible-/, ""),
+  ].filter(Boolean))];
+
+  for (const candidate of candidates) {
+    const voices = getTtsVoicesForModel(candidate, modelId);
+    if (Array.isArray(voices) && voices.length > 0) {
+      const first = voices[0];
+      const id = typeof first === "string" ? first : (first?.id || first?.voiceId || first?.name);
+      if (id) return String(id);
+    }
+    const entries = PROVIDER_MODELS[candidate];
+    if (Array.isArray(entries)) {
+      const ttsEntry = entries.find((entry) => entry?.type === "tts");
+      const declared = ttsEntry?.voice || ttsEntry?.voices?.[0]?.id || ttsEntry?.voices?.[0];
+      if (declared) return String(declared);
+    }
+  }
+
+  if (/elevenlabs/.test(alias)) return "21m00Tcm4TlvDq8ikWAM";
+  if (/gemini|vertex|google/.test(alias)) return "Kore";
+  // OpenAI-compatible providers use the OpenAI voice vocabulary.
+  return "alloy";
+}
+
+/**
+ * Image probe size. Declared options win; otherwise a cheap known-good size
+ * for the model family. The probe never sends a size the provider did not
+ * declare unless it has to retry, and it records which variant was used.
+ */
+export function resolveImageProbeSize(providerId, modelId) {
+  const alias = String(providerId || "").toLowerCase();
+  const defs = getModelImageParams(alias, modelId);
+  const sizeDef = Array.isArray(defs) ? defs.find((def) => def?.name === "size") : null;
+  if (sizeDef) {
+    if (Array.isArray(sizeDef.validValues) && sizeDef.validValues.length > 0) {
+      return String(sizeDef.validValues[0]);
+    }
+    if (typeof sizeDef.default === "string" && sizeDef.default) return sizeDef.default;
+  }
+  const text = `${alias} ${String(modelId || "")}`.toLowerCase();
+  if (/dall-?e/.test(text)) return "256x256";
+  // FLUX / Qwen and most OpenAI-compatible image providers accept 512x512.
+  return "512x512";
 }
 
 const VIDEO_HANDLE_KEYS = [
@@ -157,17 +260,27 @@ function hasVideoHandle(parsed) {
 // The chat request body and the response verdict are exported so every test
 // path uses the same definition: the internal batch/single-model probe, and
 // the provider connection test's chat fallback.
-export function buildChatProbeBody(model, attempt = 0) {
-  // Reasoning models can burn the entire budget on hidden thinking. 16
-  // tokens is still cheap but leaves room for a real one-word answer.
-  const content = attempt > 0 ? "ok" : PROBE_CHAT_PROMPT;
-  return {
+export function buildChatProbeBody(model, attempt = 0, options = {}) {
+  const retry = attempt > 0;
+  const body = {
     model,
-    max_tokens: PROBE_CHAT_MAX_TOKENS,
+    max_tokens: retry ? PROBE_CHAT_RETRY_MAX_TOKENS : PROBE_CHAT_MAX_TOKENS,
     temperature: 0,
     stream: false,
-    messages: [{ role: "user", content }],
+    messages: [{ role: "user", content: retry ? PROBE_CHAT_RETRY_PROMPT : PROBE_CHAT_PROMPT }],
   };
+  // Only when the model declares reasoning support. Sending reasoning_effort
+  // to a non-reasoning model is a real 400 on several providers.
+  if (options.reasoningDeclared === true) body.reasoning_effort = "low";
+  return body;
+}
+
+function textOf(value) {
+  if (typeof value === "string") return value;
+  if (Array.isArray(value)) {
+    return value.map((part) => (typeof part === "string" ? part : part?.text || "")).join("");
+  }
+  return "";
 }
 
 export function validateChatProbeResponse(parsed) {
@@ -186,21 +299,46 @@ export function validateChatProbeResponse(parsed) {
     const providerError = parsed.error?.message || parsed.error || "Provider returned an error";
     return { ok: false, error: String(providerError).slice(0, 240) };
   }
-  if (!Array.isArray(parsed?.choices)) {
+  if (!Array.isArray(parsed?.choices) || parsed.choices.length === 0) {
     return { ok: false, error: "Provider returned no completion choices for this model" };
   }
-  // A 200 with an explicit empty choices array is a valid answer from a
-  // reasoning model that hit max_tokens before emitting text — not a failure.
-  return { ok: true };
+
+  const choice = parsed.choices[0] || {};
+  const message = choice.message || choice.delta || {};
+  const content = textOf(message.content).trim();
+  if (content) {
+    return { ok: true, verdictNote: `Answered: ${content.slice(0, 60)}` };
+  }
+
+  const reasoning = textOf(
+    message.reasoning_content
+    || message.reasoning
+    || choice.reasoning_content
+    || choice.reasoning
+  ).trim();
+  if (reasoning) {
+    return { ok: true, verdictNote: "Returned reasoning content (model is reasoning-capable)" };
+  }
+
+  // A reasoning model can spend the whole budget before emitting text. It
+  // still answered the request, so the provider is reachable and working.
+  if (choice.finish_reason === "length") {
+    return { ok: true, verdictNote: "Hit the token budget before emitting text (finish_reason: length)" };
+  }
+
+  return {
+    ok: false,
+    error: "Provider answered with no content, no reasoning and no length finish_reason",
+  };
 }
 
 const chatProbe = {
   timeoutMs: DEFAULT_TIMEOUT_MS_BY_KIND.llm,
-  build({ model, attempt = 0 }) {
+  async build({ model, attempt = 0, options = {} }) {
     return {
       path: "/api/v1/chat/completions",
       method: "POST",
-      body: buildChatProbeBody(model, attempt),
+      body: buildChatProbeBody(model, attempt, options),
     };
   },
   validate({ parsed }) {
@@ -216,16 +354,29 @@ export const KIND_PROBES = {
 
   image: {
     timeoutMs: DEFAULT_TIMEOUT_MS_BY_KIND.image,
-    build({ model }) {
+    // Variant 0: declared/fallback size. Variant 1: 512x512. Variant 2: no
+    // size. The wrapper only advances on a 400/422 that names size/dimension/
+    // aspect, so a genuine provider failure is never retried three times.
+    requestVariants: 3,
+    build({ model, variant = 0 }) {
+      const provider = providerAliasOf(model);
+      const id = modelIdOf(model);
+      const body = { model, prompt: PROBE_IMAGE_PROMPT, n: 1, response_format: "url" };
+      let size = null;
+      if (variant === 0) size = resolveImageProbeSize(provider, id);
+      else if (variant === 1) size = "512x512";
+      if (size) body.size = size;
       return {
         path: "/api/v1/images/generations",
         method: "POST",
-        body: { model, prompt: "test" },
+        body,
+        verdictNote: size ? `Requested ${size}` : "Requested without a size parameter",
       };
     },
     validate({ parsed }) {
-      if (!Array.isArray(parsed?.data) || parsed.data.length === 0) {
-        return { ok: false, error: "Provider returned no image data for this model" };
+      const first = Array.isArray(parsed?.data) ? parsed.data[0] : null;
+      if (!first || (!first.url && !first.b64_json)) {
+        return { ok: false, error: "Provider returned no image URL or base64 data for this model" };
       }
       return { ok: true };
     },
@@ -255,14 +406,24 @@ export const KIND_PROBES = {
     timeoutMs: DEFAULT_TIMEOUT_MS_BY_KIND.tts,
     readAs: "arrayBuffer",
     build({ model }) {
+      const provider = providerAliasOf(model);
       return {
         path: "/api/v1/audio/speech",
         method: "POST",
-        body: { model, input: "Test audio." },
+        body: {
+          model,
+          input: PROBE_TTS_INPUT,
+          voice: pickProbeVoice(provider, modelIdOf(model)),
+          response_format: "mp3",
+        },
       };
     },
-    validate({ bytes }) {
-      if (!bytes) {
+    validate({ bytes, parsed }) {
+      if (parsed?.error) {
+        return { ok: false, error: String(parsed.error?.message || parsed.error).slice(0, 240) };
+      }
+      const hasAudio = bytes > 0 || !!(parsed?.audio || parsed?.audio_url || parsed?.url);
+      if (!hasAudio) {
         return { ok: false, error: "Provider returned no audio data for this model" };
       }
       return { ok: true };
@@ -273,12 +434,18 @@ export const KIND_PROBES = {
     timeoutMs: DEFAULT_TIMEOUT_MS_BY_KIND.stt,
     build({ model }) {
       const form = new FormData();
-      form.append("file", createSilentWavFile(), "test.wav");
+      form.append("file", createToneWavFile(), "test.wav");
       form.append("model", model);
+      form.append("language", PROBE_STT_LANGUAGE);
+      form.append("response_format", "json");
       return { path: "/api/v1/audio/transcriptions", method: "POST", form };
     },
-    // Silence legitimately transcribes to nothing, so HTTP 2xx is a pass.
-    validate() {
+    // A 2xx means the provider accepted real audio and answered. An empty
+    // transcript is a valid answer for a tone and is not a failure.
+    validate({ parsed }) {
+      if (parsed?.error) {
+        return { ok: false, error: String(parsed.error?.message || parsed.error).slice(0, 240) };
+      }
       return { ok: true };
     },
   },
@@ -289,7 +456,9 @@ export const KIND_PROBES = {
       return {
         path: "/api/v1/video/generations",
         method: "POST",
-        body: { model, prompt: "a red dot", size: "480x480", duration: 2 },
+        // `duration` is sent only when the provider declares duration options.
+        // None do today, so omitting it avoids a guaranteed 400.
+        body: { model, prompt: "a red dot", size: "512x512" },
       };
     },
     // A video job is accepted once the provider hands back a job id or URL;
@@ -307,19 +476,19 @@ export const KIND_PROBES = {
     build({ model }) {
       // For search providers the provider itself is the model: the endpoint
       // resolves `body.model` (or `body.provider`) to a provider alias.
-      const raw = String(model || "");
-      const providerAlias = raw.includes("/") ? raw.slice(0, raw.indexOf("/")) : raw;
+      const providerAlias = providerAliasOf(model);
       return {
         path: "/api/v1/search",
         method: "POST",
-        body: { model: providerAlias, query: "test", max_results: 1 },
+        body: { model: providerAlias, query: "test", max_results: 3 },
       };
     },
     validate({ parsed }) {
-      if (!Array.isArray(parsed?.results)) {
-        return { ok: false, error: "Provider returned no search results payload" };
-      }
-      return { ok: true };
+      // Some providers answer in prose instead of a results array.
+      if (Array.isArray(parsed?.results)) return { ok: true };
+      if (typeof parsed?.answer === "string" && parsed.answer.trim()) return { ok: true, verdictNote: "Answered with an answer text" };
+      if (typeof parsed?.text === "string" && parsed.text.trim()) return { ok: true, verdictNote: "Answered with a text payload" };
+      return { ok: false, error: "Provider returned no search results or answer payload" };
     },
   },
 };

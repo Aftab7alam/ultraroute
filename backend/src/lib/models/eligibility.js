@@ -6,6 +6,7 @@ import { getProviderConnections } from "../localDb.js";
 import { getSyncedModels } from "./modelSync.js";
 import { PROVIDER_MODELS, PROVIDER_ID_TO_ALIAS } from "../../../open-sse/config/providerModels.js";
 import { AI_PROVIDERS, FREE_PROVIDERS, getProviderAlias } from "../../shared/constants/providers.js";
+import { resolveModelKind } from "./modelKind.js";
 
 const MODEL_CATEGORY_ALIASES = {
   chat: "chat",
@@ -49,61 +50,18 @@ function resolveWorkingKind(kind) {
 }
 
 export function classifyModelCategory(model, provider = {}) {
-  const providerCategory = normalizeModelCategory(
-    provider.mediaType || provider.mediaKind || provider.category
-  );
-  if (providerCategory) return providerCategory;
-
   const modelId = String(model?.id || model?.model || "");
-  for (const [category, configKey] of [
-    ["tts", "ttsConfig"],
-    ["stt", "sttConfig"],
-    ["image", "imageConfig"],
-    ["embedding", "embeddingConfig"],
-    ["video", "videoConfig"],
-  ]) {
-    const configModels = provider[configKey]?.models;
-    if (Array.isArray(configModels) && configModels.some((entry) => entry?.id === modelId)) {
-      return category;
-    }
-  }
-
-  const serviceKinds = Array.isArray(provider.serviceKinds) ? provider.serviceKinds : [];
-  const mappedKinds = [...new Set(serviceKinds.map(normalizeModelCategory).filter((kind) => kind && kind !== "chat"))];
-  if (!serviceKinds.some((kind) => normalizeModelCategory(kind) === "chat") && mappedKinds.length === 1) {
-    return mappedKinds[0];
-  }
-
-  const providerText = [provider.id, provider.alias, provider.name].filter(Boolean).join(" ").toLowerCase();
-  if (/\b(?:google[-\s]?tts|edge[-\s]?tts|elevenlabs|aws[-\s]?polly|polly|local[-\s]?device|tortoise|coqui|playht|inworld[-\s]?tts)\b/.test(providerText)) {
-    return "tts";
-  }
-
-  const explicitModelCategory = normalizeModelCategory(
-    model?.mediaType || model?.category || model?.type || model?.kind || model?.kinds?.[0]
-  );
-  if (explicitModelCategory && explicitModelCategory !== "chat") return explicitModelCategory;
-
-  const metadataValues = [
-    model?.id,
-    model?.model,
-    model?.name,
-    model?.displayName,
-    model?.description,
-    ...(Array.isArray(model?.capabilities) ? model.capabilities : []),
-    ...(Array.isArray(model?.modalities) ? model.modalities : []),
-    ...(Array.isArray(model?.tags) ? model.tags : []),
-  ];
-  const metadata = metadataValues.filter(Boolean).join(" ").toLowerCase();
-
-  if (/\b(?:whisper|stt|asr|speech[-_\s]?to[-_\s]?text|transcription)\b/.test(metadata)) return "stt";
-  if (/\b(?:tts|text[-_\s]?to[-_\s]?speech|speech|voice[-_\s]?synthesis)\b/.test(metadata)) return "tts";
-  if (/\b(?:flux|dall-?e|imagen|stable[-_\s]?diffusion|sdxl|text[-_\s]?to[-_\s]?image|image[-_\s]?generation)\b/.test(metadata)) return "image";
-  if (/\b(?:embed|bge|e5|embedding|vector)\b/.test(metadata)) return "embedding";
-  if (/\b(?:sora|veo|kling|video|runway|seedance|hailuo)\b/.test(metadata)) return "video";
-  if (/\b(?:sonar|search|perplexity|web[-_\s]?(?:fetch|search))\b/.test(metadata)) return "search";
-
-  return "chat";
+  const alias = provider?.alias || provider?.id || "";
+  const providerModels = PROVIDER_MODELS[alias]
+    || PROVIDER_MODELS[provider?.id]
+    || [];
+  return resolveModelKind({
+    modelId,
+    providerId: provider?.id || provider?.alias,
+    provider,
+    providerModels,
+    model,
+  });
 }
 
 /**
