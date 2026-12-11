@@ -18,13 +18,16 @@ process.env.JWT_SECRET = process.env.JWT_SECRET || "test-secret-client-access";
 
 const {
   DASHBOARD_SESSION_COOKIE,
+  INTERNAL_TOKEN_HEADER,
   parseCookieValue,
   getDashboardSessionToken,
   hasDashboardSession,
+  hasInternalToken,
   evaluateClientAccess,
   authorizeClientRequest,
 } = await import("../src/sse/services/clientAccess.js");
 const { createDashboardAuthToken } = await import("../src/lib/auth/dashboardSession.js");
+const { getConsistentMachineId } = await import("../src/shared/utils/machineId.js");
 
 const chatRequest = (cookie) =>
   new Request("http://localhost/api/v1/chat/completions", {
@@ -142,4 +145,42 @@ test("authorizeClientRequest: anonymous request is still rejected", async () => 
 test("authorizeClientRequest: no session and no key, gate disabled", async () => {
   const verdict = await authorizeClientRequest(chatRequest(""), null, { requireApiKey: false });
   assert.deepEqual(verdict, { allowed: true, via: "disabled" });
+});
+
+// ── internal CLI token (model probes, discovery) ─────────────────────────────
+
+const internalToken = () => getConsistentMachineId("9r-cli-auth");
+
+const internalRequest = async (token) =>
+  new Request("http://localhost/api/v1/chat/completions", {
+    method: "POST",
+    headers: { [INTERNAL_TOKEN_HEADER]: token },
+  });
+
+test("evaluateClientAccess: an internal token authorizes anonymously", () => {
+  const verdict = evaluateClientAccess({ requireApiKey: true, apiKey: null, internal: true });
+  assert.deepEqual(verdict, { allowed: true, via: "internal" });
+});
+
+test("hasInternalToken accepts only this machine's token", async () => {
+  assert.equal(await hasInternalToken(await internalRequest(await internalToken())), true);
+  assert.equal(await hasInternalToken(await internalRequest("not-the-token")), false);
+  assert.equal(await hasInternalToken(chatRequest("")), false);
+  assert.equal(await hasInternalToken(undefined), false);
+});
+
+test("authorizeClientRequest: an internal token satisfies requireApiKey", async () => {
+  const verdict = await authorizeClientRequest(await internalRequest(await internalToken()), null, {
+    requireApiKey: true,
+  });
+  assert.equal(verdict.allowed, true);
+  assert.equal(verdict.via, "internal");
+});
+
+test("authorizeClientRequest: a forged internal token is still rejected", async () => {
+  const verdict = await authorizeClientRequest(await internalRequest("forged"), null, {
+    requireApiKey: true,
+  });
+  assert.equal(verdict.allowed, false);
+  assert.equal(verdict.status, 401);
 });

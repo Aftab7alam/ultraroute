@@ -17,9 +17,17 @@
  * resolve (or fail to resolve) their stored connection as before.
  */
 import { verifyDashboardAuthToken } from "../../lib/auth/dashboardSession.js";
+import { getConsistentMachineId } from "../../shared/utils/machineId.js";
 import { isValidApiKey } from "./auth.js";
 
 export const DASHBOARD_SESSION_COOKIE = "9r_session";
+
+// Internal calls (model probes, discovery) authenticate with the machine-bound
+// CLI token instead of a user API key. The middleware already trusts this token
+// for /api routes; the /v1 gateway must trust it too or `requireApiKey` turns
+// every internal probe into an anonymous 401.
+export const INTERNAL_TOKEN_HEADER = "x-9r-cli-token";
+const INTERNAL_TOKEN_SALT = "9r-cli-auth";
 
 export const MISSING_API_KEY_MESSAGE = "Missing API key";
 export const INVALID_API_KEY_MESSAGE = "Invalid API key";
@@ -55,6 +63,15 @@ export async function hasDashboardSession(request) {
   return await verifyDashboardAuthToken(token);
 }
 
+/** True when the request carries this machine's internal CLI token. */
+export async function hasInternalToken(request) {
+  const token =
+    request?.headers?.get?.(INTERNAL_TOKEN_HEADER) ??
+    request?.headers?.[INTERNAL_TOKEN_HEADER];
+  if (!token) return false;
+  return String(token) === (await getConsistentMachineId(INTERNAL_TOKEN_SALT));
+}
+
 /**
  * Pure decision logic for the requireApiKey gate.
  *
@@ -63,7 +80,8 @@ export async function hasDashboardSession(request) {
  * @param {string|null} input.apiKey      - key supplied by the client, if any
  * @param {boolean} [input.apiKeyValid]   - result of validating `apiKey`
  * @param {boolean} [input.dashboardSession] - a verified session cookie was present
- * @returns {{allowed: true, via: "disabled"|"dashboard-session"|"api-key"}
+ * @param {boolean} [input.internal] - a valid internal CLI token was present
+ * @returns {{allowed: true, via: "disabled"|"dashboard-session"|"internal"|"api-key"}
  *          | {allowed: false, status: number, message: string}}
  */
 export function evaluateClientAccess({
@@ -71,8 +89,10 @@ export function evaluateClientAccess({
   apiKey,
   apiKeyValid = false,
   dashboardSession = false,
+  internal = false,
 } = {}) {
   if (!requireApiKey) return { allowed: true, via: "disabled" };
+  if (internal) return { allowed: true, via: "internal" };
   if (dashboardSession) return { allowed: true, via: "dashboard-session" };
   if (!apiKey) return { allowed: false, status: 401, message: MISSING_API_KEY_MESSAGE };
   if (apiKeyValid) return { allowed: true, via: "api-key" };
@@ -90,6 +110,11 @@ export function evaluateClientAccess({
  */
 export async function authorizeClientRequest(request, apiKey, settings) {
   if (!settings?.requireApiKey) return { allowed: true, via: "disabled" };
+
+  // Internal model probes/discovery are first-party and machine-bound.
+  if (await hasInternalToken(request)) {
+    return evaluateClientAccess({ requireApiKey: true, apiKey, internal: true });
+  }
 
   // A verified dashboard session is at least as strong as an API key.
   const dashboardSession = await hasDashboardSession(request);

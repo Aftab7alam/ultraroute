@@ -32,6 +32,22 @@ function normalizeModelCategory(value) {
   return MODEL_CATEGORY_ALIASES[key] || null;
 }
 
+/**
+ * Map a requested working-list kind to its catalog category and the storage
+ * kinds that satisfy it (results are keyed `fullModel::kind`).
+ * Returns `null` for no filter and for unknown kinds.
+ */
+function resolveWorkingKind(kind) {
+  const raw = String(kind || "").trim().toLowerCase();
+  if (!raw) return null;
+  if (raw === "imagetotext") return { category: "chat", storageKinds: ["imagetotext"] };
+  const category = normalizeModelCategory(raw);
+  if (!category) return null;
+  if (category === "chat") return { category, storageKinds: ["llm", "chat"] };
+  if (category === "search") return { category, storageKinds: ["search", "websearch"] };
+  return { category, storageKinds: [category] };
+}
+
 export function classifyModelCategory(model, provider = {}) {
   const providerCategory = normalizeModelCategory(
     provider.mediaType || provider.mediaKind || provider.category
@@ -175,10 +191,15 @@ export async function getEligibleComboModels(models, getModelRef) {
  *
  * @param {object} [options]
  * @param {string} [options.providerAlias] - scope to one provider alias
- * @returns {Promise<Array<{provider, alias, id, fullModel, name, testedAt}>>}
+ * @param {string} [options.kind] - restrict to one kind ("image", "stt", ...);
+ *   without it only chat models are returned, matching the historical list.
+ * @returns {Promise<Array<{provider, alias, id, fullModel, name, testedAt, kind}>>}
  */
 export async function getWorkingModels(options = {}) {
-  const { providerAlias = null } = options || {};
+  const { providerAlias = null, kind = null } = options || {};
+  // An explicitly requested but unknown kind must not silently fall back to chat.
+  if (String(kind || "").trim() && !resolveWorkingKind(kind)) return [];
+  const workingKind = resolveWorkingKind(kind);
   const [connections, customModels, modelAliases, disabled, blocks, results, synced] = await Promise.all([
     getProviderConnections().catch(() => []),
     getCustomModels().catch(() => []),
@@ -196,8 +217,19 @@ export async function getWorkingModels(options = {}) {
   );
   const eligibleProvider = (pid) => connected.has(pid) || FREE_PROVIDERS[pid]?.noAuth;
 
+  const requestedCategory = workingKind ? workingKind.category : "chat";
+
+  const resultRecordFor = (fullModel) => {
+    if (!workingKind) return results[fullModel];
+    for (const storageKind of workingKind.storageKinds) {
+      const record = results[`${fullModel}::${storageKind}`];
+      if (record) return record;
+    }
+    return null;
+  };
+
   const out = new Map(); // fullModel -> entry (dedupe across sources)
-  const consider = (providerId, modelId, name) => {
+  const consider = (providerId, modelId, name, modelMeta) => {
     if (!modelId) return;
     const alias = getProviderAlias(providerId) || providerId;
     if (providerAlias && alias !== providerAlias) return;
@@ -205,7 +237,9 @@ export async function getWorkingModels(options = {}) {
     if (out.has(fullModel)) return;
     if (isModelHidden(providerId, modelId, alias, disabled)) return;
     if (isModelBlocked(providerId, modelId, alias, blocks)) return;
-    const rec = results[fullModel];
+    const category = classifyModelCategory(modelMeta || { id: modelId }, AI_PROVIDERS[providerId]);
+    if (category !== requestedCategory) return;
+    const rec = resultRecordFor(fullModel);
     if (rec?.status !== "passed") return;
     out.set(fullModel, {
       provider: providerId,
@@ -214,6 +248,7 @@ export async function getWorkingModels(options = {}) {
       fullModel,
       name: name || modelId,
       testedAt: rec.testedAt || null,
+      kind: category,
     });
   };
 
@@ -221,16 +256,14 @@ export async function getWorkingModels(options = {}) {
     if (!eligibleProvider(pid)) continue;
     const palias = getProviderAlias(pid) || pid;
     for (const m of PROVIDER_MODELS[palias] || PROVIDER_MODELS[pid] || []) {
-      if (classifyModelCategory(m, AI_PROVIDERS[pid]) !== "chat") continue;
-      consider(pid, m.id, m.name || m.id);
+      consider(pid, m.id, m.name || m.id, m);
     }
   }
   for (const m of customModels || []) {
     const pid = Object.keys(AI_PROVIDERS).find((id) => (getProviderAlias(id) || id) === m.providerAlias)
       || m.providerAlias;
     if (!eligibleProvider(pid)) continue;
-    if (classifyModelCategory(m, AI_PROVIDERS[pid]) !== "chat") continue;
-    consider(pid, m.id, m.name || m.id);
+    consider(pid, m.id, m.name || m.id, m);
   }
   // Sync-discovered catalog: keyed "storageAlias|modelId". Compatible-provider
   // nodes store models under the node id (providerId === storageAlias), so the
@@ -241,8 +274,7 @@ export async function getWorkingModels(options = {}) {
     if (!storageAlias) continue;
     const pid = Object.keys(AI_PROVIDERS).find((k) => (getProviderAlias(k) || k) === storageAlias) || storageAlias;
     if (!eligibleProvider(pid)) continue;
-    if (classifyModelCategory(record, AI_PROVIDERS[pid]) !== "chat") continue;
-    consider(pid, record.id, record.name || record.id);
+    consider(pid, record.id, record.name || record.id, record);
   }
 
   for (const [aliasName, fullModel] of Object.entries(modelAliases || {})) {
@@ -251,9 +283,8 @@ export async function getWorkingModels(options = {}) {
     if (!id) continue;
     const pid = Object.keys(AI_PROVIDERS).find((k) => (getProviderAlias(k) || k) === alias) || alias;
     if (!eligibleProvider(pid)) continue;
-    if (classifyModelCategory({ id }, AI_PROVIDERS[pid]) !== "chat") continue;
     if (!out.has(fullModel)) {
-      consider(pid, id, aliasName);
+      consider(pid, id, aliasName, { id });
     }
   }
 

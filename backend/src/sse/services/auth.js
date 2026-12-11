@@ -126,7 +126,10 @@ export async function getProviderCredentials(provider, excludeConnectionIds = nu
     const settings = await getSettings();
     // Per-provider strategy overrides global setting
     const providerOverride = (settings.providerStrategies || {})[providerId] || {};
-    const strategy = providerOverride.fallbackStrategy || settings.fallbackStrategy || "fill-first";
+    const strategy = options?.strategy
+      || providerOverride.fallbackStrategy
+      || settings.fallbackStrategy
+      || "fill-first";
 
     let connection;
     // Pin to preferred connection if specified and available

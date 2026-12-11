@@ -11,6 +11,7 @@ const Providers       = lazy(() => import("./pages/providers/page"));
 const Playground      = lazy(() => import("./pages/playground/page"));
 const Models          = lazy(() => import("./pages/models/page"));
 const ProviderDetail  = lazy(() => import("./pages/providers/[id]/page"));
+const ProviderHealth  = lazy(() => import("./pages/providers/health/page"));
 const ProvidersNew    = lazy(() => import("./pages/providers/new/page"));
 const Usage           = lazy(() => import("./pages/usage/page"));
 const Quota           = lazy(() => import("./pages/quota/page"));
@@ -75,6 +76,7 @@ export default function App() {
             <Route path="playground"      element={<Playground />} />
             <Route path="models"          element={<Models />} />
             <Route path="providers/new"   element={<ProvidersNew />} />
+            <Route path="providers/health" element={<ProviderHealth />} />
             <Route path="providers/weavy/pool" element={<WeavyPool />} />
             <Route path="providers/:id"   element={<ProviderDetail />} />
             <Route path="usage"           element={<Usage />} />

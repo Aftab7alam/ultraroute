@@ -3,9 +3,9 @@ import { randomUUID } from "node:crypto";
 import { makeKv } from "../db/helpers/kvStore.js";
 import { getProviderConnections } from "../localDb.js";
 import { fetchConnectionModels, mergeConnectionModels } from "./modelDiscovery.js";
-import { normalizeSyncSettings, normalizeAutoAddPolicy } from "./autoAdd.js";
+import { normalizeSyncSettings } from "./autoAdd.js";
 
-export { normalizeSyncSettings, normalizeAutoAddPolicy };
+export { normalizeSyncSettings };
 
 export const SYNC_CONCURRENCY = 2;
 export const SYNC_TIMEOUT_MS = 45000;
@@ -33,13 +33,15 @@ export async function updateSyncSettings(providerId, patch) {
   // lastSyncAt is append-only metadata: only markSyncTimestamp() may set it,
   // so a settings PATCH can never wipe or forge it.
   const next = normalizeSyncSettings({ ...current, ...clean, lastSyncAt: current.lastSyncAt || null });
-  await settingsKv.set(providerId, next);
+  // Auto-Add was removed. Persist autoAdd: false so a previously stored `true`
+  // never survives; normalizeSyncSettings still ignores it on read.
+  await settingsKv.set(providerId, { ...next, autoAdd: false });
   return next;
 }
 
 export async function markSyncTimestamp(providerId) {
   const current = await getSyncSettings(providerId);
-  const next = { ...current, lastSyncAt: new Date().toISOString() };
+  const next = { ...current, lastSyncAt: new Date().toISOString(), autoAdd: false };
   await settingsKv.set(providerId, next);
   return next;
 }

@@ -4,6 +4,21 @@ import { Button } from "@/shared/components";
 
 const POLL_INTERVAL_MS = 2000;
 
+// The persisted report is global (one per install). Only show it when it was
+// produced by providers this instance actually renders — otherwise a report
+// from another page/run is drawn against the wrong grid.
+function reportCoversModels(report, models) {
+  const providers = Array.isArray(report?.providers) ? report.providers : [];
+  if (providers.length === 0) return false;
+  const aliases = new Set();
+  for (const entry of models || []) {
+    const fullModel = String(entry?.fullModel || "");
+    const slash = fullModel.indexOf("/");
+    if (slash > 0) aliases.add(fullModel.slice(0, slash).toLowerCase());
+  }
+  return providers.some((provider) => aliases.has(String(provider?.provider || "").toLowerCase()));
+}
+
 function formatElapsed(ms) {
   const s = Math.max(0, Math.floor(ms / 1000));
   if (s < 60) return `${s}s`;
@@ -15,8 +30,8 @@ function formatElapsed(ms) {
 // Props:
 //   models: [{ id, fullModel, kind, isFree }]
 //   disabled: true when testing is unavailable (e.g. no connections)
-//   testResults: { [modelId]: "ok" | "error" } — for retry-failed
-//   onResult(modelId, status): called per model ("testing" | "ok" | "error")
+//   testResults: { [modelId]: "ok" | "error" | "deprecated" | "not_configured" }
+//   onResult(modelId, status): "testing" | "ok" | "error" | "deprecated" | "not_configured"
 //   onBatchActiveChange(active): called when a batch starts/finishes
 export default function ModelBatchTest({
   models,
@@ -32,7 +47,9 @@ export default function ModelBatchTest({
   onDisableFailed,
 }) {
   const [scope, setScope] = useState("all");
-  const [timeoutMs, setTimeoutMs] = useState(15000);
+  // "auto" lets each model use its per-kind timeout (video 120s, chat 15s).
+  // A fixed value overrides every model in the batch.
+  const [timeoutMs, setTimeoutMs] = useState("auto");
   const [concurrency, setConcurrency] = useState(6);
   const [job, setJob] = useState(null); // { jobId, summary, current, startedAt }
   const [batchError, setBatchError] = useState("");
@@ -49,9 +66,11 @@ export default function ModelBatchTest({
   const onBatchActiveChangeRef = useRef(onBatchActiveChange);
   const onBatchEndRef = useRef(onBatchEnd);
   const endedJobsRef = useRef(new Set());
+  const modelsRef = useRef(models);
   onResultRef.current = onResult;
   onBatchActiveChangeRef.current = onBatchActiveChange;
   onBatchEndRef.current = onBatchEnd;
+  modelsRef.current = models;
 
   useEffect(() => {
     mountedRef.current = true;
@@ -70,7 +89,9 @@ export default function ModelBatchTest({
       })
       .then((data) => {
         if (!active) return;
-        if (data.lastModelTestReport) setLastReport(data.lastModelTestReport);
+        if (data.lastModelTestReport && reportCoversModels(data.lastModelTestReport, modelsRef.current)) {
+          setLastReport(data.lastModelTestReport);
+        }
         if (data.activeJob) {
           activeRef.current = true;
           onBatchActiveChangeRef.current?.(true);
@@ -112,6 +133,7 @@ export default function ModelBatchTest({
     for (const r of changedResults) {
       if (r.status === "passed") onResultRef.current?.(r.modelId, "ok");
       else if (r.status === "failed" || r.status === "timeout") onResultRef.current?.(r.modelId, "error");
+      else if (r.status === "deprecated" || r.status === "not_configured") onResultRef.current?.(r.modelId, r.status);
       else if (r.status === "testing") onResultRef.current?.(r.modelId, "testing");
     }
     const isFinished = snapshot.status === "done" || snapshot.status === "cancelled";
@@ -141,13 +163,27 @@ export default function ModelBatchTest({
   const pollSnapshot = useCallback(async (jobId) => {
     try {
       const res = await fetch(`/api/models/test-batch/${encodeURIComponent(jobId)}`, { cache: "no-store" });
+      if (res.status === 404 || res.status === 410) {
+        // Jobs expire after 30 minutes. Without this the interval polls a dead
+        // id forever and the controls stay stuck in "Testing...".
+        stopTransports();
+        activeRef.current = false;
+        if (!mountedRef.current) return;
+        onBatchActiveChangeRef.current?.(false);
+        setJob((current) => (current ? { ...current, finished: true, status: "expired" } : current));
+        setBatchError("This test job expired before it finished. Results are incomplete — run the test again.");
+        return;
+      }
       if (!res.ok) return;
-      applySnapshot(await res.json());
+      const snapshot = await res.json();
+      if (!mountedRef.current) return;
+      applySnapshot(snapshot);
     } catch { /* keep polling */ }
-  }, [applySnapshot]);
+  }, [applySnapshot, stopTransports]);
 
   const startPolling = useCallback((jobId) => {
     if (pollRef.current) clearInterval(pollRef.current);
+    pollSnapshot(jobId); // don't wait a full interval for the first snapshot
     pollRef.current = setInterval(() => {
       if (!activeRef.current) { clearInterval(pollRef.current); pollRef.current = null; return; }
       pollSnapshot(jobId);
@@ -213,7 +249,7 @@ export default function ModelBatchTest({
         body: JSON.stringify({
           models: entries.map((model) => ({ model: model.fullModel, kind: model.kind || "llm" })),
           concurrency,
-          timeoutMs,
+          timeoutMs: timeoutMs === "auto" ? null : Number(timeoutMs),
         }),
         signal: controller.signal,
       });
@@ -239,8 +275,10 @@ export default function ModelBatchTest({
 
   const handleTestAll = () => startBatch(scopedModels(scope));
 
+  const isFailedStatus = (status) => status === "error" || status === "deprecated";
+
   const handleRetryFailed = () => {
-    const failed = scopedModels(scope).filter((m) => testResults?.[m.id] === "error");
+    const failed = scopedModels(scope).filter((m) => isFailedStatus(testResults?.[m.id]));
     startBatch(failed);
   };
 
@@ -258,7 +296,7 @@ export default function ModelBatchTest({
     }
   };
 
-  const failedCount = scopedModels(scope).filter((m) => testResults?.[m.id] === "error").length;
+  const failedCount = scopedModels(scope).filter((m) => isFailedStatus(testResults?.[m.id])).length;
   const active = !!job && !job.finished;
   const canControl = active && !!job.jobId;
   const retryableTimeoutModels = useMemo(() => {
@@ -266,7 +304,10 @@ export default function ModelBatchTest({
     return (lastReport?.timeoutModels || []).map((fullModel) => modelsById.get(fullModel)).filter(Boolean);
   }, [lastReport, retryTimeoutModels]);
   const summary = job?.summary;
-  const done = summary ? (summary.passed + summary.failed + summary.skipped + summary.cancelled) : 0;
+  const done = summary
+    ? (summary.passed + summary.failed + summary.skipped + summary.cancelled
+      + (summary.notApplicable || 0) + (summary.notConfigured || 0))
+    : 0;
   const total = summary?.total ?? 0;
   const pct = total > 0 ? Math.round((done / total) * 100) : 0;
 
@@ -292,11 +333,12 @@ export default function ModelBatchTest({
         </Button>
         <select
           value={String(timeoutMs)}
-          onChange={(e) => setTimeoutMs(Number(e.target.value))}
+          onChange={(e) => setTimeoutMs(e.target.value)}
           disabled={active || disabled}
           className="text-xs bg-background border border-border rounded-lg px-2 py-1.5 text-text-muted focus:outline-none focus:border-primary"
           title="Per-model timeout"
         >
+          <option value="auto">Auto timeout per kind</option>
           <option value="15000">15s timeout</option>
           <option value="30000">30s timeout</option>
           <option value="60000">60s timeout</option>
@@ -321,17 +363,20 @@ export default function ModelBatchTest({
             Retry failed ({failedCount})
           </Button>
         )}
-        {canControl && job.status !== "paused" && job.status !== "pausing" && (
+        {canControl && job.status !== "stopping" && job.status !== "paused" && job.status !== "pausing" && (
           <Button onClick={() => sendJobControl("pause")} variant="ghost">Pause</Button>
         )}
-        {canControl && (job.status === "paused" || job.status === "pausing") && (
+        {canControl && job.status !== "stopping" && (job.status === "paused" || job.status === "pausing") && (
           <Button onClick={() => sendJobControl("resume")} variant="ghost">Resume</Button>
         )}
-        {canControl && (
+        {canControl && job.status !== "stopping" && (
           <Button onClick={() => sendJobControl("cancel")} variant="ghost">
             <span className="material-symbols-outlined text-sm mr-1">stop</span>
             Stop
           </Button>
+        )}
+        {canControl && job.status === "stopping" && (
+          <span className="text-xs text-text-muted">Stopping…</span>
         )}
         {active && summary && (
           <span className="text-xs text-text-muted ml-auto">
@@ -349,6 +394,9 @@ export default function ModelBatchTest({
             <span>Passed: <b className="text-green-500">{summary.passed}</b></span>
             <span>Failed: <b className="text-red-500">{summary.failed}</b></span>
             {summary.timeout > 0 && <span>Timeout: <b className="text-amber-500">{summary.timeout}</b></span>}
+            {summary.deprecated > 0 && <span>Deprecated: <b className="text-amber-500">{summary.deprecated}</b></span>}
+            {summary.notConfigured > 0 && <span>Not configured: <b className="text-text-muted">{summary.notConfigured}</b></span>}
+            {summary.notApplicable > 0 && <span>Not applicable: <b className="text-text-muted">{summary.notApplicable}</b></span>}
             {summary.cancelled > 0 && <span>Cancelled: <b>{summary.cancelled}</b></span>}
             {summary.testing > 0 && <span>Testing: <b>{summary.testing}</b></span>}
             <span>Pending: <b>{summary.pending}</b></span>
@@ -361,6 +409,9 @@ export default function ModelBatchTest({
         <p className="mt-2 text-[11px] text-text-muted">
           Finished in {formatElapsed(job.elapsedMs || 0)} — {summary.passed} passed, {summary.failed} failed
           {summary.timeout > 0 && ` (${summary.timeout} timeout)`}
+          {summary.deprecated > 0 && ` (${summary.deprecated} deprecated)`}
+          {summary.notConfigured > 0 && `, ${summary.notConfigured} not configured`}
+          {summary.notApplicable > 0 && `, ${summary.notApplicable} not applicable`}
           {summary.cancelled > 0 && `, ${summary.cancelled} cancelled`} out of {summary.total}.
         </p>
       )}
@@ -373,6 +424,8 @@ export default function ModelBatchTest({
             <span className="text-green-500">{lastReport.workingCount} working</span>
             <span className="text-red-500">{lastReport.failedCount} failed</span>
             <span className="text-amber-500">{lastReport.timeoutCount} timeout</span>
+            {(lastReport.deprecatedCount || 0) > 0 && <span className="text-amber-500">{lastReport.deprecatedCount} deprecated</span>}
+            {(lastReport.notConfiguredCount || 0) > 0 && <span className="text-text-muted">{lastReport.notConfiguredCount} not configured</span>}
             <button type="button" onClick={() => setReportDismissed(true)} aria-label="Dismiss last test report" className="text-text-muted hover:text-primary">×</button>
           </div>
           <div className="mt-2 flex flex-wrap gap-2">
@@ -401,6 +454,8 @@ export default function ModelBatchTest({
                 <div key={provider.provider} className="text-text-muted">
                   <span className="font-medium text-text-main">{provider.provider}</span>
                   {" · "}{provider.passed} passed · {provider.failed} failed · {provider.timeout} timeout
+                  {provider.deprecated > 0 && ` · ${provider.deprecated} deprecated`}
+                  {provider.notConfigured > 0 && ` · ${provider.notConfigured} not configured`}
                 </div>
               ))}
               {(lastReport.errorCategories || []).length > 0 && (

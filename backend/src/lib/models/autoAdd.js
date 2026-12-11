@@ -1,4 +1,4 @@
-// Unified model sync & auto-add helpers (pure, dependency-free).
+// Unified model sync helpers (pure, dependency-free).
 //
 // Single source of truth for the discovered-vs-added workflow used by the
 // provider sync panel. Everything here is intentionally side-effect free so it
@@ -10,50 +10,10 @@
 // Syncing refreshes the discovered catalog; added models (aliases) are never
 // recreated or deleted by these helpers.
 
-// Auto-Add policies.
-//
-// AUTO_ADD_POLICIES is what the UI offers. Every entry produces a DISTINCT
-// outcome — the requirement is to avoid options that silently behave the same.
-//
-// AUTO_ADD_POLICY_ALIASES keeps previously-persisted settings working.
-// "working-ignore-failed" was an earlier id whose behaviour is exactly
-// "working-only" (add working, touch nothing else); it is accepted on read and
-// normalized, but is NOT offered in the dropdown so users never see two
-// identical choices.
-export const AUTO_ADD_POLICIES = Object.freeze([
-  "working-only",
-  "working-disable-failed",
-  "working-untested",
-  "all",
-]);
-
-export const AUTO_ADD_POLICY_ALIASES = Object.freeze({
-  "working-ignore-failed": "working-only",
-});
-
-export const AUTO_ADD_POLICY_LABELS = Object.freeze({
-  "working-only": "Working models only",
-  "working-disable-failed": "Working models + failed disabled",
-  "working-untested": "Working models + untested models",
-  all: "All discovered models",
-});
-
-export const AUTO_ADD_POLICY_DESCRIPTIONS = Object.freeze({
-  "working-only":
-    "Add models whose latest test passed. Untested and failed models stay in the discovered catalog for manual review.",
-  "working-disable-failed":
-    "Add working models. Failed models stay in the catalog but are placed in Disabled models, so they can never be routed to.",
-  "working-untested":
-    "Add working models and untested models. Failed models stay in the catalog and are placed in Disabled models.",
-  all: "Add every eligible discovered model, whatever its test status.",
-});
-
 export const DEFAULT_SYNC_SETTINGS = Object.freeze({
   autoFetch: false,
   autoSync: false,
   lastSyncAt: null,
-  autoAdd: false,
-  autoAddPolicy: "working-only",
   includeUntested: false,
 });
 
@@ -67,13 +27,9 @@ export const DISCOVERED_STATUS_FILTERS = Object.freeze([
 
 export const DISCOVERED_PRICE_FILTERS = Object.freeze(["all", "free", "paid"]);
 
-export function normalizeAutoAddPolicy(value, fallback = "working-only") {
-  const resolved = AUTO_ADD_POLICY_ALIASES[value] || value;
-  return AUTO_ADD_POLICIES.includes(resolved) ? resolved : fallback;
-}
-
-// Merge stored sync settings with defaults so records written before Auto-Add
-// existed keep working. Never throws; unknown fields are dropped.
+// Merge stored sync settings with defaults so older records keep working.
+// Never throws; unknown fields are dropped. Legacy `autoAdd` / `autoAddPolicy`
+// keys (Auto-Add was removed) are accepted on read and silently ignored.
 export function normalizeSyncSettings(raw) {
   const base =
     raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {};
@@ -84,11 +40,6 @@ export function normalizeSyncSettings(raw) {
       typeof base.lastSyncAt === "string" || base.lastSyncAt === null
         ? base.lastSyncAt ?? null
         : null,
-    autoAdd: typeof base.autoAdd === "boolean" ? base.autoAdd : false,
-    autoAddPolicy: normalizeAutoAddPolicy(
-      base.autoAddPolicy,
-      DEFAULT_SYNC_SETTINGS.autoAddPolicy
-    ),
     includeUntested:
       typeof base.includeUntested === "boolean" ? base.includeUntested : false,
   };
@@ -316,45 +267,4 @@ export function resolveBulkAliasEntries(entries, existing) {
     knownModels.add(model);
   }
   return { toAdd, skipped, failed };
-}
-
-// Auto-Add policy resolution over discovered-only (unadded) rows.
-// Returns { toAdd, toDisable } as stable ids. Pure: performs no writes, never
-// re-enables anything, never adds failed/untested models unless the policy (or
-// explicit includeUntested) allows it.
-export function resolveAutoAdd({
-  discoveredRows,
-  testResults,
-  disabledIds,
-  policy = "working-only",
-  includeUntested = false,
-} = {}) {
-  const disabled = disabledIds instanceof Set ? disabledIds : new Set(disabledIds || []);
-  const toAdd = [];
-  const toDisable = [];
-  const effective = normalizeAutoAddPolicy(policy, "working-only");
-  for (const row of discoveredRows || []) {
-    const id = stableModelId(row?.id);
-    if (!id || row?.isAdded || disabled.has(id)) continue;
-    const status = testStatusOf(row.fullModel || id, testResults);
-    if (effective === "all") {
-      // Everything eligible, subject to the existing safety rules above.
-      toAdd.push(id);
-      continue;
-    }
-    if (status === "ok") {
-      toAdd.push(id);
-      continue;
-    }
-    if (status === "error") {
-      // `working-ignore-failed` deliberately touches nothing on failure.
-      if (effective === "working-disable-failed" || effective === "working-untested") {
-        toDisable.push(id);
-      }
-      continue;
-    }
-    // status === "untested"
-    if (effective === "working-untested" || includeUntested) toAdd.push(id);
-  }
-  return { toAdd, toDisable };
 }

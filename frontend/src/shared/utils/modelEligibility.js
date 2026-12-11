@@ -8,7 +8,9 @@
 // - blocked (/api/models/blocks, keyed {aliasOrId: [modelId]}):
 //   removed from normal lists AND rejected at request time (HTTP 403).
 // - test status (/api/models/test-results, keyed "alias/model"):
-//   "ok" (passed) | "error" (failed/timeout) | "untested" (no record).
+//   "ok" (passed) | "error" (failed/timeout) | "deprecated" (404 model not
+//   found upstream) | "not_configured" (provider has no usable connection,
+//   never a model failure) | "untested" (no record).
 
 const MODEL_CATEGORY_ALIASES = {
   chat: "chat",
@@ -120,11 +122,14 @@ export function isModelBlocked(providerId, providerAlias, modelId, blocksMap) {
   return idsIn(blocksMap, [providerId, providerAlias]).has(modelId);
 }
 
-// testResults: { "alias/model": "ok" | "error" } (Models page mapping)
+// testResults: { "alias/model": "ok" | "error" | "deprecated" | "not_configured" | "not_applicable" }
 export function getTestStatus(fullModel, testResults) {
   const s = testResults?.[fullModel];
   if (s === "ok") return "ok";
   if (s === "error") return "error";
+  if (s === "deprecated") return "deprecated";
+  if (s === "not_configured") return "not_configured";
+  if (s === "not_applicable") return "not_applicable";
   return "untested";
 }
 
@@ -144,7 +149,13 @@ export function matchesStatusFilter({ testStatus, hidden, disabled, blocked }, s
     case "working":
       return testStatus === "ok" && !hidden && !unavailable;
     case "error":
-      return testStatus === "error" && !unavailable;
+      return (testStatus === "error" || testStatus === "deprecated") && !unavailable;
+    case "deprecated":
+      return testStatus === "deprecated" && !unavailable;
+    case "not_configured":
+      return testStatus === "not_configured" && !unavailable;
+    case "not_applicable":
+      return testStatus === "not_applicable" && !unavailable;
     case "hidden":
       return !!hidden && !unavailable;
     case "disabled":

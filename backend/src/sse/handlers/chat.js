@@ -6,7 +6,8 @@ import {
   clearAccountError,
   extractApiKey,
 } from "../services/auth.js";
-import { authorizeClientRequest } from "../services/clientAccess.js";
+import { authorizeClientRequest, hasInternalToken } from "../services/clientAccess.js";
+import { INTERNAL_PROBE_HEADER, PROBE_ATTR_HEADERS, PROBE_PIN_HEADER } from "../../lib/models/kindProbes.js";
 import { cacheClaudeHeaders } from "open-sse/utils/claudeHeaderCache.js";
 import { getSettings, getComboByName } from "../../lib/localDb.js";
 import { getModelInfo, getComboModels } from "../services/model.js";
@@ -22,6 +23,34 @@ import { getProjectIdForConnection } from "open-sse/services/projectId.js";
 import { getEligibleComboModels, isModelBlocked, loadBlocks } from "../../lib/models/eligibility.js";
 import { PROVIDER_ID_TO_ALIAS } from "open-sse/config/providerModels.js";
 import { normalizeComboStrategy } from "../../lib/models/comboValidation.js";
+
+// Attach attribution headers to a probe response so pingModelByKind can name
+// the connection and upstream model that produced the verdict.
+function applyProbeAttribution(response, isProbe, meta) {
+  if (!isProbe || !response?.headers || !meta) return response;
+  const entries = Object.entries({
+    [PROBE_ATTR_HEADERS.connectionId]: meta.connectionId,
+    [PROBE_ATTR_HEADERS.connectionName]: meta.connectionName,
+    [PROBE_ATTR_HEADERS.upstreamModel]: meta.upstreamModel,
+  }).filter(([, value]) => value !== undefined && value !== null && value !== "");
+  if (entries.length === 0) return response;
+  try {
+    for (const [key, value] of entries) response.headers.set(key, String(value));
+    return response;
+  } catch {
+    try {
+      const headers = new Headers(response.headers);
+      for (const [key, value] of entries) headers.set(key, String(value));
+      return new Response(response.body, {
+        status: response.status,
+        statusText: response.statusText,
+        headers,
+      });
+    } catch {
+      return response;
+    }
+  }
+}
 
 async function getComboRoutingConfig(comboName, settings) {
   const combo = await getComboByName(comboName);
@@ -115,6 +144,16 @@ export async function handleChat(request, clientRawRequest = null) {
   // Enforce API key if enabled in settings. First-party dashboard surfaces
   // (Playground) authenticate with the dashboard session cookie instead.
   const settings = await getSettings();
+  // Internal model probes ask for an untransformed request so gateway-side
+  // rewriting (RTK, caveman, naming filters, forced thinking) cannot turn a
+  // healthy model into a false failure.
+  const probeHeader = request.headers?.[INTERNAL_PROBE_HEADER]
+    ?? request.headers?.get?.(INTERNAL_PROBE_HEADER);
+  const isProbe = !!probeHeader && await hasInternalToken(request);
+  // A probe may pin the account it tests ("Test on this connection").
+  const pinnedConnectionId = isProbe
+    ? (request.headers?.[PROBE_PIN_HEADER] ?? request.headers?.get?.(PROBE_PIN_HEADER) ?? null)
+    : null;
   const access = await authorizeClientRequest(request, apiKey, settings);
   if (!access.allowed) {
     log.warn("AUTH", `${access.message} (requireApiKey=true)`);
@@ -217,7 +256,17 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
   let lastStatus = null;
 
   while (true) {
-    const credentials = await getProviderCredentials(provider, excludeConnectionIds, model);
+    // Probes pin connection selection to fill-first so the same test twice
+    // gives the same verdict instead of rotating through accounts. An explicit
+    // pin from "Test on this connection" wins over the strategy.
+    const credentials = await getProviderCredentials(
+      provider,
+      excludeConnectionIds,
+      model,
+      isProbe
+        ? { strategy: "fill-first", ...(pinnedConnectionId ? { preferredConnectionId: pinnedConnectionId } : {}) }
+        : {}
+    );
 
     // All accounts unavailable
     if (!credentials || credentials.allRateLimited) {
@@ -229,10 +278,18 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
       }
       if (excludeConnectionIds.size === 0) {
         log.warn("AUTH", `No active credentials for provider: ${provider}`);
-        return errorResponse(HTTP_STATUS.NOT_FOUND, `No active credentials for provider: ${provider}`);
+        return applyProbeAttribution(
+          errorResponse(HTTP_STATUS.NOT_FOUND, `No active credentials for provider: ${provider}`),
+          isProbe,
+          { upstreamModel: `${provider}/${model}` }
+        );
       }
       log.warn("CHAT", "No more accounts available", { provider });
-      return errorResponse(lastStatus || HTTP_STATUS.SERVICE_UNAVAILABLE, lastError || "All accounts unavailable");
+      return applyProbeAttribution(
+        errorResponse(lastStatus || HTTP_STATUS.SERVICE_UNAVAILABLE, lastError || "All accounts unavailable"),
+        isProbe,
+        { upstreamModel: `${provider}/${model}` }
+      );
     }
 
     // Log account selection
@@ -252,7 +309,7 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
 
     // Use shared chatCore
     const chatSettings = await getSettings();
-    const providerThinking = (chatSettings.providerThinking || {})[provider] || null;
+    const providerThinking = isProbe ? null : ((chatSettings.providerThinking || {})[provider] || null);
     const result = await handleChatCore({
       body: { ...body, model: `${provider}/${model}` },
       modelInfo: { provider, model },
@@ -262,9 +319,9 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
       connectionId: credentials.connectionId,
       userAgent,
       apiKey,
-      ccFilterNaming: !!chatSettings.ccFilterNaming,
-      rtkEnabled: !!chatSettings.rtkEnabled,
-      cavemanEnabled: !!chatSettings.cavemanEnabled,
+      ccFilterNaming: isProbe ? false : !!chatSettings.ccFilterNaming,
+      rtkEnabled: isProbe ? false : !!chatSettings.rtkEnabled,
+      cavemanEnabled: isProbe ? false : !!chatSettings.cavemanEnabled,
       cavemanLevel: chatSettings.cavemanLevel || "full",
       providerThinking,
       // Detect source format by endpoint + body
@@ -281,12 +338,18 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
       }
     });
 
-    if (result.success) return result.response;
+    if (result.success) {
+      return applyProbeAttribution(result.response, isProbe, {
+        connectionId: credentials.connectionId,
+        connectionName: credentials.connectionName,
+        upstreamModel: `${provider}/${model}`,
+      });
+    }
 
     // Mark account unavailable (auto-calculates cooldown with exponential backoff, or precise resetsAtMs)
     const { shouldFallback } = await markAccountUnavailable(credentials.connectionId, result.status, result.error, provider, model, result.resetsAtMs);
 
-    if (shouldFallback) {
+    if (shouldFallback && !pinnedConnectionId) {
       log.warn("AUTH", `Account ${credentials.connectionName} unavailable (${result.status}), trying fallback (same provider ${provider}, same model ${model})`);
       excludeConnectionIds.add(credentials.connectionId);
       lastError = result.error;
@@ -294,6 +357,10 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
       continue;
     }
 
-    return result.response;
+    return applyProbeAttribution(result.response, isProbe, {
+      connectionId: credentials.connectionId,
+      connectionName: credentials.connectionName,
+      upstreamModel: `${provider}/${model}`,
+    });
   }
 }

@@ -1,41 +1,17 @@
 import { getApiKeys } from "../../../lib/localDb.js";
-import { UPDATER_CONFIG } from "../../../shared/constants/config.js";
 import { getConsistentMachineId } from "../../../shared/utils/machineId.js";
+import {
+  extractErrorDetail,
+  getKindProbe,
+  INTERNAL_PROBE_HEADER,
+  normalizeProbeKind,
+  parseJsonBody,
+  PROBE_ATTR_HEADERS,
+  PROBE_PIN_HEADER,
+  resolveProbeTimeoutMs,
+} from "../../../lib/models/kindProbes.js";
 
 const CLI_TOKEN_SALT = "9r-cli-auth";
-
-function createSilentWavFile() {
-  const sampleRate = 16000;
-  const channels = 1;
-  const bitsPerSample = 16;
-  const durationMs = 250;
-  const sampleCount = Math.max(1, Math.floor((sampleRate * durationMs) / 1000));
-  const dataSize = sampleCount * channels * (bitsPerSample / 8);
-  const buffer = new ArrayBuffer(44 + dataSize);
-  const view = new DataView(buffer);
-
-  const writeAscii = (offset, value) => {
-    for (let i = 0; i < value.length; i += 1) {
-      view.setUint8(offset + i, value.charCodeAt(i));
-    }
-  };
-
-  writeAscii(0, "RIFF");
-  view.setUint32(4, 36 + dataSize, true);
-  writeAscii(8, "WAVE");
-  writeAscii(12, "fmt ");
-  view.setUint32(16, 16, true);
-  view.setUint16(20, 1, true);
-  view.setUint16(22, channels, true);
-  view.setUint32(24, sampleRate, true);
-  view.setUint32(28, sampleRate * channels * (bitsPerSample / 8), true);
-  view.setUint16(32, channels * (bitsPerSample / 8), true);
-  view.setUint16(34, bitsPerSample, true);
-  writeAscii(36, "data");
-  view.setUint32(40, dataSize, true);
-
-  return new Blob([buffer], { type: "audio/wav" });
-}
 
 async function getInternalHeaders() {
   let apiKey = null;
@@ -47,172 +23,100 @@ async function getInternalHeaders() {
   const headers = { "Content-Type": "application/json" };
   if (apiKey) headers["Authorization"] = `Bearer ${apiKey}`;
   headers["x-9r-cli-token"] = await getConsistentMachineId(CLI_TOKEN_SALT);
+  // Asks the gateway to run the probe untransformed (no RTK/caveman/naming
+  // filters, no forced provider thinking). Ignored without the CLI token.
+  headers[INTERNAL_PROBE_HEADER] = "1";
   return headers;
 }
 
-export async function pingModelByKind(model, kind, baseUrl = `http://127.0.0.1:${process.env.PORT || 3001}`, timeoutMs = 15000) {
-  const headers = await getInternalHeaders();
+function httpError(status, parsed, rawText) {
+  const detail = extractErrorDetail(parsed, rawText);
+  return `HTTP ${status}${detail ? `: ${String(detail).slice(0, 240)}` : ""}`;
+}
+
+/**
+ * Exercise one model of one kind through the internal /api/v1 endpoints.
+ *
+ * Kept signature-compatible with the previous implementation
+ * `(model, kind, baseUrl, timeoutMs)`; the probe registry decides the route,
+ * payload, per-kind timeout and how a response counts as a pass.
+ */
+export async function pingModelByKind(model, kind, baseUrl = `http://127.0.0.1:${process.env.PORT || 3001}`, timeoutMs, attempt = 0, options = {}) {
   const start = Date.now();
-  const timeout = Number.isFinite(Number(timeoutMs)) ? Number(timeoutMs) : 15000;
-
-  if (kind === "embedding") {
-    const res = await fetch(`${baseUrl}/api/v1/embeddings`, {
-      method: "POST",
-      headers,
-      body: JSON.stringify({ model, input: "test" }),
-      signal: AbortSignal.timeout(timeout),
-    });
-    const latencyMs = Date.now() - start;
-    const rawText = await res.text().catch(() => "");
-    let parsed = null;
-    try { parsed = rawText ? JSON.parse(rawText) : null; } catch {}
-
-    if (!res.ok) {
-      const detail = parsed?.error?.message || parsed?.error || rawText;
-      return { ok: false, latencyMs, error: `HTTP ${res.status}${detail ? `: ${String(detail).slice(0, 240)}` : ""}`, status: res.status };
-    }
-    const hasEmbedding = Array.isArray(parsed?.data) && parsed.data.length > 0 && Array.isArray(parsed.data[0]?.embedding);
-    if (!hasEmbedding) {
-      return { ok: false, latencyMs, status: res.status, error: "Provider returned no embedding data" };
-    }
-    return { ok: true, latencyMs, error: null, status: res.status };
-  }
-
-  if (kind === "image") {
-    const res = await fetch(`${baseUrl}/api/v1/images/generations`, {
-      method: "POST",
-      headers,
-      body: JSON.stringify({ model, prompt: "test" }),
-      signal: AbortSignal.timeout(timeout),
-    });
-    const latencyMs = Date.now() - start;
-    const rawText = await res.text().catch(() => "");
-    let parsed = null;
-    try { parsed = rawText ? JSON.parse(rawText) : null; } catch {}
-
-    if (!res.ok) {
-      const detail = parsed?.error?.message || parsed?.msg || parsed?.message || parsed?.error || rawText;
-      return { ok: false, latencyMs, error: `HTTP ${res.status}${detail ? `: ${String(detail).slice(0, 240)}` : ""}`, status: res.status };
-    }
-
-    const hasImages = Array.isArray(parsed?.data) && parsed.data.length > 0;
-    if (!hasImages) {
-      return { ok: false, latencyMs, status: res.status, error: "Provider returned no image data for this model" };
-    }
-    return { ok: true, latencyMs, error: null, status: res.status };
-  }
-
-  if (kind === "stt") {
-    const form = new FormData();
-    const sampleAudio = createSilentWavFile();
-    form.append("file", sampleAudio, "test.wav");
-    form.append("model", model);
-
-    const res = await fetch(`${baseUrl}/api/v1/audio/transcriptions`, {
-      method: "POST",
-      headers: Object.fromEntries(Object.entries(headers).filter(([key]) => key.toLowerCase() !== "content-type")),
-      body: form,
-      signal: AbortSignal.timeout(timeout),
-    });
-    const latencyMs = Date.now() - start;
-    const rawText = await res.text().catch(() => "");
-    let parsed = null;
-    try { parsed = rawText ? JSON.parse(rawText) : null; } catch {}
-
-    if (!res.ok) {
-      const detail = parsed?.error?.message || parsed?.msg || parsed?.message || parsed?.error || rawText;
-      return { ok: false, latencyMs, error: `HTTP ${res.status}${detail ? `: ${String(detail).slice(0, 240)}` : ""}`, status: res.status };
-    }
-
-    const text = typeof parsed?.text === "string" ? parsed.text : "";
-    if (!text.trim()) {
-      return { ok: false, latencyMs, status: res.status, error: "Provider returned no transcription text for this model" };
-    }
-    return { ok: true, latencyMs, error: null, status: res.status };
-  }
-
-  if (kind === "tts") {
-    const res = await fetch(`${baseUrl}/api/v1/audio/speech`, {
-      method: "POST",
-      headers,
-      body: JSON.stringify({ model, input: "Test audio." }),
-      signal: AbortSignal.timeout(timeout),
-    });
-    const latencyMs = Date.now() - start;
-    const audio = await res.arrayBuffer();
-    if (!res.ok) {
-      const rawText = new TextDecoder().decode(audio);
-      let parsed = null;
-      try { parsed = rawText ? JSON.parse(rawText) : null; } catch {}
-      const detail = parsed?.error?.message || parsed?.msg || parsed?.message || parsed?.error || rawText;
-      return { ok: false, latencyMs, error: `HTTP ${res.status}${detail ? `: ${String(detail).slice(0, 240)}` : ""}`, status: res.status };
-    }
-    if (audio.byteLength === 0) {
-      return { ok: false, latencyMs, status: res.status, error: "Provider returned no audio data for this model" };
-    }
-    return { ok: true, latencyMs, error: null, status: res.status };
-  }
-
-  if (!["llm", "chat", "imageToText"].includes(kind)) {
-    return { ok: false, latencyMs: Date.now() - start, error: `Testing is not supported for model kind: ${kind}` };
-  }
-
-  const res = await fetch(`${baseUrl}/api/v1/chat/completions`, {
-    method: "POST",
-    headers,
-    body: JSON.stringify({
-      model,
-      max_tokens: 1,
-      stream: false,
-      messages: [{ role: "user", content: "hi" }],
-    }),
-    signal: AbortSignal.timeout(timeout),
-  });
-  const latencyMs = Date.now() - start;
-
-  const rawText = await res.text().catch(() => "");
-  let parsed = null;
-  try { parsed = rawText ? JSON.parse(rawText) : null; } catch {}
-
-  if (!res.ok) {
-    const detail = parsed?.error?.message || parsed?.msg || parsed?.message || parsed?.error || rawText;
-    return { ok: false, latencyMs, error: `HTTP ${res.status}${detail ? `: ${String(detail).slice(0, 240)}` : ""}`, status: res.status };
-  }
-
-  const providerStatus = parsed?.status;
-  const providerMsg = parsed?.msg || parsed?.message;
-  const hasProviderErrorStatus = providerStatus !== undefined
-    && providerStatus !== null
-    && String(providerStatus) !== "200"
-    && String(providerStatus) !== "0";
-  if (hasProviderErrorStatus && providerMsg) {
+  const normalizedKind = normalizeProbeKind(kind);
+  const probe = getKindProbe(normalizedKind);
+  if (!probe) {
     return {
       ok: false,
-      latencyMs,
-      status: res.status,
-      error: `Provider status ${providerStatus}: ${String(providerMsg).slice(0, 240)}`,
+      latencyMs: Date.now() - start,
+      error: `Testing is not supported for model kind: ${kind}`,
+      status: null,
     };
   }
 
-  if (parsed?.error) {
-    const providerError = parsed?.error?.message || parsed?.error || "Provider returned an error";
+  try {
+    const headers = await getInternalHeaders();
+    // "Test on this connection": pin account selection for this probe only.
+    if (options.connectionId) headers[PROBE_PIN_HEADER] = options.connectionId;
+    const request = probe.build({ model, attempt });
+    const form = request.form || null;
+    const fetchHeaders = form
+      ? Object.fromEntries(Object.entries(headers).filter(([key]) => key.toLowerCase() !== "content-type"))
+      : headers;
+
+    const res = await fetch(`${baseUrl}${request.path}`, {
+      method: request.method || "POST",
+      headers: fetchHeaders,
+      body: form || JSON.stringify(request.body),
+      signal: AbortSignal.timeout(resolveProbeTimeoutMs(normalizedKind, timeoutMs)),
+    });
+    const latencyMs = Date.now() - start;
+    const attribution = {
+      connectionId: res.headers.get(PROBE_ATTR_HEADERS.connectionId) || null,
+      connectionName: res.headers.get(PROBE_ATTR_HEADERS.connectionName) || null,
+      upstreamModel: res.headers.get(PROBE_ATTR_HEADERS.upstreamModel) || null,
+    };
+
+    let parsed = null;
+    let rawText = "";
+    let bytes = 0;
+    if (probe.readAs === "arrayBuffer") {
+      const buffer = await res.arrayBuffer().catch(() => new ArrayBuffer(0));
+      bytes = buffer.byteLength;
+      rawText = new TextDecoder().decode(buffer);
+      parsed = parseJsonBody(rawText);
+    } else {
+      rawText = await res.text().catch(() => "");
+      parsed = parseJsonBody(rawText);
+    }
+
+    if (!res.ok) {
+      return {
+        ok: false,
+        latencyMs,
+        error: httpError(res.status, parsed, rawText),
+        status: res.status,
+        attempt,
+        ...attribution,
+      };
+    }
+
+    const verdict = probe.validate({ ok: true, status: res.status, parsed, rawText, bytes }) || {};
+    return {
+      ok: !!verdict.ok,
+      latencyMs,
+      error: verdict.ok ? null : (verdict.error || "Provider returned an invalid response"),
+      status: res.status,
+      attempt,
+      ...attribution,
+    };
+  } catch (error) {
     return {
       ok: false,
-      latencyMs,
-      status: res.status,
-      error: String(providerError).slice(0, 240),
+      latencyMs: Date.now() - start,
+      error: error?.message || String(error),
+      status: error?.status ?? null,
+      attempt,
     };
   }
-
-  const hasChoices = Array.isArray(parsed?.choices) && parsed.choices.length > 0;
-  if (!hasChoices) {
-    return {
-      ok: false,
-      latencyMs,
-      status: res.status,
-      error: "Provider returned no completion choices for this model",
-    };
-  }
-
-  return { ok: true, latencyMs, error: null, status: res.status };
 }

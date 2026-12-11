@@ -19,10 +19,45 @@ const MODEL_TYPE_FILTERS = [
   ["video", "Video"],
   ["search", "Web Fetch & Search"],
 ];
-const TESTABLE_CATEGORIES = new Set(["chat", "image", "tts", "stt", "embedding"]);
+const TESTABLE_CATEGORIES = new Set(["chat", "image", "tts", "stt", "embedding", "video", "search"]);
 
 function testKindOfCategory(category) {
   return category === "chat" ? "llm" : category;
+}
+
+// Server record -> card status. `not_configured` is deliberately its own grey
+// state: the provider had no usable connection, so the model itself was never
+// judged. `deprecated` is a 404 that named the model (amber, counted as failed).
+function testStatusFromRecord(record) {
+  if (!record || typeof record !== "object") return "untested";
+  if (record.status === "passed") return "ok";
+  if (record.status === "deprecated") return "deprecated";
+  if (record.status === "not_configured") return "not_configured";
+  if (record.status === "not_applicable") return "not_applicable";
+  if (record.status === "failed" || record.status === "timeout") return "error";
+  return "untested";
+}
+
+function statusFromPingResult(data) {
+  if (data?.ok) return "passed";
+  const message = String(data?.error || "");
+  if (/no active credentials|no credentials for|not configured|missing api key/i.test(message)) return "not_configured";
+  if (/not supported for model kind|not applicable/i.test(message)) return "not_applicable";
+  if ((data?.status === 404 || data?.statusCode === 404) && /model/i.test(message)) return "deprecated";
+  return "failed";
+}
+
+function describeTestRecord(record) {
+  if (!record || typeof record !== "object") return "";
+  const parts = [];
+  const connection = record.connectionName || record.connectionId;
+  if (connection) parts.push(`Connection: ${connection}`);
+  if (record.upstreamModel) parts.push(`Upstream: ${record.upstreamModel}`);
+  if (record.statusCode) parts.push(`HTTP ${record.statusCode}`);
+  if (Number(record.attemptCount) > 1) parts.push(`${record.attemptCount} attempts`);
+  if (record.errorMessage) parts.push(record.errorMessage);
+  else if (record.latencyMs != null) parts.push(`${record.latencyMs}ms`);
+  return parts.join(" · ");
 }
 
 // ── Compatibility modal: connections + cooldown locks for one model ──
@@ -105,6 +140,7 @@ export default function ModelsPage() {
     }
   });
   const [testResults, setTestResults] = useState({});
+  const [testDetails, setTestDetails] = useState({});
   const [, setTestingVersion] = useState(0);
   const testingSetRef = useRef(null);
   if (testingSetRef.current === null) testingSetRef.current = new Set();
@@ -129,6 +165,9 @@ export default function ModelsPage() {
   const [price, setPrice] = useState("all"); // all | free | paid
   const [freeFirst, setFreeFirst] = useState(false);
   const [autoHideFailed, setAutoHideFailed] = useState(false);
+  // Models hidden by the last auto-hide run, so one click can undo exactly
+  // those (and not hidden models the user chose by hand).
+  const [autoHidden, setAutoHidden] = useState({});
 
   const showNotice = useCallback((type, text) => {
     setNotice({ type, text });
@@ -175,11 +214,15 @@ export default function ModelsPage() {
       if (resRes.ok) {
         const all = resRes.data.results || {};
         const mapped = {};
+        const details = {};
         for (const [fullModel, r] of Object.entries(all)) {
-          if (r?.status === "passed") mapped[fullModel] = "ok";
-          else if (r?.status === "failed" || r?.status === "timeout") mapped[fullModel] = "error";
+          const status = testStatusFromRecord(r);
+          if (status === "untested") continue;
+          mapped[fullModel] = status;
+          details[fullModel] = r;
         }
         setTestResults(mapped);
+        setTestDetails(details);
       }
     } catch { /* ignore */ }
   }, []);
@@ -242,8 +285,7 @@ export default function ModelsPage() {
     const list = [];
     for (const entry of allEntries) {
       const isDisabled = entry.disabled || entry.blocked;
-      const ts = testResults[entry.key];
-      const testStatus = ts === "ok" ? "ok" : ts === "error" ? "error" : "untested";
+      const testStatus = testResults[entry.key] || "untested";
       if (statusFilter === "disabled") {
         if (!isDisabled) continue;
       } else {
@@ -254,11 +296,11 @@ export default function ModelsPage() {
       if (price === "free" && !entry.isFree) continue;
       if (price === "paid" && entry.isFree) continue;
       if (q && !`${entry.fullModel} ${entry.name}`.toLowerCase().includes(q)) continue;
-      list.push({ ...entry, disabled: isDisabled, testStatus });
+      list.push({ ...entry, disabled: isDisabled, testStatus, testRecord: testDetails[entry.key] || null });
     }
     if (freeFirst) list.sort((a, b) => Number(b.isFree) - Number(a.isFree));
     return list;
-  }, [allEntries, debouncedSearch, visibility, statusFilter, price, freeFirst, testResults]);
+  }, [allEntries, debouncedSearch, visibility, statusFilter, price, freeFirst, testResults, testDetails]);
 
   const modelTypeCounts = useMemo(() => {
     const counts = Object.fromEntries(MODEL_TYPE_FILTERS.map(([type]) => [type, 0]));
@@ -444,7 +486,15 @@ export default function ModelsPage() {
 
   const handleShowAll = useCallback(() => {
     setHiddenMap({});
+    setAutoHidden({});
   }, []);
+
+  // The exact models a batch run covers. Also used by auto-hide so a failure
+  // can only hide a model that was actually in the run, under the same kind.
+  const batchModels = useMemo(() => filtered
+    .filter((e) => !e.hidden && !e.disabled && e.hasConnection && TESTABLE_CATEGORIES.has(e.category))
+    .map((e) => ({ id: e.key, fullModel: e.fullModel, kind: testKindOfCategory(e.category), isFree: e.isFree })),
+    [filtered]);
 
   const handleBatchEnd = useCallback((snapshot) => {
     if (batchFlushTimerRef.current) {
@@ -452,27 +502,67 @@ export default function ModelsPage() {
       batchFlushTimerRef.current = null;
     }
     flushBatchResults();
+    if (Array.isArray(snapshot?.results) && snapshot.results.length > 0) {
+      const details = {};
+      for (const record of snapshot.results) details[record.modelId] = record;
+      setTestDetails((prev) => ({ ...prev, ...details }));
+    }
     invalidateCache("/api/models/test-results");
     refresh({ force: true });
     if (!autoHideFailed || !snapshot) return;
-    const failed = (snapshot.results || []).filter((r) => r.status === "failed" || r.status === "timeout");
+    // Auto-hide only genuine model failures. `not_configured` means the
+    // provider had no credentials — hiding the model would blame the wrong
+    // thing; it is never auto-hidden.
+    const failed = (snapshot.results || []).filter((r) => r.status === "failed"
+      || r.status === "timeout" || r.status === "deprecated");
     if (failed.length === 0) return;
+    // Match on model + kind: the same id can be served as different kinds, and
+    // a failure on one kind must not hide another. Only ids that were in this
+    // run are eligible, so a stale snapshot can never hide unrelated models.
+    const kindByModel = new Map(batchModels.map((model) => [model.fullModel, model.kind]));
     const byAlias = {};
     for (const r of failed) {
+      const claimedKind = kindByModel.get(r.modelId);
+      if (!claimedKind) continue;
+      if (r.kind && r.kind !== claimedKind) continue;
       const slash = r.modelId.indexOf("/");
-      if (slash < 0) continue;
+      if (slash < 1) continue;
       const alias = r.modelId.slice(0, slash);
       const id = r.modelId.slice(slash + 1);
-      (byAlias[alias] = byAlias[alias] || []).push(id);
+      const alreadyHidden = (hiddenMap[alias] || []).includes(id);
+      const queued = byAlias[alias] || (byAlias[alias] = []);
+      if (!alreadyHidden && !queued.includes(id)) queued.push(id);
     }
+    const newlyHidden = Object.fromEntries(Object.entries(byAlias).filter(([, ids]) => ids.length > 0));
+    if (Object.keys(newlyHidden).length === 0) return;
     setHiddenMap((prev) => {
       const next = { ...prev };
-      for (const [alias, ids] of Object.entries(byAlias)) {
+      for (const [alias, ids] of Object.entries(newlyHidden)) {
         next[alias] = [...new Set([...(next[alias] || []), ...ids])];
       }
       return next;
     });
-  }, [autoHideFailed, flushBatchResults, refresh]);
+    // Remember exactly what auto-hide added so undo never touches manual hides.
+    setAutoHidden((prev) => {
+      const next = { ...prev };
+      for (const [alias, ids] of Object.entries(newlyHidden)) {
+        next[alias] = [...new Set([...(next[alias] || []), ...ids])];
+      }
+      return next;
+    });
+  }, [autoHideFailed, batchModels, flushBatchResults, hiddenMap, refresh]);
+
+  const handleUndoAutoHide = useCallback(() => {
+    setHiddenMap((prev) => {
+      const next = { ...prev };
+      for (const [alias, ids] of Object.entries(autoHidden)) {
+        next[alias] = (next[alias] || []).filter((id) => !ids.includes(id));
+        if (next[alias].length === 0) delete next[alias];
+      }
+      return next;
+    });
+    setAutoHidden({});
+  }, [autoHidden]);
 
   const handleSingleTest = useCallback(async (entry) => {
     if (entry.disabled) return;
@@ -486,7 +576,20 @@ export default function ModelsPage() {
         body: JSON.stringify({ model: entry.fullModel, kind: testKindOfCategory(entry.category) }),
       });
       const data = await res.json().catch(() => ({}));
-      setTestResults((prev) => ({ ...prev, [entry.key]: data.ok ? "ok" : "error" }));
+      const record = {
+        status: statusFromPingResult(data),
+        latencyMs: data.latencyMs ?? null,
+        statusCode: data.status ?? null,
+        errorCode: data.errorCode ?? null,
+        errorMessage: data.ok ? null : (data.error || null),
+        connectionId: data.connectionId ?? null,
+        connectionName: data.connectionName ?? null,
+        upstreamModel: data.upstreamModel ?? null,
+        attemptCount: (data.attempt ?? 0) + 1,
+        testedAt: new Date().toISOString(),
+      };
+      setTestResults((prev) => ({ ...prev, [entry.key]: testStatusFromRecord(record) }));
+      setTestDetails((prev) => ({ ...prev, [entry.key]: record }));
     } catch {
       setTestResults((prev) => ({ ...prev, [entry.key]: "error" }));
     } finally {
@@ -495,10 +598,6 @@ export default function ModelsPage() {
     }
   }, []);
 
-  const batchModels = useMemo(() => filtered
-    .filter((e) => !e.hidden && !e.disabled && e.hasConnection && TESTABLE_CATEGORIES.has(e.category))
-    .map((e) => ({ id: e.key, fullModel: e.fullModel, kind: testKindOfCategory(e.category), isFree: e.isFree })),
-    [filtered]);
   const connectedEntries = useMemo(
     () => catalogEntries.filter((entry) => entry.hasConnection),
     [catalogEntries]
@@ -511,6 +610,10 @@ export default function ModelsPage() {
   const batchTestResults = useMemo(
     () => Object.fromEntries(batchModels.map((model) => [model.id, testResults[model.fullModel]])),
     [batchModels, testResults]
+  );
+  const autoHiddenCount = useMemo(
+    () => Object.values(autoHidden).reduce((total, ids) => total + ids.length, 0),
+    [autoHidden]
   );
   const handleShowWorking = useCallback(() => {
     setStatusFilter("working");
@@ -560,6 +663,16 @@ export default function ModelsPage() {
         <div className={`rounded-lg border px-3 py-2 text-xs flex items-center gap-2 ${notice.type === "success" ? "border-green-500/40 bg-green-500/10 text-green-500" : "border-red-500/40 bg-red-500/10 text-red-500"}`}>
           <span className="material-symbols-outlined text-sm">{notice.type === "success" ? "check_circle" : "error"}</span>
           {notice.text}
+        </div>
+      ) : null}
+
+      {autoHiddenCount > 0 ? (
+        <div className="rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs flex items-center gap-2 text-amber-500">
+          <span className="material-symbols-outlined text-sm">visibility_off</span>
+          <span className="mr-auto">
+            Hidden by auto-hide: {autoHiddenCount} failed model{autoHiddenCount === 1 ? "" : "s"}. The test report still counts {autoHiddenCount === 1 ? "it" : "them"}.
+          </span>
+          <button type="button" onClick={handleUndoAutoHide} className="underline hover:text-amber-400">Undo</button>
         </div>
       ) : null}
 
@@ -622,7 +735,7 @@ export default function ModelsPage() {
       <ModelBatchTest
         models={batchModels}
         disabled={batchModels.length === 0}
-        disabledReason={hasOnlyUntestableModels ? "Testing is unavailable for Video and Web Fetch & Search models." : undefined}
+        disabledReason={hasOnlyUntestableModels ? "Testing is unavailable for this model type." : undefined}
         testResults={batchTestResults}
         onResult={handleBatchResult}
         onBatchEnd={handleBatchEnd}
@@ -644,8 +757,8 @@ export default function ModelsPage() {
             ? entry.name
             : "";
           return (
-            <div key={entry.key} className={`flex items-center gap-2 px-3 py-2.5 rounded-xl border bg-card ${entry.disabled ? "border-amber-500/40 opacity-80" : status === "ok" ? "border-green-500/40" : status === "error" ? "border-red-500/40" : "border-border"}`}>
-              <span className="material-symbols-outlined text-lg shrink-0" style={status === "ok" ? { color: "#22c55e" } : status === "error" ? { color: "#ef4444" } : undefined}>smart_toy</span>
+            <div key={entry.key} className={`flex items-center gap-2 px-3 py-2.5 rounded-xl border bg-card ${entry.disabled ? "border-amber-500/40 opacity-80" : status === "ok" ? "border-green-500/40" : status === "error" ? "border-red-500/40" : status === "deprecated" ? "border-amber-500/40" : "border-border"}`}>
+              <span className="material-symbols-outlined text-lg shrink-0" style={status === "ok" ? { color: "#22c55e" } : status === "error" ? { color: "#ef4444" } : status === "deprecated" ? { color: "#f59e0b" } : status === "not_configured" ? { color: "#9ca3af" } : undefined} title={describeTestRecord(entry.testRecord) || undefined}>smart_toy</span>
               <div className="flex flex-col gap-1 min-w-0 flex-1">
                 <span
                   className="text-xs text-text-muted font-mono truncate"
@@ -659,8 +772,10 @@ export default function ModelsPage() {
                   {entry.disabled && <span className="text-[9px] font-bold text-amber-500 bg-amber-500/10 px-1.5 py-0.5 rounded">DISABLED</span>}
                   {entry.hidden && !entry.disabled && <span className="text-[9px] font-bold text-text-muted bg-sidebar px-1.5 py-0.5 rounded">HIDDEN</span>}
                   {secondaryName && <span className="text-[10px] text-text-muted/70 italic truncate">{secondaryName}</span>}
-                  {status === "ok" && <span className="material-symbols-outlined text-sm" style={{ color: "#22c55e" }}>check_circle</span>}
-                  {status === "error" && <span className="material-symbols-outlined text-sm" style={{ color: "#ef4444" }}>cancel</span>}
+                  {status === "ok" && <span className="material-symbols-outlined text-sm" style={{ color: "#22c55e" }} title={describeTestRecord(entry.testRecord) || "Passed"}>check_circle</span>}
+                  {status === "error" && <span className="material-symbols-outlined text-sm" style={{ color: "#ef4444" }} title={describeTestRecord(entry.testRecord) || "Failed"}>cancel</span>}
+                  {status === "deprecated" && <span className="material-symbols-outlined text-sm" style={{ color: "#f59e0b" }} title={describeTestRecord(entry.testRecord) || "Model not found upstream (404)"}>warning</span>}
+                  {status === "not_configured" && <span className="material-symbols-outlined text-sm" style={{ color: "#9ca3af" }} title={describeTestRecord(entry.testRecord) || "Provider has no active connection — model was not tested"}>link_off</span>}
                 </div>
               </div>
               <button onClick={() => handleSingleTest(entry)} disabled={testing || !entry.hasConnection || entry.disabled || !TESTABLE_CATEGORIES.has(entry.category)} title={entry.disabled ? "Disabled — re-enable to test" : !TESTABLE_CATEGORIES.has(entry.category) ? "Testing is unavailable for this model type" : entry.hasConnection ? "Test model" : "No connection"} className="p-1 rounded text-text-muted hover:text-primary hover:bg-sidebar disabled:opacity-40">

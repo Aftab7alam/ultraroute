@@ -31,6 +31,7 @@ const navItems = [
 ];
 
 const debugItems = [
+  { href: "/dashboard/providers/health", label: "Provider Health", icon: "monitor_heart" },
   { href: "/dashboard/console-log", label: "Console Log", icon: "terminal" },
   { href: "/dashboard/translator", label: "Translator", icon: "translate" },
 ];

@@ -19,7 +19,8 @@ import {
   KILOCODE_CONFIG,
 } from "@/lib/oauth/constants/oauth";
 import { buildClineHeaders } from "@/shared/utils/clineAuth";
-import { buildCompatibleChatUrl, buildCompatibleModelsUrl } from "@/lib/net/compatibleUrl";
+import { apiTypeOf, buildCompatibleChatUrl, buildCompatibleModelsUrl } from "@/lib/net/compatibleUrl";
+import { buildChatProbeBody, validateChatProbeResponse } from "@/lib/models/kindProbes.js";
 
 async function readResponseError(response) {
   const text = await response.text().catch(() => "");
@@ -369,7 +370,7 @@ async function testOAuthConnection(connection, effectiveProxy = null) {
   }
 }
 
-async function fetchWithConnectionProxy(url, options = {}, effectiveProxy = null) {
+export async function fetchWithConnectionProxy(url, options = {}, effectiveProxy = null) {
   // Vercel relay: forward via relay URL
   if (effectiveProxy?.vercelRelayUrl) {
     const { proxyAwareFetch } = await import("open-sse/utils/proxyFetch.js");
@@ -416,19 +417,28 @@ async function testApiKeyConnection(connection, effectiveProxy = null) {
         connection.providerSpecificData?.baseUrl,
         connection.provider
       );
+      // OpenAI chat-completions nodes use the same probe body and response
+      // verdict as the internal model test, so the connection test cannot say
+      // "working" for a response the model test rejects (e.g. HTTP 200 with an
+      // error payload or no choices). Anthropic Messages and the Responses API
+      // have different response shapes and stay on the reachability check.
+      const useSharedChatProbe = !isAnthropic && apiTypeOf(connection.provider) !== "responses";
+      const probeBody = useSharedChatProbe
+        ? buildChatProbeBody(connection.defaultModel || "test")
+        : { model: connection.defaultModel || "test", max_tokens: 1, stream: false, messages: [{ role: "user", content: "ping" }] };
       const chatRes = await fetchWithConnectionProxy(chatUrl, {
         method: "POST",
         headers: {
           ...buildCompatibleAuthHeaders(connection, isAnthropic),
           "Content-Type": "application/json",
         },
-        body: JSON.stringify({
-          model: connection.defaultModel || "test",
-          max_tokens: 1,
-          stream: false,
-          messages: [{ role: "user", content: "ping" }],
-        }),
+        body: JSON.stringify(probeBody),
       }, effectiveProxy);
+      if (chatRes.ok && useSharedChatProbe) {
+        const parsed = await chatRes.json().catch(() => null);
+        const verdict = validateChatProbeResponse(parsed);
+        return { valid: verdict.ok, error: verdict.ok ? null : verdict.error };
+      }
       const valid = chatRes.ok || isReachableInferenceStatus(chatRes.status);
       return { valid, error: valid ? null : (await readResponseError(chatRes)) || "Invalid API key or base URL" };
     } catch (err) {

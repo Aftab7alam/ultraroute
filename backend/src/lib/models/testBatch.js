@@ -36,6 +36,12 @@ export function classifyTestError({ status, error }) {
   if (msg.includes("timeout") || msg.includes("timed out") || msg.includes("aborted") || msg.includes("timeouterror")) {
     return "timeout";
   }
+  // Configuration, not a model verdict: the provider has no usable
+  // connection, so nothing about the model was actually tested.
+  if (msg.includes("no active credentials") || msg.includes("no credentials for")
+    || msg.includes("not configured") || msg.includes("missing api key")) {
+    return "not_configured";
+  }
   if (status === 401 || status === 403 || msg.includes("unauthorized") || msg.includes("invalid api key")
     || msg.includes("authentication") || msg.includes("forbidden")) {
     return "auth";
@@ -43,6 +49,9 @@ export function classifyTestError({ status, error }) {
   if (status === 429 || msg.includes("rate limit") || msg.includes("too many requests") || msg.includes("quota")) {
     return "rate_limited";
   }
+  // A 404 that names the model means the id is gone/renamed upstream —
+  // "deprecated" (amber), not a broken provider.
+  if (status === 404 && msg.includes("model")) return "deprecated";
   if (status === 404 || msg.includes("not found") || msg.includes("no such model") || msg.includes("unknown model")) {
     return "not_found";
   }
@@ -50,12 +59,24 @@ export function classifyTestError({ status, error }) {
     || msg.includes("fetch failed") || msg.includes("socket") || msg.includes("econnreset") || msg.includes("etimedout")) {
     return "network";
   }
+  // Provider/route refusals are not failures: the model exists, the provider
+  // just does not serve this kind on this route. Never retried, never counted
+  // as failed, never a strike for auto-disable.
+  if (msg.includes("does not support") || msg.includes("not supported")
+    || msg.includes("unsupported model") || msg.includes("unsupported type")
+    || msg.includes("unsupported route") || msg.includes("not_applicable")) {
+    return "not_applicable";
+  }
   if (status && status >= 400) return "provider";
   return "unknown";
 }
 
+// Retried once on a second attempt with a trivial prompt. Transient/ambiguous
+// verdicts qualify; auth, quota, configuration and not-applicable do not —
+// retrying those only spends money or burns a quota-limited account.
 export function isRetriableCode(code) {
-  return code === "timeout" || code === "network";
+  return code === "timeout" || code === "network"
+    || code === "provider" || code === "unknown";
 }
 
 export function normalizeModels(input) {
@@ -87,7 +108,22 @@ export function clampTimeoutMs(value) {
 }
 
 function emptyCounters() {
-  return { total: 0, pending: 0, testing: 0, passed: 0, failed: 0, skipped: 0, cancelled: 0, timeout: 0 };
+  return {
+    total: 0,
+    pending: 0,
+    testing: 0,
+    passed: 0,
+    failed: 0,
+    skipped: 0,
+    cancelled: 0,
+    timeout: 0,
+    notApplicable: 0,
+    // Not a model verdict: the provider had no usable connection, so the
+    // model was never actually tested. Grey in the UI, never auto-hidden.
+    notConfigured: 0,
+    // Model id rejected as unknown upstream — amber; still counts as failed.
+    deprecated: 0,
+  };
 }
 
 export function summarizeResults(results) {
@@ -97,6 +133,9 @@ export function summarizeResults(results) {
     if (r.status === "passed") counters.passed += 1;
     else if (r.status === "failed") counters.failed += 1;
     else if (r.status === "timeout") { counters.timeout += 1; counters.failed += 1; }
+    else if (r.status === "not_applicable") counters.notApplicable += 1;
+    else if (r.status === "not_configured") counters.notConfigured += 1;
+    else if (r.status === "deprecated") { counters.deprecated += 1; counters.failed += 1; }
     else if (r.status === "skipped") counters.skipped += 1;
     else if (r.status === "cancelled") counters.cancelled += 1;
     else if (r.status === "testing") counters.testing += 1;
@@ -109,6 +148,9 @@ function addToCounter(counters, status, delta) {
   if (status === "passed") counters.passed += delta;
   else if (status === "failed") counters.failed += delta;
   else if (status === "timeout") { counters.timeout += delta; counters.failed += delta; }
+  else if (status === "not_applicable") counters.notApplicable += delta;
+  else if (status === "not_configured") counters.notConfigured += delta;
+  else if (status === "deprecated") { counters.deprecated += delta; counters.failed += delta; }
   else if (status === "skipped") counters.skipped += delta;
   else if (status === "cancelled") counters.cancelled += delta;
   else if (status === "testing") counters.testing += delta;
@@ -218,15 +260,19 @@ function buildReport(job) {
   const errors = new Map();
   const failedModels = [];
   const timeoutModels = [];
+  const deprecatedModels = [];
   let workingCount = 0;
   let failedCount = 0;
   let timeoutCount = 0;
+  let notApplicableCount = 0;
+  let notConfiguredCount = 0;
+  let deprecatedCount = 0;
 
   for (const result of job.results) {
     const provider = providerKey(result.modelId);
     let summary = perProvider.get(provider);
     if (!summary) {
-      summary = { provider, passed: 0, failed: 0, timeout: 0 };
+      summary = { provider, passed: 0, failed: 0, timeout: 0, notApplicable: 0, notConfigured: 0, deprecated: 0 };
       perProvider.set(provider, summary);
     }
 
@@ -235,12 +281,29 @@ function buildReport(job) {
       workingCount += 1;
       continue;
     }
-    if (result.status !== "failed" && result.status !== "timeout") continue;
+    if (result.status === "not_applicable") {
+      summary.notApplicable += 1;
+      notApplicableCount += 1;
+      continue;
+    }
+    if (result.status === "not_configured") {
+      summary.notConfigured += 1;
+      notConfiguredCount += 1;
+      continue;
+    }
+    if (result.status !== "failed" && result.status !== "timeout" && result.status !== "deprecated") continue;
 
     if (result.status === "timeout") {
       summary.timeout += 1;
       timeoutCount += 1;
       timeoutModels.push(result.modelId);
+    } else if (result.status === "deprecated") {
+      summary.deprecated += 1;
+      summary.failed += 1;
+      deprecatedCount += 1;
+      failedCount += 1;
+      deprecatedModels.push(result.modelId);
+      failedModels.push(result.modelId);
     } else {
       summary.failed += 1;
       failedCount += 1;
@@ -249,10 +312,13 @@ function buildReport(job) {
 
     let category = "Other";
     if (result.errorCode === "timeout" || result.status === "timeout") category = "Timeout";
+    else if (result.errorCode === "deprecated" || result.status === "deprecated") category = "404 Deprecated";
     else if (result.statusCode === 401) category = "401 Auth";
     else if (result.statusCode === 403) category = "403 Restricted";
     else if (result.statusCode === 429) category = "429 Quota";
     else if (result.statusCode === 404) category = "404 Unsupported";
+    else if (result.errorCode === "network") category = "Network";
+    else if (result.errorCode === "not_configured") category = "Not configured";
     errors.set(category, (errors.get(category) || 0) + 1);
   }
 
@@ -268,11 +334,15 @@ function buildReport(job) {
     workingCount,
     failedCount,
     timeoutCount,
+    notApplicableCount,
+    notConfiguredCount,
+    deprecatedCount,
     stopped: job.stopping,
     providers: [...perProvider.values()].sort((a, b) => a.provider.localeCompare(b.provider)),
     errorCategories,
     failedModels,
     timeoutModels,
+    deprecatedModels,
   };
 }
 
@@ -314,15 +384,36 @@ export function jobSnapshot(job) {
   };
 }
 
+function statusForErrorCode(code) {
+  if (code === "timeout") return "timeout";
+  if (code === "not_applicable") return "not_applicable";
+  if (code === "not_configured") return "not_configured";
+  if (code === "deprecated") return "deprecated";
+  return "failed";
+}
+
+function providerAliasOf(model) {
+  const slash = String(model || "").indexOf("/");
+  return slash > 0 ? model.slice(0, slash) : null;
+}
+
 function toResultRecord(entry, status, outcome, code) {
+  const passed = status === "passed";
   return {
     modelId: entry.model,
+    providerAlias: providerAliasOf(entry.model),
     kind: entry.kind,
     status,
     latencyMs: outcome?.latencyMs ?? null,
     statusCode: outcome?.status ?? null,
-    errorCode: status === "passed" ? null : (code || "unknown"),
-    errorMessage: status === "passed" ? null : sanitizeErrorMessage(outcome?.error),
+    errorCode: passed ? null : (code || "unknown"),
+    errorMessage: passed ? null : sanitizeErrorMessage(outcome?.error),
+    // Which connection actually served the probe, and which upstream model it
+    // hit — so a failure names the exact account, not just the provider.
+    connectionId: outcome?.connectionId ?? null,
+    connectionName: outcome?.connectionName ?? null,
+    upstreamModel: outcome?.upstreamModel ?? null,
+    attemptCount: outcome?.attemptCount ?? 1,
     testedAt: new Date().toISOString(),
   };
 }
@@ -351,14 +442,19 @@ function rememberResult(job, record) {
 async function runPingWithRetry({ pingFn, model, kind, timeoutMs }) {
   const attempts = [];
   for (let attempt = 0; attempt < 2; attempt += 1) {
-    const outcome = await pingFn(model, kind, timeoutMs);
+    // The probe path uses `attempt` to soften the prompt on the retry; custom
+    // ping implementations that ignore the 4th argument keep working.
+    const outcome = await pingFn(model, kind, timeoutMs, attempt);
     attempts.push(outcome);
     const code = classifyTestError(outcome);
-    if (outcome.ok) return { ok: true, outcome, code: null };
+    if (outcome.ok) {
+      return { ok: true, outcome: { ...outcome, attemptCount: attempts.length }, code: null };
+    }
     if (attempt === 0 && isRetriableCode(code)) continue;
-    return { ok: false, outcome, code };
+    return { ok: false, outcome: { ...outcome, attemptCount: attempts.length }, code };
   }
-  return { ok: false, outcome: attempts[attempts.length - 1], code: "unknown" };
+  const last = attempts[attempts.length - 1];
+  return { ok: false, outcome: { ...last, attemptCount: attempts.length }, code: "unknown" };
 }
 
 async function runOneModel(job, entry) {
@@ -377,11 +473,11 @@ async function runOneModel(job, entry) {
     });
     finalRecord = ok
       ? toResultRecord(entry, "passed", outcome, null)
-      : toResultRecord(entry, code === "timeout" ? "timeout" : "failed", outcome, code);
+      : toResultRecord(entry, statusForErrorCode(code), outcome, code);
   } catch (err) {
     const message = err?.message || String(err);
     const code = classifyTestError({ status: err?.status || null, error: message });
-    finalRecord = toResultRecord(entry, code === "timeout" ? "timeout" : "failed", {
+    finalRecord = toResultRecord(entry, statusForErrorCode(code), {
       error: message,
       status: err?.status || null,
     }, code);
@@ -425,6 +521,16 @@ async function finalizeJob(job, status) {
   } finally {
     job.finalizing = false;
   }
+
+  // Post-run hook (auto-test applies its enable/disable rules here). It runs
+  // after cleanup and never changes the job's own status or snapshot.
+  if (typeof job.onFinish === "function") {
+    try {
+      await job.onFinish(job.report, job);
+    } catch (error) {
+      console.error("[test-batch] onFinish failed:", error?.message || error);
+    }
+  }
 }
 
 async function runScheduler(job) {
@@ -463,7 +569,10 @@ async function runScheduler(job) {
             console.error("[test-batch] model test failed:", error?.message || error);
             const result = job.resultsByModel.get(entry.model);
             if (result?.status === "testing") {
-              applyResult(job, result, toResultRecord(entry, "failed", { error: error?.message || String(error) }, "unknown"));
+              const code = classifyTestError({ error: error?.message || String(error) });
+              applyResult(job, result, toResultRecord(entry, statusForErrorCode(code), {
+                error: error?.message || String(error),
+              }, code));
               rememberResult(job, result);
               await job.persistFn(entry.model, result);
               await jobResultStore.set(`${job.id}:${entry.model}`, result);
@@ -538,17 +647,24 @@ async function createJobFromCheckpoint(checkpoint) {
   const storedResults = await jobResultStore.getAll();
   const results = entries.map((entry) => ({
     modelId: entry.model,
+    providerAlias: providerAliasOf(entry.model),
     kind: entry.kind,
     status: "pending",
     latencyMs: null,
     statusCode: null,
     errorCode: null,
     errorMessage: null,
+    connectionId: null,
+    connectionName: null,
+    upstreamModel: null,
+    attemptCount: 0,
     testedAt: null,
     ...(storedResults[`${checkpoint.id}:${entry.model}`] || {}),
   }));
   const completedModels = new Set(results
-    .filter((result) => result.status === "passed" || result.status === "failed" || result.status === "timeout")
+    .filter((result) => result.status === "passed" || result.status === "failed" || result.status === "timeout"
+      || result.status === "not_applicable" || result.status === "not_configured"
+      || result.status === "deprecated")
     .map((result) => result.modelId));
   const queue = entries.filter((entry) => !completedModels.has(entry.model));
   const paused = checkpoint.status === "paused" || checkpoint.status === "pausing";
@@ -558,7 +674,7 @@ async function createJobFromCheckpoint(checkpoint) {
     id: checkpoint.id,
     status: stopping ? "stopping" : (paused ? "paused" : "running"),
     concurrency: checkpoint.concurrency,
-    timeoutMs: checkpoint.timeoutMs,
+    timeoutMs: checkpoint.timeoutMs ?? null,
     entries,
     queue,
     createdAt: checkpoint.createdAt,
@@ -567,7 +683,7 @@ async function createJobFromCheckpoint(checkpoint) {
     paused,
     stopping,
     report: null,
-    pingFn: (model, kind, ms) => pingModelByKind(model, kind, undefined, ms),
+    pingFn: (model, kind, ms, attempt) => pingModelByKind(model, kind, undefined, ms, attempt),
     persistFn: saveModelTestResult,
   };
   return attachRuntimeState(job, results);
@@ -608,7 +724,7 @@ export async function getLastTestReportRecord() {
   return persistence.get("lastModelTestReport");
 }
 
-export async function createTestJob({ models, concurrency, timeoutMs, pingFn, persistFn }) {
+export async function createTestJob({ models, concurrency, timeoutMs, pingFn, persistFn, onFinish }) {
   const entries = normalizeModels(models);
   if (entries.length === 0) {
     throw Object.assign(new Error("At least one model is required"), { statusCode: 400 });
@@ -629,7 +745,9 @@ export async function createTestJob({ models, concurrency, timeoutMs, pingFn, pe
     id: randomUUID(),
     status: "running",
     concurrency: clampConcurrency(concurrency),
-    timeoutMs: clampTimeoutMs(timeoutMs),
+    // No explicit job timeout → each model resolves its per-kind default
+    // (video gets far longer than chat in the same job).
+    timeoutMs: timeoutMs === undefined || timeoutMs === null ? null : clampTimeoutMs(timeoutMs),
     entries,
     queue: [...entries],
     createdAt: new Date().toISOString(),
@@ -638,17 +756,23 @@ export async function createTestJob({ models, concurrency, timeoutMs, pingFn, pe
     paused: false,
     stopping: false,
     report: null,
-    pingFn: pingFn || ((model, kind, ms) => pingModelByKind(model, kind, undefined, ms)),
+    pingFn: pingFn || ((model, kind, ms, attempt) => pingModelByKind(model, kind, undefined, ms, attempt)),
     persistFn: persistFn || saveModelTestResult,
+    onFinish: typeof onFinish === "function" ? onFinish : null,
   };
   attachRuntimeState(job, entries.map((entry) => ({
     modelId: entry.model,
+    providerAlias: providerAliasOf(entry.model),
     kind: entry.kind,
     status: "pending",
     latencyMs: null,
     statusCode: null,
     errorCode: null,
     errorMessage: null,
+    connectionId: null,
+    connectionName: null,
+    upstreamModel: null,
+    attemptCount: 0,
     testedAt: null,
   })));
 

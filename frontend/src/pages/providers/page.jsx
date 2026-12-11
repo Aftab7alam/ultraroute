@@ -119,6 +119,7 @@ const APIKEY_INITIAL_VISIBLE = 20;
 export default function ProvidersPage() {
   const [connections, setConnections] = useState([]);
   const [providerNodes, setProviderNodes] = useState([]);
+  const [healthByProvider, setHealthByProvider] = useState({});
   const [loading, setLoading] = useState(true);
   const [showAllApikey, setShowAllApikey] = useState(false);
   const [showAddCompatibleModal, setShowAddCompatibleModal] = useState(false);
@@ -160,6 +161,19 @@ export default function ProvidersPage() {
       return (a.name || "").localeCompare(b.name || "");
     });
 
+  // Compact health badge per provider card, fed by the diagnostics snapshot.
+  const loadHealth = useCallback((isCancelled = () => false) => {
+    fetch("/api/providers/health", { cache: "no-store" })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((payload) => {
+        if (isCancelled() || !Array.isArray(payload?.providers)) return;
+        setHealthByProvider(
+          Object.fromEntries(payload.providers.map((entry) => [entry.provider, entry.health])),
+        );
+      })
+      .catch(() => {});
+  }, []);
+
   useEffect(() => {
     let cancelled = false;
     const fetchData = async () => {
@@ -171,6 +185,7 @@ export default function ProvidersPage() {
         if (cancelled) return;
         if (connectionsRes.ok) setConnections(connectionsRes.data.connections || []);
         if (nodesRes.ok) setProviderNodes(nodesRes.data.nodes || []);
+        loadHealth(() => cancelled);
       } catch (error) {
         if (!cancelled) console.log("Error fetching data:", error);
       } finally {
@@ -183,7 +198,7 @@ export default function ProvidersPage() {
     // Hard ceiling on the skeleton: never let a stalled request block the page.
     const t = setTimeout(() => { if (!cancelled) setLoading(false); }, 1500);
     return () => { cancelled = true; clearTimeout(t); };
-  }, []);
+  }, [loadHealth]);
 
   // Live status: any connection change (test result, runtime error, OAuth
   // refresh, CRUD) refetches the list — no navigation or reload needed.
@@ -194,8 +209,9 @@ export default function ProvidersPage() {
       cachedJson("/api/providers", { force: true })
         .then((res) => { if (res.ok) setConnections(res.data.connections || []); })
         .catch(() => {});
+      loadHealth();
     }, 150); // coalesce bursts of events into one fetch
-  }, []);
+  }, [loadHealth]);
   useEffect(() => () => clearTimeout(refetchTimer.current), []);
   useConnectionEvents({ onEvent: refetchSoon, onRevision: refetchSoon });
 
@@ -364,6 +380,15 @@ export default function ProvidersPage() {
 
   return (
     <div className="flex min-w-0 flex-col gap-6 px-1 sm:px-0">
+      <div className="flex justify-end">
+        <Link
+          to="/dashboard/providers/health"
+          className="inline-flex items-center gap-1 text-xs font-semibold text-text-muted transition-colors hover:text-primary"
+        >
+          <span className="material-symbols-outlined text-[15px]">monitor_heart</span>
+          Provider Health
+        </Link>
+      </div>
       {!hasAnyResult && (
         <div className="text-center py-8 border border-dashed border-border rounded-xl">
           <span className="material-symbols-outlined text-[32px] text-text-muted mb-2">
@@ -414,6 +439,7 @@ export default function ProvidersPage() {
                   providerId={info.id}
                   provider={info}
                   stats={getProviderStats(info.id, "apikey")}
+                  health={healthByProvider[info.id]}
                   authType="compatible"
                   onToggle={(active) =>
                     handleToggleProvider(info.id, "apikey", active)
@@ -461,6 +487,7 @@ export default function ProvidersPage() {
               providerId={key}
               provider={info}
               stats={getProviderStats(key, "oauth")}
+              health={healthByProvider[key]}
               authType="oauth"
               onToggle={(active) => handleToggleProvider(key, "oauth", active)}
             />
@@ -502,6 +529,7 @@ export default function ProvidersPage() {
               providerId={key}
               provider={info}
               stats={getProviderStats(key, "oauth")}
+              health={healthByProvider[key]}
               authType="free"
               onToggle={(active) => handleToggleProvider(key, "oauth", active)}
             />
@@ -512,6 +540,7 @@ export default function ProvidersPage() {
               providerId={key}
               provider={info}
               stats={getProviderStats(key, "apikey")}
+              health={healthByProvider[key]}
               authType="apikey"
               onToggle={(active) => handleToggleProvider(key, "apikey", active)}
             />
@@ -553,6 +582,7 @@ export default function ProvidersPage() {
               providerId={key}
               provider={info}
               stats={getProviderStats(key, "apikey")}
+              health={healthByProvider[key]}
               authType="apikey"
               onToggle={(active) => handleToggleProvider(key, "apikey", active)}
             />
@@ -584,6 +614,7 @@ export default function ProvidersPage() {
               providerId={key}
               provider={info}
               stats={getProviderStats(key, "apikey")}
+              health={healthByProvider[key]}
               authType="apikey"
               onToggle={(active) => handleToggleProvider(key, "apikey", active)}
             />
@@ -639,7 +670,26 @@ export default function ProvidersPage() {
   );
 }
 
-function ProviderCard({ providerId, provider, stats, authType, onToggle }) {
+function ProviderHealthBadge({ health }) {
+  if (!health) return null;
+  const display = {
+    ok: { variant: "success", label: "Healthy" },
+    warning: { variant: "warning", label: "Check" },
+    error: { variant: "error", label: "Failing" },
+    unknown: { variant: "default", label: "Untested" },
+  }[health] || { variant: "default", label: "Untested" };
+  return (
+    <Badge variant={display.variant} size="sm" dot>
+      {display.label}
+    </Badge>
+  );
+}
+
+ProviderHealthBadge.propTypes = {
+  health: PropTypes.string,
+};
+
+function ProviderCard({ providerId, provider, stats, authType, onToggle, health }) {
   const { connected, error, errorCode, errorTime, allDisabled } = stats;
   const isNoAuth = !!provider.noAuth;
 
@@ -703,6 +753,9 @@ function ProviderCard({ providerId, provider, stats, authType, onToggle }) {
                     )}
                   </>
                 )}
+                {!allDisabled && stats.total > 0 && (
+                  <ProviderHealthBadge health={health} />
+                )}
               </div>
             </div>
           </div>
@@ -745,6 +798,7 @@ ProviderCard.propTypes = {
     errorCode: PropTypes.string,
     errorTime: PropTypes.string,
   }).isRequired,
+  health: PropTypes.string,
   authType: PropTypes.string,
   onToggle: PropTypes.func,
 };
@@ -755,6 +809,7 @@ function ApiKeyProviderCard({
   stats,
   authType,
   onToggle,
+  health,
 }) {
   const { connected, error, errorCode, errorTime, allDisabled } = stats;
   const isCompatible = providerId.startsWith(OPENAI_COMPATIBLE_PREFIX);
@@ -844,6 +899,9 @@ function ApiKeyProviderCard({
                     )}
                   </>
                 )}
+                {!allDisabled && stats.total > 0 && (
+                  <ProviderHealthBadge health={health} />
+                )}
               </div>
             </div>
           </div>
@@ -887,6 +945,7 @@ ApiKeyProviderCard.propTypes = {
     errorCode: PropTypes.string,
     errorTime: PropTypes.string,
   }).isRequired,
+  health: PropTypes.string,
   authType: PropTypes.string,
   onToggle: PropTypes.func,
 };

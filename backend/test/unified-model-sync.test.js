@@ -1,17 +1,15 @@
-// Unified model sync & auto-add tests (pure helpers, no DB).
+// Unified model sync tests (pure helpers, no DB).
 // Run: npm test  (node --test, no extra dependencies)
 //
 // Covers: no-duplicate sync, discovered/added separation, filter matrix +
 // counts, bulk-add filter fidelity, skip-existing, disable-not-added scope,
-// auto-add policies (incl. OFF), fail->pass transitions, manual preservation,
-// empty-catalog safety, cross-provider aliases, and bulk scale.
+// sync settings defaulting/compatibility, fail->pass transitions, manual
+// preservation, empty-catalog safety, cross-provider aliases, and bulk scale.
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 
 import {
-  AUTO_ADD_POLICIES,
   normalizeSyncSettings,
-  normalizeAutoAddPolicy,
   stableModelId,
   dedupeDiscovered,
   testStatusOf,
@@ -20,7 +18,6 @@ import {
   resolveBulkAdd,
   resolveBulkAliasEntries,
   resolveDisableNotAdded,
-  resolveAutoAdd,
 } from "../src/lib/models/autoAdd.js";
 
 const catalog = (ids) => ids.map((id) => ({ id, name: id }));
@@ -209,172 +206,18 @@ describe("disable-not-added scope", () => {
   });
 });
 
-describe("auto-add policies", () => {
-  const rows = () => [
-    { id: "w", fullModel: "p/w" },
-    { id: "bad", fullModel: "p/bad" },
-    { id: "newbie", fullModel: "p/newbie" },
-    { id: "off", fullModel: "p/off" },
-    { id: "added", fullModel: "p/added", isAdded: true },
-  ];
-  const results = { "p/w": "ok", "p/bad": "error" };
-
-  it("auto-add defaults to OFF with working-only policy (pinned above)", () => {
+describe("sync settings", () => {
+  it("defaults to OFF and never emits Auto-Add fields", () => {
     const s = normalizeSyncSettings(null);
-    assert.equal(s.autoAdd, false);
-    assert.equal(s.autoAddPolicy, "working-only");
+    assert.equal(s.autoFetch, false);
+    assert.equal(s.autoSync, false);
+    assert.equal(s.lastSyncAt, null);
     assert.equal(s.includeUntested, false);
+    assert.ok(!("autoAdd" in s));
+    assert.ok(!("autoAddPolicy" in s));
   });
 
-  it("every policy leaves added models and disabled models alone", () => {
-    for (const policy of AUTO_ADD_POLICIES) {
-      const { toAdd, toDisable } = resolveAutoAdd({
-        discoveredRows: rows(),
-        testResults: results,
-        disabledIds: ["off"],
-        policy,
-      });
-      assert.equal(toAdd.includes("added"), false, `${policy} must not re-add an existing model`);
-      assert.equal(toAdd.includes("off"), false, `${policy} must not touch a disabled model`);
-      assert.equal(toDisable.includes("off"), false, `${policy} must not re-disable`);
-    }
-  });
-
-  it("working-only: adds working, leaves failed+untested in catalog", () => {
-    const { toAdd, toDisable } = resolveAutoAdd({
-      discoveredRows: rows(),
-      testResults: results,
-      disabledIds: ["off"],
-      policy: "working-only",
-    });
-    assert.deepEqual(toAdd, ["w"]);
-    assert.deepEqual(toDisable, []);
-  });
-
-  it("working-disable-failed: adds working, disables failed", () => {
-    const { toAdd, toDisable } = resolveAutoAdd({
-      discoveredRows: rows(),
-      testResults: results,
-      disabledIds: ["off"],
-      policy: "working-disable-failed",
-    });
-    assert.deepEqual(toAdd, ["w"]);
-    assert.deepEqual(toDisable, ["bad"]);
-  });
-
-  it("working-untested: adds working AND untested, disables failed", () => {
-    const { toAdd, toDisable } = resolveAutoAdd({
-      discoveredRows: rows(),
-      testResults: results,
-      disabledIds: ["off"],
-      policy: "working-untested",
-    });
-    assert.deepEqual(toAdd.sort(), ["newbie", "w"]);
-    assert.deepEqual(toDisable, ["bad"]);
-  });
-
-  it("the legacy 'working-ignore-failed' id still resolves (settings compat)", () => {
-    assert.equal(normalizeAutoAddPolicy("working-ignore-failed"), "working-only");
-    // ...and is not offered as its own option, because it duplicates
-    // working-only exactly.
-    assert.equal(AUTO_ADD_POLICIES.includes("working-ignore-failed"), false);
-  });
-
-  it("all: adds every eligible model whatever its status", () => {
-    const { toAdd, toDisable } = resolveAutoAdd({
-      discoveredRows: rows(),
-      testResults: results,
-      disabledIds: ["off"],
-      policy: "all",
-    });
-    assert.deepEqual(toAdd.sort(), ["bad", "newbie", "w"]);
-    assert.deepEqual(toDisable, []);
-  });
-
-  it("every policy yields a distinct outcome (no ambiguous duplicates)", () => {
-    const base = { discoveredRows: rows(), testResults: results, disabledIds: [] };
-    const outcomes = AUTO_ADD_POLICIES.map(
-      (p) => JSON.stringify(resolveAutoAdd({ ...base, policy: p }))
-    );
-    assert.equal(new Set(outcomes).size, AUTO_ADD_POLICIES.length);
-  });
-
-  it("includeUntested is opt-in and off by default", () => {
-    const base = { discoveredRows: rows(), testResults: results, disabledIds: [], policy: "working-only" };
-    assert.deepEqual(resolveAutoAdd(base).toAdd, ["w"]);
-    assert.deepEqual(resolveAutoAdd({ ...base, includeUntested: true }).toAdd.sort(), ["newbie", "off", "w"]);
-  });
-
-  it("never re-enables disabled models, never adds them", () => {
-    const { toAdd, toDisable } = resolveAutoAdd({
-      discoveredRows: [{ id: "off", fullModel: "p/off" }],
-      testResults: { "p/off": "ok" }, // passes now, but still disabled
-      disabledIds: ["off"],
-      policy: "working-disable-failed",
-    });
-    assert.deepEqual(toAdd, []);
-    assert.deepEqual(toDisable, []);
-  });
-
-  it("failed-then-passing model is picked up on the next run", () => {
-    const first = resolveAutoAdd({
-      discoveredRows: [{ id: "m", fullModel: "p/m" }],
-      testResults: { "p/m": "error" },
-      disabledIds: [],
-      policy: "working-disable-failed",
-    });
-    assert.deepEqual(first.toAdd, []);
-    assert.deepEqual(first.toDisable, ["m"]);
-    const second = resolveAutoAdd({
-      discoveredRows: [{ id: "m", fullModel: "p/m" }],
-      testResults: { "p/m": "passed" },
-      disabledIds: [],
-      policy: "working-disable-failed",
-    });
-    assert.deepEqual(second.toAdd, ["m"]);
-    assert.deepEqual(second.toDisable, []);
-  });
-
-  it("empty catalog resolves to nothing (sync failure deletes nothing)", () => {
-    const { toAdd, toDisable } = resolveAutoAdd({ discoveredRows: [], testResults: {}, disabledIds: [], policy: "all" });
-    assert.deepEqual(toAdd, []);
-    assert.deepEqual(toDisable, []);
-    assert.deepEqual(resolveBulkAdd([]), { targets: [], skipped: [] });
-  });
-
-  it("includeUntested stays opt-in for the working-only policy", () => {
-    // disabledIds deliberately empty so the untested-but-enabled rows are
-    // visible in the diff.
-    const base = { discoveredRows: rows(), testResults: results, disabledIds: [], policy: "working-only" };
-    assert.deepEqual(resolveAutoAdd(base).toAdd, ["w"]);
-    assert.deepEqual(
-      resolveAutoAdd({ ...base, includeUntested: true }).toAdd.sort(),
-      ["newbie", "off", "w"]
-    );
-  });
-
-  it("normalizeSyncSettings defaults to OFF with the safest policy", () => {
-    const s = normalizeSyncSettings(null);
-    assert.equal(s.autoAdd, false);
-    assert.equal(s.autoAddPolicy, "working-only");
-    assert.equal(s.includeUntested, false);
-    assert.ok(AUTO_ADD_POLICIES.includes(s.autoAddPolicy));
-  });
-
-  it("unknown policies fall back safely", () => {
-    assert.equal(normalizeAutoAddPolicy("nope"), "working-only");
-    assert.ok(AUTO_ADD_POLICIES.includes("working-only"));
-    const { toAdd } = resolveAutoAdd({
-      discoveredRows: [{ id: "w", fullModel: "p/w" }],
-      testResults: { "p/w": "ok" },
-      policy: "nope",
-    });
-    assert.deepEqual(toAdd, ["w"]);
-  });
-});
-
-describe("settings persistence", () => {
-  it("normalizeSyncSettings preserves lastSyncAt and drops unknown fields", () => {
+  it("accepts and ignores legacy autoAdd / autoAddPolicy from stored settings", () => {
     const out = normalizeSyncSettings({
       autoFetch: true,
       lastSyncAt: "2026-01-01T00:00:00.000Z",
@@ -385,18 +228,23 @@ describe("settings persistence", () => {
     });
     assert.equal(out.autoFetch, true);
     assert.equal(out.lastSyncAt, "2026-01-01T00:00:00.000Z");
-    assert.equal(out.autoAdd, true);
-    assert.equal(out.autoAddPolicy, "working-disable-failed");
     assert.equal(out.includeUntested, true);
+    assert.ok(!("autoAdd" in out));
+    assert.ok(!("autoAddPolicy" in out));
     assert.ok(!("bogus" in out));
   });
 
   it("legacy records upgrade with safe defaults and survive a JSON round-trip (kv storage)", () => {
-    const legacy = { autoFetch: true, autoSync: true, lastSyncAt: null };
+    const legacy = { autoFetch: true, autoSync: true, lastSyncAt: null, autoAdd: true };
     const out = normalizeSyncSettings(JSON.parse(JSON.stringify(legacy)));
     assert.equal(out.autoFetch, true);
-    assert.equal(out.autoAdd, false);
+    assert.equal(out.autoSync, true);
+    assert.ok(!("autoAdd" in out));
     assert.deepEqual(JSON.parse(JSON.stringify(out)), out);
+  });
+
+  it("empty catalog resolves to nothing (sync failure deletes nothing)", () => {
+    assert.deepEqual(resolveBulkAdd([]), { targets: [], skipped: [] });
   });
 });
 
@@ -409,7 +257,7 @@ describe("shared behavior across providers", () => {
     ["opencode", "qwen3-coder-free"],
   ];
   for (const [storageAlias, id] of cases) {
-    it(`partitions + auto-adds for ${storageAlias}`, () => {
+    it(`partitions for ${storageAlias}`, () => {
       const part = partitionDiscovered({
         catalog: [{ id }, { id: "other" }],
         storageAlias,
@@ -418,13 +266,6 @@ describe("shared behavior across providers", () => {
       });
       assert.equal(part.discovered.length, 2);
       assert.ok(part.discovered.every((r) => r.fullModel.startsWith(`${storageAlias}/`)));
-      const { toAdd } = resolveAutoAdd({
-        discoveredRows: part.discovered,
-        testResults: { [`${storageAlias}/${id}`]: "passed" },
-        disabledIds: [],
-        policy: "working-only",
-      });
-      assert.deepEqual(toAdd, [id]);
     });
   }
 });
