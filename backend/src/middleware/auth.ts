@@ -1,5 +1,5 @@
 import { Request, Response, NextFunction } from "express";
-import { verifyDashboardAuthToken } from "../lib/auth/dashboardSession.js";
+import { extractDashboardToken, verifyDashboardAuthToken } from "../lib/auth/dashboardSession.js";
 import { getSettings, validateApiKey } from "../lib/localDb.js";
 import { getConsistentMachineId } from "../shared/utils/machineId.js";
 
@@ -89,8 +89,8 @@ export async function authMiddleware(
     const settings = await getSettings();
     const requireLogin = settings?.requireLogin ?? false;
 
-    // Check JWT cookie
-    const token = req.cookies?.["9r_session"];
+    // Check JWT cookie or x-9r-session fallback header
+    const token = extractDashboardToken(req);
     if (token) {
       const valid = await verifyDashboardAuthToken(token);
       if (valid) return next();

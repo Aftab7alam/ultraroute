@@ -28,6 +28,12 @@ export async function handleVideoGeneration(request) {
   }
 
   const modelStr = body.model;
+  const preferredConnectionId =
+    request.headers?.get?.("x-connection-id") ??
+    request.headers?.get?.("x-9r-preferred-connection") ??
+    body.preferred_connection_id ??
+    body.connection_id ??
+    null;
 
   const apiKey = extractApiKey(request);
   const settings = await getSettings();
@@ -39,10 +45,10 @@ export async function handleVideoGeneration(request) {
   if (!modelStr) return errorResponse(HTTP_STATUS.BAD_REQUEST, "Missing model");
   if (!body.prompt) return errorResponse(HTTP_STATUS.BAD_REQUEST, "Missing required field: prompt");
 
-  return handleSingleModelVideo(body, modelStr, { apiKey });
+  return handleSingleModelVideo(body, modelStr, { apiKey, preferredConnectionId });
 }
 
-async function handleSingleModelVideo(body, modelStr, { apiKey } = {}) {
+async function handleSingleModelVideo(body, modelStr, { apiKey, preferredConnectionId } = {}) {
   const modelInfo = await getModelInfo(modelStr);
   if (!modelInfo.provider) return errorResponse(HTTP_STATUS.BAD_REQUEST, "Invalid model format");
 
@@ -54,13 +60,13 @@ async function handleSingleModelVideo(body, modelStr, { apiKey } = {}) {
   let lastStatus = null;
 
   while (true) {
-    log.info("AUTH_PIN", `Body connection_id: ${body.connection_id}, preferred_connection_id: ${body.preferred_connection_id}`);
+    log.info("AUTH_PIN", `Body connection_id: ${body.connection_id}, preferred_connection_id: ${preferredConnectionId}`);
     const credentials = await getProviderCredentials(provider, excludeConnectionIds, model, {
       image_url: body.image_url || body.imageReference,
       video_url: body.video_url || body.videoReference,
       start_frame: body.start_frame || body.startFrame,
       end_frame: body.end_frame || body.endFrame,
-      preferredConnectionId: body.preferred_connection_id || body.connection_id,
+      preferredConnectionId,
     });
 
     if (!credentials || credentials.allRateLimited) {

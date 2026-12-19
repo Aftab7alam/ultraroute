@@ -6,18 +6,52 @@ import cookieParser from "cookie-parser";
 import helmet from "helmet";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { gzip } from "node:zlib";
+import { promisify } from "node:util";
 import { authMiddleware } from "./middleware/auth.js";
 import { buildAutoRouter } from "./autoRouter.js";
 import { getDbDiagnostics } from "./lib/db/diagnostics.js";
 import { initDb } from "./lib/db/index.js";
 import { startAutoTestScheduler } from "./lib/models/autoTest.js";
 
-const PORT = Number(process.env.PORT) || 3001;
-const FRONTEND_ORIGIN = process.env.FRONTEND_ORIGIN || "http://localhost:5177";
+const gzipAsync = promisify(gzip);
+
+const PORT = Number(process.env.PORT) || 3000;
+const FRONTEND_ORIGIN = process.env.FRONTEND_ORIGIN || "http://localhost:3000";
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const FRONTEND_DIST = path.resolve(__dirname, "../../frontend/dist");
 
 const app = express();
+
+// ─── Compression (built-in zlib, zero extra deps) ─────────────────────────────
+app.use((req, res, next) => {
+  const acceptEncoding = String(req.headers["accept-encoding"] || "");
+  if (!acceptEncoding.includes("gzip") || !req.path.startsWith("/api/")) {
+    return next();
+  }
+  const origJson = res.json.bind(res);
+  res.json = ((body: unknown) => {
+    const jsonStr = JSON.stringify(body);
+    if (!jsonStr || jsonStr.length < 1024 || res.headersSent) {
+      return origJson(body);
+    }
+    const buf = Buffer.from(jsonStr, "utf8");
+    gzipAsync(buf)
+      .then((compressed) => {
+        if (res.headersSent) return;
+        res.setHeader("Content-Encoding", "gzip");
+        res.setHeader("Vary", "Accept-Encoding");
+        res.setHeader("Content-Type", "application/json; charset=utf-8");
+        res.setHeader("Content-Length", String(compressed.length));
+        res.end(compressed);
+      })
+      .catch(() => {
+        if (!res.headersSent) origJson(body);
+      });
+    return res;
+  }) as typeof res.json;
+  next();
+});
 
 // ─── Security ─────────────────────────────────────────────────────────────────
 app.use(helmet({ contentSecurityPolicy: false, crossOriginEmbedderPolicy: false }));
@@ -29,7 +63,15 @@ app.use(cors({
   },
   credentials: true,
   methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
-  allowedHeaders: ["Content-Type", "Authorization", "x-api-key", "x-9r-cli-token"],
+  allowedHeaders: [
+    "Content-Type",
+    "Authorization",
+    "x-api-key",
+    "x-9r-cli-token",
+    "x-9r-session",
+    "x-connection-id",
+    "x-9r-preferred-connection",
+  ],
 }));
 
 // ─── Body Parsing ─────────────────────────────────────────────────────────────

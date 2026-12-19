@@ -20,6 +20,12 @@ const CREDENTIALED_PROVIDERS = new Set(
     .map(([id]) => id)
 );
 
+function isCredentialedProvider(provider) {
+  return CREDENTIALED_PROVIDERS.has(provider)
+    || provider?.startsWith?.("openai-compatible-")
+    || provider?.startsWith?.("anthropic-compatible-");
+}
+
 export async function handleTts(request) {
   let body;
   try {
@@ -30,8 +36,13 @@ export async function handleTts(request) {
 
   const url = new URL(request.url);
   const modelStr = body.model;
-  const responseFormat = url.searchParams.get("response_format") || "mp3"; // mp3 (default) | json
+  const responseFormat = url.searchParams.get("response_format") || body.response_format || "mp3"; // mp3 (default) | json
   const language = body.language || ""; // Optional language hint (currently used by Gemini)
+  const preferredConnectionId =
+    request.headers?.get?.("x-connection-id") ??
+    request.headers?.get?.("x-9r-preferred-connection") ??
+    body.connection_id ??
+    null;
   log.request("POST", `${url.pathname} | ${modelStr} | format=${responseFormat}${language ? ` | lang=${language}` : ""}`);
 
   const settings = await getSettings();
@@ -65,7 +76,7 @@ export async function handleTts(request) {
     return handleComboChat({
       body,
       models: eligibleModels,
-      handleSingleModel: (b, m) => handleSingleModelTts(b, m, responseFormat, language),
+      handleSingleModel: (b, m) => handleSingleModelTts(b, m, responseFormat, language, preferredConnectionId),
       log,
       comboName: modelStr,
       comboStrategy,
@@ -73,10 +84,10 @@ export async function handleTts(request) {
     });
   }
 
-  return handleSingleModelTts(body, modelStr, responseFormat, language);
+  return handleSingleModelTts(body, modelStr, responseFormat, language, preferredConnectionId);
 }
 
-async function handleSingleModelTts(body, modelStr, responseFormat, language) {
+async function handleSingleModelTts(body, modelStr, responseFormat, language, preferredConnectionId = null) {
   const modelInfo = await getModelInfo(modelStr);
   if (!modelInfo.provider) return errorResponse(HTTP_STATUS.BAD_REQUEST, "Invalid model format");
 
@@ -84,7 +95,7 @@ async function handleSingleModelTts(body, modelStr, responseFormat, language) {
   log.info("ROUTING", `Provider: ${provider}, Voice: ${model}`);
 
   // noAuth providers — no credential needed
-  if (!CREDENTIALED_PROVIDERS.has(provider)) {
+  if (!isCredentialedProvider(provider)) {
     const result = await handleTtsCore({ provider, model, input: body.input, responseFormat, language });
     if (result.success) return result.response;
     return errorResponse(result.status || HTTP_STATUS.BAD_GATEWAY, result.error || "TTS failed");
@@ -96,7 +107,7 @@ async function handleSingleModelTts(body, modelStr, responseFormat, language) {
   let lastStatus = null;
 
   while (true) {
-    const credentials = await getProviderCredentials(provider, excludeConnectionIds, model);
+    const credentials = await getProviderCredentials(provider, excludeConnectionIds, model, { preferredConnectionId });
 
     if (!credentials || credentials.allRateLimited) {
       if (credentials?.allRateLimited) {

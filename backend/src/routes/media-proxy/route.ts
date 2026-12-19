@@ -22,11 +22,15 @@ const ALLOWED_DOMAINS = [
   "klingai.com",
   "hailuoai.com",
   "minimaxi.com",
+  "oaidalleapiprodscus.blob.core.windows.net",
+  "cdn.openai.com",
+  "images.openai.com",
 ];
 
 function isAllowedUrl(urlStr) {
   try {
-    const { hostname } = new URL(urlStr);
+    const { hostname, protocol } = new URL(urlStr);
+    if (protocol !== "https:" && protocol !== "http:") return false;
     return ALLOWED_DOMAINS.some(
       (d) => hostname === d || hostname.endsWith(`.${d}`)
     );
@@ -40,7 +44,7 @@ function isAllowedUrl(urlStr) {
  * Server-side proxy for video/image CDN URLs to bypass browser CORS restrictions.
  */
 export async function GET_handler(req, res) {
-  const { searchParams } = new URL('http://localhost' + req.originalUrl);
+  const { searchParams } = new URL("http://localhost" + req.originalUrl);
   const url = searchParams.get("url");
 
   if (!url) {
@@ -63,13 +67,13 @@ export async function GET_handler(req, res) {
       headers: {
         // Forward Range header so browser can seek
         ...(req.headers["range"]
-          ? { Range: req.headers["range"] }
+          ? { Range: String(req.headers["range"]) }
           : {}),
       },
     });
 
     if (!upstream.ok && upstream.status !== 206) {
-      return new NextResponse(null, { status: upstream.status });
+      return new Response(null, { status: upstream.status });
     }
 
     const contentType =
@@ -87,19 +91,17 @@ export async function GET_handler(req, res) {
     if (contentLength) headers.set("Content-Length", contentLength);
     if (contentRange) headers.set("Content-Range", contentRange);
 
-    return new NextResponse(upstream.body, {
+    return new Response(upstream.body, {
       status: upstream.status,
       headers,
     });
   } catch (err) {
-    console.error("[media-proxy] Fetch error:", err.message);
-    return res.json(
-      { error: "Upstream fetch failed" },
-      { status: 502 }
-    );
+    console.error("[media-proxy] Fetch error:", err instanceof Error ? err.message : String(err));
+    return res.status(502).json({ error: "Upstream fetch failed" });
   }
 }
 
-export async function HEAD(request) {
-  return GET(request);
+export async function HEAD_handler(req, res) {
+  return GET_handler(req, res);
 }
+

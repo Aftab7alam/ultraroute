@@ -19,7 +19,7 @@ const {
   PROBE_CHAT_RETRY_PROMPT, PROBE_ATTR_HEADERS, resolveProbeTimeoutMs, pickProbeVoice,
 } = await import("../src/lib/models/kindProbes.js");
 const {
-  saveModelTestResult, getModelTestResults, clearModelTestResults,
+  saveModelTestResult, getModelTestResults, getLeanModelTestResults, clearModelTestResults,
 } = await import("../src/lib/models/modelTestRepo.js");
 const { classifyTestError, createTestJob, isRetriableCode } = await import("../src/lib/models/testBatch.js");
 const { makeKv } = await import("../src/lib/db/helpers/kvStore.js");
@@ -174,6 +174,29 @@ describe("pingModelByKind probes", () => {
     body = { choices: [{ message: { content: "ok" } }] };
     await pingModelByKind("openai/gpt-x", "llm", "http://127.0.0.1:9", 5000);
     assert.equal(JSON.parse(calls[1].init.body).reasoning_effort, undefined);
+  });
+
+  it("falls back to max_completion_tokens without temperature on 400 parameter mismatch", async () => {
+    let callCount = 0;
+    const bodies = [];
+    captureFetch((_url, init) => {
+      callCount += 1;
+      bodies.push(JSON.parse(init.body));
+      if (callCount === 1) {
+        return jsonResponse({ error: { message: "Unsupported value: 'temperature' does not support 0 with this model" } }, 400);
+      }
+      return jsonResponse({ choices: [{ message: { content: "ok" } }] });
+    });
+
+    const result = await pingModelByKind("openai/o4-mini", "llm", "http://127.0.0.1:9", 5000);
+    assert.equal(result.ok, true);
+    assert.equal(result.requestVariant, 1);
+    assert.equal(bodies.length, 2);
+    assert.equal(bodies[0].temperature, 0);
+    assert.equal(bodies[0].max_tokens, PROBE_CHAT_MAX_TOKENS);
+    assert.equal(bodies[1].temperature, undefined);
+    assert.equal(bodies[1].max_tokens, undefined);
+    assert.equal(bodies[1].max_completion_tokens, PROBE_CHAT_MAX_TOKENS);
   });
 
   it("tests embedding and requires an embedding array", async () => {
@@ -482,6 +505,20 @@ describe("per-kind test result persistence", () => {
     await saveModelTestResult("prov/legacy", { kind: "llm", status: "failed" });
     results = await getModelTestResults("prov");
     assert.equal(results["prov/legacy"].status, "failed");
+  });
+
+  it("returns lean deduplicated results without metadataSources", async () => {
+    await saveModelTestResult("prov/lean", {
+      kind: "llm",
+      status: "passed",
+      latencyMs: 12,
+      metadataSources: { kind: { source: "probe" } },
+    });
+    const lean = await getLeanModelTestResults();
+    assert.ok(lean["prov/lean"], "bare key is present");
+    assert.equal(lean["prov/lean::llm"], undefined, "no duplicate ::llm key in lean bootstrap map");
+    assert.equal(lean["prov/lean"].status, "passed");
+    assert.equal(lean["prov/lean"].metadataSources, undefined);
   });
 
   it("clears legacy and per-kind rows for a provider", async () => {

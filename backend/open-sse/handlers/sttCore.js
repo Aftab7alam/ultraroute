@@ -2,6 +2,7 @@ import { Buffer } from "node:buffer";
 import { createErrorResult } from "../utils/error.js";
 import { HTTP_STATUS } from "../config/runtimeConfig.js";
 import { AI_PROVIDERS } from "../../src/shared/constants/providers.js";
+import { buildCompatibleTranscriptionsUrl } from "../../src/lib/net/compatibleUrl.js";
 
 // Build auth headers from sttConfig + token
 function buildAuthHeaders(cfg, token) {
@@ -171,7 +172,19 @@ export async function handleSttCore({ provider, model, formData, credentials }) 
   const file = formData.get("file");
   if (!file) return createErrorResult(HTTP_STATUS.BAD_REQUEST, "Missing required field: file");
 
-  const cfg = AI_PROVIDERS[provider]?.sttConfig;
+  let cfg = AI_PROVIDERS[provider]?.sttConfig;
+  if (!cfg && (provider?.startsWith?.("openai-compatible-") || provider?.startsWith?.("anthropic-compatible-"))) {
+    const rawBaseUrl = credentials?.providerSpecificData?.baseUrl || credentials?.baseUrl || "https://api.openai.com/v1";
+    const compatUrl = buildCompatibleTranscriptionsUrl(rawBaseUrl);
+    if (compatUrl) {
+      cfg = {
+        format: "openai",
+        baseUrl: compatUrl,
+        authType: "apikey",
+        authHeader: "bearer",
+      };
+    }
+  }
   if (!cfg) return createErrorResult(HTTP_STATUS.BAD_REQUEST, `Provider '${provider}' does not support STT`);
 
   const token = cfg.authType === "none" ? null : (credentials?.apiKey || credentials?.accessToken);

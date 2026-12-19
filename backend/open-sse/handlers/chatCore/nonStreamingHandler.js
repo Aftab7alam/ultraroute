@@ -146,12 +146,22 @@ export async function handleNonStreamingResponse({ providerResponse, provider, m
     }
     responseBody = parsed;
   } else {
-    try {
-      responseBody = await providerResponse.json();
-    } catch (err) {
-      appendLog({ status: `FAILED ${HTTP_STATUS.BAD_GATEWAY}` });
-      console.error(`[ChatCore] Failed to parse JSON from ${provider}:`, err.message);
-      return createErrorResult(HTTP_STATUS.BAD_GATEWAY, `Invalid JSON response from ${provider}`);
+    const rawText = await providerResponse.text();
+    if (rawText.trimStart().startsWith("data:")) {
+      const parsed = parseSSEToOpenAIResponse(rawText, model);
+      if (!parsed) {
+        appendLog({ status: `FAILED ${HTTP_STATUS.BAD_GATEWAY}` });
+        return createErrorResult(HTTP_STATUS.BAD_GATEWAY, "Invalid SSE response for non-streaming request");
+      }
+      responseBody = parsed;
+    } else {
+      try {
+        responseBody = JSON.parse(rawText);
+      } catch (err) {
+        appendLog({ status: `FAILED ${HTTP_STATUS.BAD_GATEWAY}` });
+        console.error(`[ChatCore] Failed to parse JSON from ${provider}:`, err.message);
+        return createErrorResult(HTTP_STATUS.BAD_GATEWAY, `Invalid JSON response from ${provider}`);
+      }
     }
   }
 
@@ -193,11 +203,13 @@ export async function handleNonStreamingResponse({ providerResponse, provider, m
     translatedResponse.usage = filterUsageForFormat(addBufferToUsage(translatedResponse.usage), sourceFormat);
   }
 
-  // Strip reasoning_content — some clients (e.g. Firecrawl AI SDK) have JSON parsers that
-  // break on this non-standard field, even though OpenAI allows it in extensions.
+  // Strip reasoning_content only when content is non-empty — matches sseToJsonHandler.js
+  // so thinking/reasoning models that spend tokens on reasoning_content don't fail validation.
   if (translatedResponse?.choices && sourceFormat !== FORMATS.CLAUDE) {
     for (const choice of translatedResponse.choices) {
-      if (choice?.message) delete choice.message.reasoning_content;
+      if (choice?.message?.reasoning_content && choice?.message?.content?.trim?.()) {
+        delete choice.message.reasoning_content;
+      }
     }
   }
 

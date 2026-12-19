@@ -48,6 +48,8 @@ export default function ProviderDetailPage() {
   const [showBulkProxyModal, setShowBulkProxyModal] = useState(false);
   const [selectedConnection, setSelectedConnection] = useState(null);
   const [modelAliases, setModelAliases] = useState({});
+  const [customModels, setCustomModels] = useState([]);
+  const [actionNotice, setActionNotice] = useState(null);
   const [headerImgError, setHeaderImgError] = useState(false);
   const [modelTestResults, setModelTestResults] = useState({});
   const [modelsTestError, setModelsTestError] = useState("");
@@ -226,13 +228,25 @@ export default function ProviderDetailPage() {
   // Define callbacks BEFORE the useEffect that uses them
   const fetchAliases = useCallback(async () => {
     try {
-      const res = await fetch("/api/models/alias");
+      const res = await fetch("/api/models/alias", { cache: "no-store" });
       const data = await res.json();
       if (res.ok) {
         setModelAliases(data.aliases || {});
       }
     } catch (error) {
       console.log("Error fetching aliases:", error);
+    }
+  }, []);
+
+  const fetchCustomModels = useCallback(async () => {
+    try {
+      const res = await fetch("/api/models/custom", { cache: "no-store" });
+      const data = await res.json();
+      if (res.ok) {
+        setCustomModels(Array.isArray(data.models) ? data.models : []);
+      }
+    } catch (error) {
+      console.log("Error fetching custom models:", error);
     }
   }, []);
 
@@ -448,10 +462,11 @@ export default function ProviderDetailPage() {
   useEffect(() => {
     fetchConnections();
     fetchAliases();
+    fetchCustomModels();
     fetchDisabledModels();
     fetchSyncedModels(providerStorageAlias);
     fetchPersistedTestResults(providerStorageAlias);
-  }, [fetchConnections, fetchAliases, fetchDisabledModels, fetchSyncedModels, fetchPersistedTestResults, providerStorageAlias]);
+  }, [fetchConnections, fetchAliases, fetchCustomModels, fetchDisabledModels, fetchSyncedModels, fetchPersistedTestResults, providerStorageAlias]);
 
   // Fetch suggested models from provider's public API (if configured)
   useEffect(() => {
@@ -469,26 +484,72 @@ export default function ProviderDetailPage() {
         body: JSON.stringify({ model: fullModel, alias }),
       });
       if (res.ok) {
+        invalidateCache("/api/models/alias");
         await fetchAliases();
       } else {
-        const data = await res.json();
-        alert(data.error || "Failed to set alias");
+        const data = await res.json().catch(() => ({}));
+        setActionNotice({ type: "error", text: data.error || "Failed to set alias" });
       }
     } catch (error) {
       console.log("Error setting alias:", error);
+      setActionNotice({ type: "error", text: error?.message || "Failed to set alias" });
     }
   };
 
   const handleDeleteAlias = async (alias) => {
+    if (!alias) return;
     try {
       const res = await fetch(`/api/models/alias?alias=${encodeURIComponent(alias)}`, {
         method: "DELETE",
       });
       if (res.ok) {
+        invalidateCache("/api/models/alias");
         await fetchAliases();
       }
     } catch (error) {
       console.log("Error deleting alias:", error);
+    }
+  };
+
+  const handleAddCustomModel = async (modelId, modelKind = "llm", modelName = "") => {
+    const res = await fetch("/api/models/custom", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        providerAlias: providerStorageAlias,
+        id: modelId,
+        type: modelKind || "llm",
+        name: modelName || modelId,
+      }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(data.error || "Failed to save custom model");
+    }
+    invalidateCache("/api/models/custom");
+    await fetchCustomModels();
+    if (typeof window !== "undefined") {
+      window.dispatchEvent(new CustomEvent("customModelChanged"));
+    }
+  };
+
+  const handleDeleteCustomModel = async (modelId, modelKind = "llm") => {
+    try {
+      const params = new URLSearchParams({
+        providerAlias: providerStorageAlias,
+        id: modelId,
+        type: modelKind || "llm",
+      });
+      const res = await fetch(`/api/models/custom?${params.toString()}`, { method: "DELETE" });
+      if (res.ok) {
+        invalidateCache("/api/models/custom");
+        await fetchCustomModels();
+        if (typeof window !== "undefined") {
+          window.dispatchEvent(new CustomEvent("customModelChanged"));
+        }
+      }
+    } catch (error) {
+      console.log("Error deleting custom model:", error);
     }
   };
 
@@ -497,21 +558,22 @@ export default function ProviderDetailPage() {
     if (importingQoderModels) return;
     const activeConnection = connections.find((conn) => conn.isActive !== false);
     if (!activeConnection) {
-      alert(translate("Please add an active Qoder connection first"));
+      setActionNotice({ type: "error", text: translate("Please add an active Qoder connection first") });
       return;
     }
 
     setImportingQoderModels(true);
+    setActionNotice(null);
     try {
       const res = await fetch(`/api/providers/${activeConnection.id}/models`);
       const data = await res.json();
       if (!res.ok) {
-        alert(data.error || translate("Failed to fetch models"));
+        setActionNotice({ type: "error", text: data.error || translate("Failed to fetch models") });
         return;
       }
       const models = data.models || [];
       if (models.length === 0) {
-        alert(translate("No models returned"));
+        setActionNotice({ type: "info", text: translate("No models returned") });
         return;
       }
 
@@ -540,13 +602,13 @@ export default function ProviderDetailPage() {
       }
       
       if (importedCount === 0) {
-        alert(translate("All models already exist, no new models added"));
+        setActionNotice({ type: "info", text: translate("All models already exist, no new models added") });
       } else {
-        alert(translate("Successfully added") + ` ${importedCount} ` + translate("models"));
+        setActionNotice({ type: "success", text: `${translate("Successfully added")} ${importedCount} ${translate("models")}` });
       }
     } catch (error) {
       console.log("Error importing Qoder models:", error);
-      alert(translate("Error fetching models") + ": " + error.message);
+      setActionNotice({ type: "error", text: `${translate("Error fetching models")}: ${error.message}` });
     } finally {
       setImportingQoderModels(false);
     }
@@ -826,7 +888,7 @@ export default function ProviderDetailPage() {
           failed += 1;
         }
       }
-      if (failed > 0) alert(`Updated with ${failed} failed request(s).`);
+      if (failed > 0) setActionNotice({ type: "error", text: `Updated proxies with ${failed} failed request(s).` });
       await fetchConnections();
       setShowBulkProxyModal(false);
     } finally {
@@ -842,7 +904,7 @@ export default function ProviderDetailPage() {
   const handleApplyOneToOne = () => {
     const activePools = proxyPools.filter((p) => p.isActive === true);
     if (activePools.length === 0) {
-      alert("No active proxy pools available.");
+      setActionNotice({ type: "error", text: "No active proxy pools available." });
       return;
     }
     const targets = connections.map((c, i) => ({
@@ -988,7 +1050,7 @@ export default function ProviderDetailPage() {
     }
     setBatchTestingIds((prev) => prev.filter((id) => id !== modelId));
     setModelTestResults((prev) => ({ ...prev, [modelId]: status }));
-  }, []);
+  }, [providerStorageAlias]);
 
   const renderModelsSection = () => {
     if (isCompatible) {
@@ -997,10 +1059,13 @@ export default function ProviderDetailPage() {
           providerStorageAlias={providerStorageAlias}
           providerDisplayAlias={providerDisplayAlias}
           modelAliases={modelAliases}
+          customModels={customModels}
           copied={copied}
           onCopy={copy}
           onSetAlias={handleSetAlias}
           onDeleteAlias={handleDeleteAlias}
+          onAddCustomModel={handleAddCustomModel}
+          onDeleteCustomModel={handleDeleteCustomModel}
           connections={connections}
           isAnthropic={isAnthropicCompatible}
           syncedModels={syncedModels}
@@ -1011,54 +1076,71 @@ export default function ProviderDetailPage() {
         />
       );
     }
-    // Added models only: built-ins + Kilo free + aliases. Sync-discovered
-    // models that have NOT been added live exclusively in the Discovered
-    // section of the sync panel (stable identity: storageAlias + upstream id).
-    // Previously they were merged here too, so added models rendered twice.
-    // Filter models to only those matching this provider's service kinds
+
     const providerServiceKinds = AI_PROVIDERS[providerId]?.serviceKinds || ["llm"];
     const isLlmProvider = providerServiceKinds.includes("llm");
     const allModels = [
       ...models,
       ...kiloFreeModels.filter((fm) => !models.some((m) => m.id === fm.id)),
     ].filter((m) => {
-      // Models without type are LLM
       const modelType = m.type || "llm";
-      // If provider supports LLM, show LLM models (no type or type=llm)
       if (isLlmProvider && (!m.type || m.type === "llm")) return true;
-      // Show model if its type matches any of the provider's service kinds
       return providerServiceKinds.includes(modelType);
     });
     const disabledSet = new Set(disabledModelIds);
     const displayModels = allModels.filter((m) => !disabledSet.has(m.id));
     const disabledDisplayModels = allModels.filter((m) => disabledSet.has(m.id));
-    // Custom models added by user (stored as aliases: modelId → providerAlias/modelId)
-    const customModels = Object.entries(modelAliases)
-      .filter(([alias, fullModel]) => {
-        const prefix = `${providerStorageAlias}/`;
-        if (!fullModel.startsWith(prefix)) return false;
-        const modelId = fullModel.slice(prefix.length);
-        // Skip anything already shown as a built-in/discovered chip, otherwise
-        // a synced model that also has an alias entry would render twice.
-        if (allModels.some((m) => m.id === modelId)) return false;
-        // For passthroughModels, include all aliases (model IDs may contain slashes like "anthropic/claude-3")
-        if (providerInfo.passthroughModels) return true;
-        return alias === modelId;
-      })
-      .map(([alias, fullModel]) => ({
-        id: fullModel.slice(`${providerStorageAlias}/`.length),
-        alias,
-        fullModel,
-      }));
 
-    // Group models by type for providers with image/video
-    const hasMultipleKinds = providerServiceKinds.length > 1 && !providerServiceKinds.every(k => k === 'llm');
-    const imageModels = displayModels.filter(m => m.type === 'image');
-    const videoModels = displayModels.filter(m => m.type === 'video');
-    const llmModels   = displayModels.filter(m => !m.type || m.type === 'llm');
+    const aliasByModelId = new Map();
+    for (const [alias, fullModel] of Object.entries(modelAliases)) {
+      const prefix = `${providerStorageAlias}/`;
+      if (typeof fullModel === "string" && fullModel.startsWith(prefix)) {
+        const id = fullModel.slice(prefix.length);
+        if (!aliasByModelId.has(id)) aliasByModelId.set(id, alias);
+      }
+    }
 
-    // Everything rendered as an enabled model chip below (built-in + custom),
-    // excluding disabled ones — this is what "Test all" must actually cover.
+    const customByKey = new Map();
+    for (const m of customModels) {
+      if (!m || m.providerAlias !== providerStorageAlias || !m.id) continue;
+      if (allModels.some((b) => b.id === m.id)) continue;
+      const key = `${m.id}::${m.type || "llm"}`;
+      customByKey.set(key, {
+        id: m.id,
+        name: m.name && m.name !== m.id ? m.name : undefined,
+        type: m.type || "llm",
+        alias: aliasByModelId.get(m.id) || null,
+        fromCustomStore: true,
+      });
+    }
+    for (const [alias, fullModel] of Object.entries(modelAliases)) {
+      const prefix = `${providerStorageAlias}/`;
+      if (typeof fullModel !== "string" || !fullModel.startsWith(prefix)) continue;
+      const modelId = fullModel.slice(prefix.length);
+      if (allModels.some((m) => m.id === modelId)) continue;
+      if (!providerInfo.passthroughModels && alias !== modelId) continue;
+      const alreadyCustom = [...customByKey.values()].some((c) => c.id === modelId);
+      if (!alreadyCustom) {
+        customByKey.set(`${modelId}::llm`, {
+          id: modelId,
+          type: "llm",
+          alias,
+          fromCustomStore: false,
+        });
+      }
+    }
+    const providerCustomModels = [...customByKey.values()];
+
+    const hasMultipleKinds =
+      (providerServiceKinds.length > 1 && !providerServiceKinds.every((k) => k === "llm"))
+      || displayModels.some((m) => m.type && m.type !== "llm");
+    const imageModels = displayModels.filter((m) => m.type === "image");
+    const videoModels = displayModels.filter((m) => m.type === "video");
+    const ttsModels = displayModels.filter((m) => m.type === "tts");
+    const sttModels = displayModels.filter((m) => m.type === "stt");
+    const embeddingModels = displayModels.filter((m) => m.type === "embedding");
+    const llmModels = displayModels.filter((m) => !m.type || m.type === "llm");
+
     const testableModels = [
       ...displayModels.map((m) => ({
         id: m.id,
@@ -1066,10 +1148,10 @@ export default function ProviderDetailPage() {
         kind: m.type || "llm",
         isFree: !!m.isFree,
       })),
-      ...customModels.map((m) => ({
+      ...providerCustomModels.map((m) => ({
         id: m.id,
         fullModel: `${providerStorageAlias}/${m.id}`,
-        kind: "llm",
+        kind: m.type || "llm",
         isFree: false,
       })),
     ];
@@ -1119,35 +1201,42 @@ export default function ProviderDetailPage() {
     );
 
     return (
-      <div className="flex flex-col gap-2">
-        {/* Custom models first */}
+      <div className="flex flex-col gap-3">
         {testableModels.length > 0 && (
+          <ModelBatchTest
+            models={testableModels}
+            disabled={connections.length === 0 && !isFreeNoAuth}
+            testResults={modelTestResults}
+            onResult={handleBatchResult}
+            scopeLocked
+          />
+        )}
+
+        {providerCustomModels.length > 0 && (
           <>
-            {hasMultipleKinds && customModels.length > 0 && <SectionHeader icon="star" label="Custom" count={customModels.length} />}
-            {/* Batch-test every model rendered below, not just the custom ones.
-                Previously this only received `customModels`, so a provider with
-                built-in or discovered models reported a count far below the
-                models actually shown and testable. */}
-            <ModelBatchTest
-              models={testableModels}
-              disabled={connections.length === 0 && !isFreeNoAuth}
-              testResults={modelTestResults}
-              onResult={handleBatchResult}
-              scopeLocked
-            />
-            <div className="flex flex-wrap gap-3">
-              {customModels.map((model) => (
+            {(hasMultipleKinds || displayModels.length > 0) && (
+              <SectionHeader icon="star" label="Custom Models" count={providerCustomModels.length} />
+            )}
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+              {providerCustomModels.map((model) => (
                 <ModelRow
-                  key={model.id}
-                  model={{ id: model.id }}
+                  key={`${model.id}-${model.type}`}
+                  model={{ id: model.id, name: model.name, type: model.type }}
                   fullModel={`${providerDisplayAlias}/${model.id}`}
                   alias={model.alias}
                   copied={copied}
                   onCopy={copy}
                   onSetAlias={() => {}}
-                  onDeleteAlias={() => handleDeleteAlias(model.alias)}
+                  onDeleteAlias={async () => {
+                    if (model.fromCustomStore) {
+                      await handleDeleteCustomModel(model.id, model.type);
+                    }
+                    if (model.alias) {
+                      await handleDeleteAlias(model.alias);
+                    }
+                  }}
                   testStatus={modelTestResults[model.id]}
-                  onTest={connections.length > 0 || isFreeNoAuth ? () => handleTestModel(model.id) : undefined}
+                  onTest={connections.length > 0 || isFreeNoAuth ? () => handleTestModel(model.id, model.type || "llm") : undefined}
                   isTesting={testingModelIds.includes(model.id) || batchTestingIds.includes(model.id)}
                   isCustom
                   isFree={false}
@@ -1161,7 +1250,7 @@ export default function ProviderDetailPage() {
         {hasMultipleKinds && imageModels.length > 0 && (
           <>
             <SectionHeader icon="brush" label="Image Generation" count={imageModels.length} />
-            <div className="flex flex-wrap gap-3">
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
               {renderModelChips(imageModels)}
             </div>
           </>
@@ -1171,20 +1260,55 @@ export default function ProviderDetailPage() {
         {hasMultipleKinds && videoModels.length > 0 && (
           <>
             <SectionHeader icon="movie" label="Video Generation" count={videoModels.length} />
-            <div className="flex flex-wrap gap-3">
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
               {renderModelChips(videoModels)}
+            </div>
+          </>
+        )}
+
+        {/* Speech (TTS) models */}
+        {hasMultipleKinds && ttsModels.length > 0 && (
+          <>
+            <SectionHeader icon="record_voice_over" label="Speech (TTS)" count={ttsModels.length} />
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+              {renderModelChips(ttsModels)}
+            </div>
+          </>
+        )}
+
+        {/* Speech-to-Text (STT) models */}
+        {hasMultipleKinds && sttModels.length > 0 && (
+          <>
+            <SectionHeader icon="mic" label="Speech-to-Text" count={sttModels.length} />
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+              {renderModelChips(sttModels)}
+            </div>
+          </>
+        )}
+
+        {/* Embedding models */}
+        {hasMultipleKinds && embeddingModels.length > 0 && (
+          <>
+            <SectionHeader icon="hub" label="Embeddings" count={embeddingModels.length} />
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+              {renderModelChips(embeddingModels)}
             </div>
           </>
         )}
 
         {/* LLM models (or all models if no grouping needed) */}
         {(!hasMultipleKinds ? displayModels : llmModels).length > 0 && (
-          <div className="flex flex-wrap gap-3">
-            {!hasMultipleKinds
-              ? renderModelChips(displayModels)
-              : renderModelChips(llmModels)
-            }
-          </div>
+          <>
+            {hasMultipleKinds && (imageModels.length > 0 || videoModels.length > 0 || ttsModels.length > 0 || sttModels.length > 0 || embeddingModels.length > 0) && (
+              <SectionHeader icon="smart_toy" label="Chat / LLM" count={llmModels.length} />
+            )}
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+              {!hasMultipleKinds
+                ? renderModelChips(displayModels)
+                : renderModelChips(llmModels)
+              }
+            </div>
+          </>
         )}
 
         {/* Add model button */}
@@ -1836,6 +1960,20 @@ export default function ProviderDetailPage() {
         {!!modelsTestError && (
           <p className="text-xs text-red-500 mb-3 break-words">{modelsTestError}</p>
         )}
+        {actionNotice && (
+          <div className={`mb-3 flex items-center justify-between gap-2 rounded-lg border px-3 py-2 text-xs ${
+            actionNotice.type === "error"
+              ? "border-red-500/30 bg-red-500/10 text-red-500"
+              : actionNotice.type === "success"
+              ? "border-green-500/30 bg-green-500/10 text-green-500"
+              : "border-blue-500/30 bg-blue-500/10 text-blue-400"
+          }`}>
+            <span>{actionNotice.text}</span>
+            <button type="button" onClick={() => setActionNotice(null)} className="opacity-70 hover:opacity-100">
+              <span className="material-symbols-outlined text-sm">close</span>
+            </button>
+          </div>
+        )}
         <ModelSyncPanel
           providerId={providerId}
           providerStorageAlias={providerStorageAlias}
@@ -1850,7 +1988,7 @@ export default function ProviderDetailPage() {
           onTestResult={(modelId, status) =>
             setModelTestResults((prev) => (prev[modelId] === status ? prev : { ...prev, [modelId]: status }))
           }
-          onCatalogChanged={() => { fetchAliases(); fetchSyncedModels(providerStorageAlias); fetchDisabledModels(); }}
+          onCatalogChanged={() => { fetchAliases(); fetchCustomModels(); fetchSyncedModels(providerStorageAlias); fetchDisabledModels(); }}
         />
         {renderModelsSection()}
 
@@ -1953,18 +2091,36 @@ export default function ProviderDetailPage() {
         />
       )}
       {!isCompatible && (
-              <AddCustomModelModal
+        <AddCustomModelModal
           isOpen={showAddCustomModel}
           providerAlias={providerStorageAlias}
           providerDisplayAlias={providerDisplayAlias}
           allowedKinds={AI_PROVIDERS[providerId]?.serviceKinds || ["llm"]}
-          onSave={async (modelId, modelKind) => {
-            // Store as alias with kind-aware metadata
-            // For passthrough providers (OpenRouter), use last segment as alias
-            const alias = providerInfo?.passthroughModels
+          onSave={async (modelId, modelKind, modelName) => {
+            await handleAddCustomModel(modelId, modelKind, modelName);
+            const fullModel = `${providerStorageAlias}/${modelId}`;
+            const baseAlias = providerInfo?.passthroughModels
               ? modelId.split("/").pop()
               : modelId;
-            await handleSetAlias(modelId, alias, providerStorageAlias);
+            if (!Object.values(modelAliases).includes(fullModel)) {
+              const candidateAlias = !modelAliases[baseAlias]
+                ? baseAlias
+                : !modelAliases[`${providerDisplayAlias}-${baseAlias}`]
+                  ? `${providerDisplayAlias}-${baseAlias}`
+                  : null;
+              if (candidateAlias) {
+                await fetch("/api/models/alias", {
+                  method: "PUT",
+                  headers: { "Content-Type": "application/json" },
+                  body: JSON.stringify({ model: fullModel, alias: candidateAlias }),
+                }).then((r) => {
+                  if (r.ok) {
+                    invalidateCache("/api/models/alias");
+                    return fetchAliases();
+                  }
+                }).catch(() => {});
+              }
+            }
             setShowAddCustomModel(false);
           }}
           onClose={() => setShowAddCustomModel(false)}

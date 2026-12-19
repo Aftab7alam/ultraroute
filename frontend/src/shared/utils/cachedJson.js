@@ -27,7 +27,11 @@ export async function cachedJson(url, { ttl, force = false } = {}) {
     const pending = inflight.get(url);
     if (pending) return pending;
   }
-  const p = fetch(url, { cache: "no-store" })
+  const token = typeof window !== "undefined" ? localStorage.getItem("9r_session_token") : null;
+  const p = fetch(url, {
+    cache: "no-store",
+    ...(token ? { headers: { "x-9r-session": token } } : {}),
+  })
     .then(async (res) => {
       const data = await res.json().catch(() => ({}));
       return { ok: res.ok, status: res.status, data };

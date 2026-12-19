@@ -20,6 +20,7 @@ const navItems = [
   { href: "/dashboard/endpoint", label: "Endpoint", icon: "api" },
   { href: "/dashboard/providers", label: "Providers", icon: "dns" },
   { href: "/dashboard/models", label: "Models", icon: "memory" },
+  { href: "/dashboard/model-tester", label: "Model Tester", icon: "biotech" },
   { href: "/dashboard/playground", label: "Playground", icon: "science" },
   // { href: "/dashboard/basic-chat", label: "Basic Chat", icon: "chat" }, // Hidden
   { href: "/dashboard/combos", label: "Combos", icon: "layers" },

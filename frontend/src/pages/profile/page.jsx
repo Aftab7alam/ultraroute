@@ -707,6 +707,7 @@ export default function ProfilePage() {
       const res = await fetch("/api/auth/logout", { method: "POST" });
       if (res.ok) {
         localStorage.removeItem("9r_authed");
+        localStorage.removeItem("9r_session_token");
         navigate("/login");
         navigate(0);
       }

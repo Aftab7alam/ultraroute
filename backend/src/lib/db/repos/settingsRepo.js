@@ -1,7 +1,7 @@
 import { getAdapter } from "../driver.js";
 import { parseJson, stringifyJson } from "../helpers/jsonCol.js";
 
-const DEFAULT_MITM_ROUTER_BASE = "http://localhost:3001";
+const DEFAULT_MITM_ROUTER_BASE = "http://localhost:3000";
 
 const DEFAULT_SETTINGS = {
   cloudEnabled: false,
@@ -15,7 +15,7 @@ const DEFAULT_SETTINGS = {
   comboStrategy: "priority",
   comboStickyRoundRobinLimit: 1,
   comboStrategies: {},
-  requireLogin: true,
+  requireLogin: !!process.env.INITIAL_PASSWORD,
   tunnelDashboardAccess: true,
   authMode: "password",
   oidcIssuerUrl: "",

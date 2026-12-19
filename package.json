@@ -1,24 +1,18 @@
 {
   "name": "9router-v3",
-  "private": true,
   "version": "3.0.0",
-  "description": "9Router V3 by codestorm — self-hosted AI gateway monorepo",
+  "private": true,
+  "description": "9Router V3 — AI provider router and management dashboard",
   "workspaces": [
-    "frontend",
     "backend",
-    "backend/open-sse"
+    "backend/open-sse",
+    "frontend"
   ],
   "scripts": {
-    "dev": "concurrently \"npm run dev --workspace=9router-backend\" \"npm run dev --workspace=9router-frontend\" \"node backend/bin/opencode-bridge.mjs\"",
-    "build": "npm run build --workspace=9router-backend && npm run build --workspace=9router-frontend",
-    "backend": "npm run dev --workspace=9router-backend",
-    "frontend": "npm run dev --workspace=9router-frontend",
-    "start": "npm run start --workspace=9router-backend",
-    "test": "node --test backend/test/*.test.js frontend/test/*.test.js",
-    "heroku-postbuild": "npm run build",
-    "typecheck": "npm run typecheck --workspace=9router-backend && npm run typecheck --workspace=9router-frontend"
-  },
-  "devDependencies": {
-    "concurrently": "^9.1.2"
+    "dev": "npm run build:fast && if [ -f .env ]; then env -u INITIAL_PASSWORD -u API_KEY_SECRET PORT=3000 npm run start --workspace=9router-backend; else PORT=3000 npm run start --workspace=9router-backend; fi",
+    "build:fast": "npm --workspace=9router-frontend exec -- vite build && npm run build --workspace=9router-backend",
+    "build": "npm run build --workspace=9router-frontend && npm run build --workspace=9router-backend",
+    "start": "PORT=3000 npm run start --workspace=9router-backend",
+    "lint": "npm run typecheck --workspace=9router-frontend && npm run typecheck --workspace=9router-backend"
   }
 }

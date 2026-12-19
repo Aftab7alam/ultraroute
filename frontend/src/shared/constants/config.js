@@ -29,7 +29,7 @@ export const UPDATER_CONFIG = {
   waitForExitMinMs: 5000,
   waitForExitMaxMs: 20000,
   waitForExitCheckMs: 500,
-  appPort: 3001, // fallback; use getServerPort() for actual runtime port
+  appPort: 3000, // fallback; use getServerPort() for actual runtime port
 };
 
 /**

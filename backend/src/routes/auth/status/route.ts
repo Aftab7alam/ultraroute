@@ -1,13 +1,12 @@
 
 import { getSettings } from "../../../lib/localDb.js";
 import { isOidcConfigured } from "../../../lib/auth/oidc.js";
-import { getDashboardAuthSession } from "../../../lib/auth/dashboardSession.js";
+import { extractDashboardToken, getDashboardAuthSession } from "../../../lib/auth/dashboardSession.js";
 
 export async function GET(req, res) {
   try {
     const settings = await getSettings();
-    const cookieStore = { get: (k) => ({ value: (req).cookies?.[k] }) };
-    const session = await getDashboardAuthSession(cookieStore.get("9r_session")?.value);
+    const session = await getDashboardAuthSession(extractDashboardToken(req));
     const requireLogin = settings.requireLogin !== false;
     const authMode = settings.authMode || "password";
     const oidcName = String(session?.oidcName || "").trim();

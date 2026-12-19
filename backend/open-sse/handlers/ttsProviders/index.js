@@ -8,6 +8,7 @@ import openrouter from "./openrouter.js";
 import gemini, { fetchGeminiVoices } from "./gemini.js";
 import { FORMAT_HANDLERS } from "./genericFormats.js";
 import { parseModelVoice } from "./_base.js";
+import { buildCompatibleSpeechUrl } from "../../../src/lib/net/compatibleUrl.js";
 
 // Special providers with custom synthesize() logic
 const SPECIAL_ADAPTERS = {
@@ -20,8 +21,62 @@ const SPECIAL_ADAPTERS = {
   gemini,
 };
 
+const compatTtsAdapter = {
+  async synthesize(text, model, credentials, _responseFormat = "mp3", extra = {}) {
+    const apiKey = credentials?.apiKey || credentials?.accessToken;
+    const rawBaseUrl = credentials?.providerSpecificData?.baseUrl || credentials?.baseUrl || "https://api.openai.com/v1";
+    const url = buildCompatibleSpeechUrl(rawBaseUrl);
+    if (!url) throw new Error("Invalid base URL for compatible TTS provider");
+
+    const headers = { "Content-Type": "application/json" };
+    if (apiKey) headers["Authorization"] = `Bearer ${apiKey}`;
+
+    const raw = String(model || "").trim();
+    const parts = raw.split("/").filter(Boolean);
+    const modelId = raw || "tts-1";
+    const voice = extra?.voice || (parts.length === 2 ? parts[1] : "alloy");
+
+    const res = await fetch(url, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        model: modelId,
+        voice,
+        input: text,
+        ...(extra?.language ? { language: extra.language } : {}),
+      }),
+    });
+
+    if (!res.ok) {
+      const errTxt = await res.text().catch(() => "");
+      let msg = errTxt || `TTS failed (${res.status})`;
+      try {
+        const j = JSON.parse(errTxt);
+        msg = j?.error?.message || j?.error || j?.message || msg;
+      } catch {}
+      throw new Error(typeof msg === "string" ? msg : JSON.stringify(msg));
+    }
+
+    const ct = (res.headers.get("content-type") || "").toLowerCase();
+    if (ct.includes("application/json")) {
+      const j = await res.json();
+      if (j?.audio) return { base64: j.audio, format: j.format || "mp3" };
+      if (j?.b64_json) return { base64: j.b64_json, format: j.format || "mp3" };
+      throw new Error(j?.error?.message || "Unexpected JSON response from TTS provider");
+    }
+
+    const buf = await res.arrayBuffer();
+    const format = ct.includes("wav") ? "wav" : ct.includes("opus") ? "opus" : "mp3";
+    return { base64: Buffer.from(buf).toString("base64"), format };
+  },
+};
+
 export function getTtsAdapter(provider) {
-  return SPECIAL_ADAPTERS[provider] || null;
+  if (SPECIAL_ADAPTERS[provider]) return SPECIAL_ADAPTERS[provider];
+  if (provider?.startsWith?.("openai-compatible-") || provider?.startsWith?.("anthropic-compatible-")) {
+    return compatTtsAdapter;
+  }
+  return null;
 }
 
 // Generic config-driven dispatcher (uses ttsConfig.format)

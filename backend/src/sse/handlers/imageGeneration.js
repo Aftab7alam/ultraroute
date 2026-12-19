@@ -33,7 +33,11 @@ export async function handleImageGeneration(request) {
   }
 
   const url = new URL(request.url);
-  const preferredConnectionId = request.headers?.["x-connection-id"] ?? request.headers?.get?.("x-connection-id") ?? null;
+  const preferredConnectionId =
+    request.headers?.["x-connection-id"] ??
+    request.headers?.get?.("x-connection-id") ??
+    request.headers?.get?.("x-9r-preferred-connection") ??
+    null;
   const wantsStream = (request.headers?.["accept"] ?? request.headers?.get?.("accept") ?? "").includes("text/event-stream");
   const binaryOutput = url.searchParams.get("response_format") === "binary";
   const modelStr = body.model;

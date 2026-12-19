@@ -1,5 +1,5 @@
 import { BrowserRouter, Routes, Route, Navigate } from "react-router-dom";
-import { Suspense, lazy } from "react";
+import { Suspense, lazy, useEffect, useState } from "react";
 import { DashboardLayout } from "@/shared/components/layouts";
 
 // Lazy-loaded pages (code splitting — loads each page only when needed)
@@ -9,6 +9,7 @@ const Callback        = lazy(() => import("./pages/callback/page"));
 const Dashboard       = lazy(() => import("./pages/page"));
 const Providers       = lazy(() => import("./pages/providers/page"));
 const Playground      = lazy(() => import("./pages/playground/page"));
+const ModelTester     = lazy(() => import("./pages/model-tester/page"));
 const Models          = lazy(() => import("./pages/models/page"));
 const ProviderDetail  = lazy(() => import("./pages/providers/[id]/page"));
 const ProviderHealth  = lazy(() => import("./pages/providers/health/page"));
@@ -35,12 +36,44 @@ const MediaProviderComboDetail = lazy(() => import("./pages/media-providers/comb
 const WeavyPool          = lazy(() => import("./pages/providers/weavy/pool/page"));
 const AmmailTutorial     = lazy(() => import("./pages/automation/ammail-tutorial/page"));
 
-// Auth guard — check if dashboard session cookie is present
+// Auth guard — confirm dashboard session with backend
 function RequireAuth({ children }: { children: React.ReactNode }) {
-  // Simple check — backend /api/auth/status will confirm
-  const hasSession = document.cookie.includes("9r_session") ||
-                     localStorage.getItem("9r_authed") === "1";
-  if (!hasSession) return <Navigate to="/login" replace />;
+  const hasLocalFlag =
+    document.cookie.includes("9r_session") ||
+    localStorage.getItem("9r_authed") === "1";
+  const [status, setStatus] = useState<"checking" | "authed" | "unauthed">(
+    hasLocalFlag ? "checking" : "unauthed"
+  );
+
+  useEffect(() => {
+    if (!hasLocalFlag) return;
+    let cancelled = false;
+    const token = localStorage.getItem("9r_session_token");
+    fetch("/api/auth/status", {
+      cache: "no-store",
+      ...(token ? { headers: { "x-9r-session": token } } : {}),
+    })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (cancelled) return;
+        if (data && (data.requireLogin === false || data.isLoggedIn)) {
+          setStatus("authed");
+        } else {
+          localStorage.removeItem("9r_authed");
+          localStorage.removeItem("9r_session_token");
+          setStatus("unauthed");
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setStatus("authed");
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [hasLocalFlag]);
+
+  if (status === "unauthed") return <Navigate to="/login" replace />;
+  if (status === "checking") return <LoadingFallback />;
   return <>{children}</>;
 }
 
@@ -74,6 +107,7 @@ export default function App() {
             <Route index element={<Dashboard />} />
             <Route path="providers"       element={<Providers />} />
             <Route path="playground"      element={<Playground />} />
+            <Route path="model-tester"    element={<ModelTester />} />
             <Route path="models"          element={<Models />} />
             <Route path="providers/new"   element={<ProvidersNew />} />
             <Route path="providers/health" element={<ProviderHealth />} />

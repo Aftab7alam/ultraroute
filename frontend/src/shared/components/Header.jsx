@@ -213,6 +213,7 @@ export default function Header({ onMenuClick, showMenuButton = true }) {
       const res = await fetch("/api/auth/logout", { method: "POST" });
       if (res.ok) {
         localStorage.removeItem("9r_authed");
+        localStorage.removeItem("9r_session_token");
         clearAllCache();
         navigate("/login?force=true");
         navigate(0);

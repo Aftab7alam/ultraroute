@@ -53,17 +53,33 @@ export async function getDashboardAuthSession(token) {
   }
 }
 
+export function extractDashboardToken(request) {
+  const cookieToken = request?.cookies?.["9r_session"];
+  if (cookieToken) return cookieToken;
+  const headerToken =
+    request?.headers?.["x-9r-session"] ??
+    request?.headers?.get?.("x-9r-session");
+  return typeof headerToken === "string" ? headerToken.trim() : "";
+}
+
 export async function setDashboardAuthCookie(res, request, claims = {}) {
   const token = await createDashboardAuthToken(claims);
+  const secure = shouldUseSecureCookie(request);
   res.cookie("9r_session", token, {
     httpOnly: true,
-    secure: shouldUseSecureCookie(request),
-    sameSite: "lax",
+    secure,
+    sameSite: secure ? "none" : "lax",
     path: "/",
     maxAge: 24 * 60 * 60 * 1000 // 24 hours
   });
+  return token;
 }
 
-export function clearDashboardAuthCookie(res) {
-  res.clearCookie("9r_session");
+export function clearDashboardAuthCookie(res, request) {
+  const secure = shouldUseSecureCookie(request);
+  res.clearCookie("9r_session", {
+    path: "/",
+    secure,
+    sameSite: secure ? "none" : "lax",
+  });
 }

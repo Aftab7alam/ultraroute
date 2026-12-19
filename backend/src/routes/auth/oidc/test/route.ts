@@ -1,13 +1,13 @@
 
 import { getSettings } from "../../../../lib/localDb.js";
 import { fetchOidcDiscovery, getPublicOrigin, probeOidcClientSecret } from "../../../../lib/auth/oidc.js";
-import { verifyDashboardAuthToken } from "../../../../lib/auth/dashboardSession.js";
+import { extractDashboardToken, verifyDashboardAuthToken } from "../../../../lib/auth/dashboardSession.js";
 
 async function canAccessTestRoute(req) {
   const settings = await getSettings();
   if (settings.requireLogin === false) return true;
 
-  const token = req.cookies?.["9r_session"];
+  const token = extractDashboardToken(req);
   return await verifyDashboardAuthToken(token);
 }
 

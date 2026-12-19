@@ -79,7 +79,7 @@ export default defineConfig(() => {
             zustand: ["zustand"],
             charts: ["recharts"],
             flow: ["@xyflow/react"],
-            editor: ["@monaco-editor/react", "monaco-editor"],
+            editor: ["@monaco-editor/react"],
             markdown: ["marked"],
             dnd: [
               "@dnd-kit/core",

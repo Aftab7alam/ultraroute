@@ -1,8 +1,9 @@
 import fs from "node:fs";
 import path from "node:path";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
-const distDir = path.resolve(process.cwd(), "dist");
+const loaderDir = path.dirname(fileURLToPath(import.meta.url));
+const distDir = path.resolve(loaderDir, "..", "dist");
 
 export async function resolve(specifier, context, nextResolve) {
   if (!specifier.startsWith("@/")) {

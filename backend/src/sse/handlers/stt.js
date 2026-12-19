@@ -18,6 +18,12 @@ const CREDENTIALED_PROVIDERS = new Set(
     .map(([id]) => id)
 );
 
+function isCredentialedProvider(provider) {
+  return CREDENTIALED_PROVIDERS.has(provider)
+    || provider?.startsWith?.("openai-compatible-")
+    || provider?.startsWith?.("anthropic-compatible-");
+}
+
 export async function handleStt(request) {
   let formData;
   try {
@@ -27,6 +33,10 @@ export async function handleStt(request) {
   }
 
   const modelStr = formData.get("model");
+  const preferredConnectionId =
+    request.headers?.get?.("x-connection-id") ??
+    request.headers?.get?.("x-9r-preferred-connection") ??
+    null;
   log.request("POST", `/v1/audio/transcriptions | ${modelStr}`);
 
   const settings = await getSettings();
@@ -45,7 +55,7 @@ export async function handleStt(request) {
   log.info("ROUTING", `Provider: ${provider}, Model: ${model}`);
 
   // noAuth providers
-  if (!CREDENTIALED_PROVIDERS.has(provider)) {
+  if (!isCredentialedProvider(provider)) {
     const result = await handleSttCore({ provider, model, formData });
     if (result.success) return result.response;
     return errorResponse(result.status || HTTP_STATUS.BAD_GATEWAY, result.error || "STT failed");
@@ -57,7 +67,7 @@ export async function handleStt(request) {
   let lastStatus = null;
 
   while (true) {
-    const credentials = await getProviderCredentials(provider, excludeConnectionIds, model);
+    const credentials = await getProviderCredentials(provider, excludeConnectionIds, model, { preferredConnectionId });
 
     if (!credentials || credentials.allRateLimited) {
       if (credentials?.allRateLimited) {

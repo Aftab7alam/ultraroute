@@ -69,6 +69,8 @@ export async function handleVideoGenerationCore({
         const urls = result?.urls || [];
         const responseBody = {
           created,
+          ...(result?.genId ? { id: result.genId } : {}),
+          ...(result?.status ? { status: result.status } : {}),
           data: urls.map((url) => ({ url })),
           model,
           provider,

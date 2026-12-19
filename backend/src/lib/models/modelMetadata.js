@@ -35,10 +35,65 @@ export const METADATA_FIELDS = Object.freeze([
 
 export const CAPABILITY_NAMES = Object.freeze(["tools", "vision", "jsonSchema", "reasoning", "streaming"]);
 
-const CACHE_TTL_MS = 5000;
+const CACHE_TTL_MS = 30000;
 
 const store = makeKv("modelMetadata");
 const cache = new Map(); // key -> { record, at }
+let allCache = null; // { records, at }
+
+async function loadAllMetadataCached() {
+  const now = Date.now();
+  if (allCache && now - allCache.at < CACHE_TTL_MS) {
+    return allCache.records;
+  }
+  let all = {};
+  try {
+    all = await store.getAll();
+  } catch {
+    all = {};
+  }
+  allCache = { records: all, at: now };
+  for (const [key, record] of Object.entries(all)) {
+    if (record) cache.set(key, { record, at: now });
+  }
+  return all;
+}
+
+export async function getAllCapabilitiesSummary() {
+  const all = await loadAllMetadataCached();
+  const out = {};
+  for (const [id, record] of Object.entries(all)) {
+    const source = record?.capabilities;
+    if (!source || typeof source !== "object") continue;
+    let view = null;
+    for (const name of CAPABILITY_NAMES) {
+      const entry = source[name];
+      if (entry && typeof entry.supported === "boolean") {
+        if (!view) view = {};
+        view[name] = {
+          supported: entry.supported,
+          source: entry.source || null,
+          fetchedAt: entry.fetchedAt || null,
+          note: entry.note || null,
+        };
+      }
+    }
+    if (view) out[id] = view;
+  }
+  return out;
+}
+
+export function getCachedProbeKindSources(fullModel, kind) {
+  const key = normalizeFullModel(fullModel);
+  if (!key) return null;
+  const cached = cache.get(key) || (allCache?.records?.[key] ? { record: allCache.records[key], at: allCache.at } : null);
+  if (!cached || Date.now() - cached.at >= CACHE_TTL_MS) return null;
+  const rec = cached.record;
+  if (rec?.kind?.source === "probe" && rec?.kind?.value === kind) {
+    return getMetadataSources(rec);
+  }
+  return null;
+}
 
 function sourceRank(source) {
   return METADATA_SOURCES[source]?.rank ?? 0;
@@ -158,12 +213,7 @@ export async function bulkGetMetadata(fullModels = []) {
     else missing.push(key);
   }
   if (missing.length > 0) {
-    let all = {};
-    try {
-      all = await store.getAll();
-    } catch {
-      all = {};
-    }
+    const all = await loadAllMetadataCached();
     for (const key of missing) {
       const record = all[key] || null;
       if (record) {
@@ -203,6 +253,7 @@ export async function upsertModelMetadata(fullModel, patch, source, options = {}
   merged.modelId = split.modelId;
   await store.set(key, merged);
   cache.set(key, { record: merged, at: Date.now() });
+  if (allCache?.records) allCache.records[key] = merged;
   return clone(merged);
 }
 
@@ -231,4 +282,5 @@ export function metadataValue(record, field) {
 
 export function clearMetadataCache() {
   cache.clear();
+  allCache = null;
 }

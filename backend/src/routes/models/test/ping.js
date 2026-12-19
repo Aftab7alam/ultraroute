@@ -10,7 +10,7 @@ import {
   PROBE_PIN_HEADER,
   resolveProbeTimeoutMs,
 } from "../../../lib/models/kindProbes.js";
-import { getMetadataSources, upsertModelMetadata } from "../../../lib/models/modelMetadata.js";
+import { getCachedProbeKindSources, getMetadataSources, upsertModelMetadata } from "../../../lib/models/modelMetadata.js";
 import { normalizeModelKind } from "../../../lib/models/modelKind.js";
 
 const CLI_TOKEN_SALT = "9r-cli-auth";
@@ -22,6 +22,8 @@ const CLI_TOKEN_SALT = "9r-cli-auth";
  */
 async function recordProbeEvidence(model, normalizedKind) {
   const kind = normalizeModelKind(normalizedKind) || "chat";
+  const cachedSources = getCachedProbeKindSources(model, kind);
+  if (cachedSources) return cachedSources;
   try {
     const record = await upsertModelMetadata(model, { kind }, "probe");
     return getMetadataSources(record);
@@ -56,10 +58,75 @@ function isSizeMismatch(status, error) {
   return /size|dimension|aspect|resolution/i.test(String(error || ""));
 }
 
+function isChatParamMismatch(normalizedKind, status, error) {
+  if (normalizedKind !== "llm" && normalizedKind !== "imagetotext") return false;
+  if (status !== 400 && status !== 422) return false;
+  return /temperature|max_tokens|max_completion_tokens/i.test(String(error || ""));
+}
+
 function joinNotes(...notes) {
   const parts = notes.filter((note) => typeof note === "string" && note.trim());
   if (parts.length === 0) return null;
   return parts.join(" · ").slice(0, 160);
+}
+
+function buildProbePreview(normalizedKind, parsed, rawText, resHeaders, bytes) {
+  if (normalizedKind === "llm" || normalizedKind === "imagetotext") {
+    const msg = parsed?.choices?.[0]?.message || {};
+    return {
+      kind: normalizedKind,
+      text: typeof msg.content === "string" ? msg.content.slice(0, 500) : "",
+      reasoning: typeof msg.reasoning_content === "string" ? msg.reasoning_content.slice(0, 300) : undefined,
+    };
+  }
+  if (normalizedKind === "image") {
+    const first = Array.isArray(parsed?.data) ? parsed.data[0] : null;
+    return {
+      kind: "image",
+      url: first?.url || null,
+      b64_json: first?.b64_json || null,
+    };
+  }
+  if (normalizedKind === "video") {
+    const first = Array.isArray(parsed?.data) ? parsed.data[0] : null;
+    return {
+      kind: "video",
+      id: parsed?.id || parsed?.jobId || parsed?.job_id || parsed?.taskId || parsed?.task_id || null,
+      status: parsed?.status || null,
+      url: first?.url || parsed?.url || parsed?.video_url || parsed?.videoUrl || null,
+    };
+  }
+  if (normalizedKind === "tts") {
+    const ct = resHeaders?.get?.("content-type") || "audio/mpeg";
+    return {
+      kind: "tts",
+      bytes,
+      format: ct.includes("json") ? "json" : ct,
+      audioUrl: parsed?.audio_url || parsed?.url || null,
+    };
+  }
+  if (normalizedKind === "stt") {
+    return {
+      kind: "stt",
+      text: parsed?.text ?? (typeof rawText === "string" ? rawText.slice(0, 500) : ""),
+    };
+  }
+  if (normalizedKind === "embedding") {
+    const vec = parsed?.data?.[0]?.embedding || [];
+    return {
+      kind: "embedding",
+      dimensions: Array.isArray(vec) ? vec.length : 0,
+      sample: Array.isArray(vec) ? vec.slice(0, 6) : [],
+    };
+  }
+  if (normalizedKind === "search") {
+    return {
+      kind: "search",
+      resultsCount: Array.isArray(parsed?.results) ? parsed.results.length : 0,
+      answer: typeof parsed?.answer === "string" ? parsed.answer.slice(0, 400) : null,
+    };
+  }
+  return null;
 }
 
 /**
@@ -71,7 +138,7 @@ function joinNotes(...notes) {
  *
  * Never throws: every failure is returned as `{ ok:false, error, status }`.
  */
-export async function pingModelByKind(model, kind, baseUrl = `http://127.0.0.1:${process.env.PORT || 3001}`, timeoutMs, attempt = 0, options = {}) {
+export async function pingModelByKind(model, kind, baseUrl = `http://127.0.0.1:${process.env.PORT || 3000}`, timeoutMs, attempt = 0, options = {}) {
   const start = Date.now();
   const normalizedKind = normalizeProbeKind(kind);
   const probe = getKindProbe(normalizedKind);
@@ -173,14 +240,16 @@ export async function pingModelByKind(model, kind, baseUrl = `http://127.0.0.1:$
           verdictNote: request.verdictNote ?? null,
           ...attribution,
         };
-        // Image size problems are a probe-shape mismatch, not a model
-        // failure: try a conservative size, then no size at all.
-        if (variant + 1 < variants && isSizeMismatch(res.status, error)) continue;
+        // Image size or chat parameter rejections are a probe-shape mismatch, not a model failure.
+        if (variant + 1 < variants && (isSizeMismatch(res.status, error) || isChatParamMismatch(normalizedKind, res.status, error))) continue;
         return lastFailure;
       }
 
       const verdict = probe.validate({ ok: true, status: res.status, parsed, rawText, bytes }) || {};
       const metadataSources = verdict.ok ? await recordProbeEvidence(model, normalizedKind) : null;
+      const preview = verdict.ok && options.includePreview
+        ? buildProbePreview(normalizedKind, parsed, rawText, res.headers, bytes)
+        : undefined;
       return {
         ok: !!verdict.ok,
         latencyMs,
@@ -191,6 +260,7 @@ export async function pingModelByKind(model, kind, baseUrl = `http://127.0.0.1:$
         requestVariant: variant,
         verdictNote: joinNotes(request.verdictNote, verdict.verdictNote),
         metadataSources,
+        ...(preview ? { preview } : {}),
         ...attribution,
       };
     } catch (error) {

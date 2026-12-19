@@ -45,6 +45,7 @@ export default function LoginPage() {
           if (data.requireLogin === false && !isForced) {
             // Fix: set this to preventRequireAuth redirection loop
             localStorage.setItem("9r_authed", "1");
+            localStorage.removeItem("9r_session_token");
             navigate("/dashboard");
             navigate(0);
             return;
@@ -80,7 +81,11 @@ export default function LoginPage() {
       });
 
       if (res.ok) {
+        const data = await res.json().catch(() => ({}));
         localStorage.setItem("9r_authed", "1");
+        if (data?.token) {
+          localStorage.setItem("9r_session_token", data.token);
+        }
         navigate("/dashboard");
         navigate(0);
       } else {

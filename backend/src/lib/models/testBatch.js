@@ -16,7 +16,7 @@ export const JOB_TTL_MS = 30 * 60 * 1000;
 // Per-model transitions are coalesced into one SSE event per window; control
 // actions and completion always flush immediately.
 const UPDATE_INTERVAL_MS = 120;
-const RECENT_RESULTS_LIMIT = 10;
+const RECENT_RESULTS_LIMIT = 50;
 
 const SECRET_PATTERNS = [
   /sk-[A-Za-z0-9-_]{8,}/g,
@@ -45,9 +45,9 @@ export const NEVER_DISABLE_CODES = Object.freeze(new Set([
 ]));
 
 // Codes whose failure is caused by the provider connection rather than the
-// model itself. After one of these the provider is treated as dead for the
-// rest of the run and its remaining models are skipped without a network call.
-const DEAD_PROVIDER_CODES = new Set(["auth", "billing"]);
+// model itself. Only account-level auth failure drains a provider; billing on a
+// paid model must NOT skip free models on the same provider (e.g. OpenRouter).
+const DEAD_PROVIDER_CODES = new Set(["auth"]);
 
 const PARAMETER_WORDS = /(size|voice|duration|prompt|input|unsupported parameter|invalid parameter|required field|response_format|max_tokens|temperature|aspect|dimension)/i;
 
@@ -72,28 +72,31 @@ export function classifyTestError({ status, error }) {
     return "network";
   }
 
-  // 3. authentication (non-retriable; never disables a model)
-  if (status === 401 || status === 403
-    || msg.includes("unauthorized") || msg.includes("authorized")
-    || msg.includes("invalid api key") || msg.includes("authentication")
-    || msg.includes("forbidden") || msg.includes("401") || msg.includes("403")) {
-    return "auth";
-  }
-
-  // 4. billing / plan / free-tier quota (non-retriable, not a model failure)
-  if (msg.includes("insufficient") || msg.includes("no credits") || msg.includes("credit")
+  // 3. billing / plan / free-tier quota (checked before 403 auth so 403 paid_models_require_credits is billing)
+  if (status === 402
+    || msg.includes("insufficient") || msg.includes("no credits") || msg.includes("credit")
     || msg.includes("quota exceeded") || msg.includes("billing") || msg.includes("payment required")
+    || msg.includes("paid_models_require") || msg.includes("paid model")
     || msg.includes("free tier") || msg.includes("freetier") || msg.includes("plan required")
     || msg.includes("subscription required") || msg.includes("upgrade")) {
     return "billing";
   }
 
-  // 5. missing configuration / no connection
+  // 4. missing configuration / no connection (checked before 404/403)
   if (msg.includes("no active credentials") || msg.includes("no credentials")
     || msg.includes("missing api key") || msg.includes("api key not set")
     || msg.includes("not configured") || msg.includes("no connection")
     || msg.includes("credentials not found")) {
     return "not_configured";
+  }
+
+  // 5. authentication (account-level non-retriable; never disables a model)
+  if (status === 401
+    || msg.includes("invalid api key") || msg.includes("unauthenticated")
+    || msg.includes("bad-credentials") || msg.includes("authentication")
+    || msg.includes("unauthorized")
+    || (status === 403 && !msg.includes("disabled") && !msg.includes("model"))) {
+    return "auth";
   }
 
   // 6. rate limiting
@@ -533,12 +536,17 @@ function rememberResult(job, record) {
 
 async function runPingWithRetry({ pingFn, model, kind, timeoutMs }) {
   const attempts = [];
+  let lastCode = null;
   for (let attempt = 0; attempt < 2; attempt += 1) {
-    // The probe path uses `attempt` to soften the prompt on the retry; custom
-    // ping implementations that ignore the 4th argument keep working.
-    const outcome = await pingFn(model, kind, timeoutMs, attempt);
+    // Give a timed-out chat probe extra headroom on its retry so reasoning or
+    // OAuth-refreshing models have time to finish without slowing fast checks.
+    const effectiveTimeoutMs = attempt === 1 && lastCode === "timeout" && !timeoutMs && (kind === "llm" || kind === "chat")
+      ? 25000
+      : timeoutMs;
+    const outcome = await pingFn(model, kind, effectiveTimeoutMs, attempt);
     attempts.push(outcome);
     const code = classifyTestError(outcome);
+    lastCode = code;
     if (outcome.ok) {
       return { ok: true, outcome: { ...outcome, attemptCount: attempts.length }, code: null };
     }

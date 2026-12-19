@@ -2,7 +2,7 @@
 import { clearDashboardAuthCookie } from "../../../lib/auth/dashboardSession.js";
 
 export async function POST(req, res) {
-  clearDashboardAuthCookie(res);
+  clearDashboardAuthCookie(res, req);
   res.clearCookie("oidc_state");
   res.clearCookie("oidc_nonce");
   res.clearCookie("oidc_code_verifier");

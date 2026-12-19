@@ -53,10 +53,10 @@ export default function ModelBatchTest({
   const [concurrency, setConcurrency] = useState(6);
   const [job, setJob] = useState(null); // { jobId, summary, current, startedAt }
   const [batchError, setBatchError] = useState("");
-  const [lastReport, setLastReport] = useState(null);
+  const [rawReport, setRawReport] = useState(null);
   const [reportExpanded, setReportExpanded] = useState(false);
   const [reportDismissed, setReportDismissed] = useState(false);
-  const esRef = useRef(null);
+  const sseAbortRef = useRef(null);
   const pollRef = useRef(null);
   const fallbackRef = useRef(null);
   const activeRef = useRef(false);
@@ -66,11 +66,14 @@ export default function ModelBatchTest({
   const onBatchActiveChangeRef = useRef(onBatchActiveChange);
   const onBatchEndRef = useRef(onBatchEnd);
   const endedJobsRef = useRef(new Set());
-  const modelsRef = useRef(models);
   onResultRef.current = onResult;
   onBatchActiveChangeRef.current = onBatchActiveChange;
   onBatchEndRef.current = onBatchEnd;
-  modelsRef.current = models;
+
+  const lastReport = useMemo(
+    () => (rawReport && reportCoversModels(rawReport, models) ? rawReport : null),
+    [rawReport, models]
+  );
 
   useEffect(() => {
     mountedRef.current = true;
@@ -80,40 +83,9 @@ export default function ModelBatchTest({
     };
   }, []);
 
-  useEffect(() => {
-    let active = true;
-    fetch("/api/models/test-batch/active", { cache: "no-store" })
-      .then(async (res) => {
-        if (!res.ok) throw new Error(`Failed to load batch status: ${res.status}`);
-        return res.json();
-      })
-      .then((data) => {
-        if (!active) return;
-        if (data.lastModelTestReport && reportCoversModels(data.lastModelTestReport, modelsRef.current)) {
-          setLastReport(data.lastModelTestReport);
-        }
-        if (data.activeJob) {
-          activeRef.current = true;
-          onBatchActiveChangeRef.current?.(true);
-          setJob({
-            jobId: data.activeJob.jobId,
-            startedAt: Date.parse(data.activeJob.createdAt) || Date.now(),
-            finished: false,
-            status: data.activeJob.status,
-          });
-          applySnapshot(data.activeJob);
-          subscribe(data.activeJob.jobId);
-        }
-      })
-      .catch((error) => {
-        if (active) setBatchError(error?.message || "Could not resume model test batch");
-      });
-    return () => { active = false; };
-  }, []);
-
   const stopTransports = useCallback(() => {
     if (fallbackRef.current) { clearTimeout(fallbackRef.current); fallbackRef.current = null; }
-    if (esRef.current) { try { esRef.current.close(); } catch {} esRef.current = null; }
+    if (sseAbortRef.current) { try { sseAbortRef.current.abort(); } catch {} sseAbortRef.current = null; }
     if (pollRef.current) { clearInterval(pollRef.current); pollRef.current = null; }
   }, []);
 
@@ -146,7 +118,7 @@ export default function ModelBatchTest({
       status: snapshot.status,
     } : j));
     if (snapshot.report) {
-      setLastReport(snapshot.report);
+      setRawReport(snapshot.report);
       setReportDismissed(false);
     }
     if (isFinished) {
@@ -192,7 +164,8 @@ export default function ModelBatchTest({
 
   const subscribe = useCallback((jobId) => {
     stopTransports();
-    let sseFailed = false;
+    const abortCtrl = new AbortController();
+    sseAbortRef.current = abortCtrl;
     const markAlive = () => {
       if (fallbackRef.current) { clearTimeout(fallbackRef.current); fallbackRef.current = null; }
     };
@@ -200,38 +173,117 @@ export default function ModelBatchTest({
       if (pollRef.current || !activeRef.current) return;
       startPolling(jobId);
     };
-    try {
-      const es = new EventSource(`/api/models/test-batch/${encodeURIComponent(jobId)}/stream`);
-      esRef.current = es;
-      es.addEventListener("start", (e) => {
-        markAlive();
-        try { applySnapshot(JSON.parse(e.data)); } catch {}
-      });
-      es.addEventListener("update", (e) => {
-        markAlive();
-        try { applySnapshot(JSON.parse(e.data)); } catch {}
-      });
-      es.addEventListener("done", (e) => {
-        markAlive();
-        try { applySnapshot(JSON.parse(e.data)); } catch {}
-        stopTransports();
-      });
-      es.onerror = () => {
-        if (sseFailed) return;
-        sseFailed = true;
-        try { es.close(); } catch {}
-        esRef.current = null;
-        fallbackToPolling(); // SSE unavailable (proxy buffering?) — fall back to polling
-      };
-      // SSE-first: only start polling if nothing arrives promptly.
-      fallbackRef.current = setTimeout(() => {
-        fallbackRef.current = null;
-        fallbackToPolling();
-      }, 3000);
-    } catch {
+
+    // Fallback to polling if SSE doesn't deliver an event promptly.
+    fallbackRef.current = setTimeout(() => {
+      fallbackRef.current = null;
       fallbackToPolling();
-    }
+    }, 3000);
+
+    (async () => {
+      try {
+        const res = await fetch(`/api/models/test-batch/${encodeURIComponent(jobId)}/stream`, {
+          cache: "no-store",
+          headers: { Accept: "text/event-stream" },
+          signal: abortCtrl.signal,
+        });
+        if (!res.ok || !res.body) throw new Error(`HTTP ${res.status}`);
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = "";
+        let eventName = "message";
+        let dataLines = [];
+
+        const dispatchEvent = () => {
+          if (dataLines.length === 0) return;
+          const payloadStr = dataLines.join("\n");
+          const currentEvent = eventName;
+          eventName = "message";
+          dataLines = [];
+          markAlive();
+          try {
+            const payload = JSON.parse(payloadStr);
+            if (currentEvent === "start" || currentEvent === "update" || currentEvent === "done") {
+              applySnapshot(payload);
+            }
+            if (currentEvent === "done") {
+              stopTransports();
+            }
+          } catch { /* ignore malformed event */ }
+        };
+
+        while (!abortCtrl.signal.aborted && activeRef.current) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          const lines = buffer.split(/\r?\n/);
+          buffer = lines.pop() ?? "";
+          for (const line of lines) {
+            if (line === "") {
+              dispatchEvent();
+            } else if (line.startsWith("event:")) {
+              eventName = line.slice(6).trim();
+            } else if (line.startsWith("data:")) {
+              dataLines.push(line.slice(5).trimStart());
+            }
+          }
+        }
+        if (!abortCtrl.signal.aborted && activeRef.current) {
+          fallbackToPolling();
+        }
+      } catch (err) {
+        if (err?.name === "AbortError") return;
+        fallbackToPolling();
+      }
+    })();
   }, [applySnapshot, startPolling, stopTransports]);
+
+  useEffect(() => {
+    let active = true;
+    const retryDelays = [500, 1000, 1800];
+    const fetchActiveWithRetry = async () => {
+      for (let attempt = 0; attempt <= retryDelays.length; attempt += 1) {
+        try {
+          const res = await fetch("/api/models/test-batch/active", { cache: "no-store" });
+          if (res.ok) return await res.json();
+          const transient = res.status === 502 || res.status === 503 || res.status === 504;
+          if (!transient || attempt >= retryDelays.length) {
+            throw new Error(`Failed to load batch status: ${res.status}`);
+          }
+        } catch (err) {
+          if (attempt >= retryDelays.length) throw err;
+        }
+        if (!active) return null;
+        await new Promise((r) => setTimeout(r, retryDelays[attempt]));
+      }
+      return null;
+    };
+
+    fetchActiveWithRetry()
+      .then((data) => {
+        if (!active || !data) return;
+        setBatchError("");
+        if (data.lastModelTestReport) {
+          setRawReport(data.lastModelTestReport);
+        }
+        if (data.activeJob) {
+          activeRef.current = true;
+          onBatchActiveChangeRef.current?.(true);
+          setJob({
+            jobId: data.activeJob.jobId,
+            startedAt: Date.parse(data.activeJob.createdAt) || Date.now(),
+            finished: false,
+            status: data.activeJob.status,
+          });
+          applySnapshot(data.activeJob);
+          subscribe(data.activeJob.jobId);
+        }
+      })
+      .catch((error) => {
+        if (active) setBatchError(error?.message || "Could not resume model test batch");
+      });
+    return () => { active = false; };
+  }, [applySnapshot, subscribe]);
 
   const startBatch = useCallback(async (entries) => {
     if (activeRef.current || entries.length === 0) return;

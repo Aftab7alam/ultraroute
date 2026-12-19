@@ -2,6 +2,7 @@
 // Add new video providers here following the same pattern as imageProviders/index.js
 import leonardoVideo from "./leonardo.js";
 import weavyVideo from "./weavy.js";
+import openaiCompatNode from "./openaiCompatNode.js";
 
 const ADAPTERS = {
   leonardo: leonardoVideo,
@@ -14,9 +15,13 @@ const ADAPTERS = {
  * @returns {object|null} adapter with a `generate(credentials, prompt, body, log)` method
  */
 export function getVideoAdapter(provider) {
-  return ADAPTERS[provider] || null;
+  if (ADAPTERS[provider]) return ADAPTERS[provider];
+  if (provider?.startsWith?.("openai-compatible-") || provider?.startsWith?.("anthropic-compatible-")) {
+    return openaiCompatNode;
+  }
+  return null;
 }
 
 export function isVideoProvider(provider) {
-  return provider in ADAPTERS;
+  return Boolean(getVideoAdapter(provider));
 }

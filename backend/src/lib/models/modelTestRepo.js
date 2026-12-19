@@ -93,6 +93,45 @@ export async function getModelTestResults(providerAlias) {
   return filtered;
 }
 
+export async function getLeanModelTestResults() {
+  const all = await store.getAll();
+  const bare = new Map();
+
+  for (const [key, value] of Object.entries(all)) {
+    if (!value || typeof value !== "object") continue;
+    const separator = key.indexOf("::");
+    if (separator > 0) {
+      const fullModel = key.slice(0, separator);
+      const rank = bareKeyRank(normalizeResultKind(key.slice(separator + 2)));
+      const previous = bare.get(fullModel);
+      if (!previous || rank > previous.rank) bare.set(fullModel, { value, rank });
+    } else {
+      const previous = bare.get(key);
+      if (!previous) bare.set(key, { value, rank: -1 });
+    }
+  }
+
+  const out = {};
+  for (const [fullModel, { value }] of bare) {
+    out[fullModel] = {
+      kind: value.kind ?? null,
+      status: value.status,
+      latencyMs: value.latencyMs ?? null,
+      statusCode: value.statusCode ?? null,
+      errorCode: value.errorCode ?? null,
+      errorMessage: value.errorMessage ?? null,
+      verdictNote: value.verdictNote ?? null,
+      skipReason: value.skipReason ?? null,
+      connectionId: value.connectionId ?? null,
+      connectionName: value.connectionName ?? null,
+      upstreamModel: value.upstreamModel ?? null,
+      attemptCount: value.attemptCount ?? 1,
+      testedAt: value.testedAt ?? null,
+    };
+  }
+  return out;
+}
+
 export async function clearModelTestResults(providerAlias) {
   if (!providerAlias) return;
   // The prefix covers both the legacy bare keys and `model::kind` keys.

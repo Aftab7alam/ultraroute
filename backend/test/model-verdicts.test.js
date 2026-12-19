@@ -132,4 +132,42 @@ describe("dead-provider short-circuit", () => {
     const healthy = snapshot.results.find((result) => result.modelId === "healthyprov/m1");
     assert.equal(healthy.status, "passed");
   });
+
+  it("does not skip free models on the same provider after a 402 or 403 billing failure", async () => {
+    let calls = 0;
+    const job = await createTestJob({
+      models: [
+        { model: "openrouter/paid-a", kind: "llm" },
+        { model: "openrouter/paid-b", kind: "llm" },
+        { model: "openrouter/free-c", kind: "llm" },
+      ],
+      concurrency: 1,
+      pingFn: async (model) => {
+        calls += 1;
+        if (model.endsWith("/paid-a")) {
+          return { ok: false, latencyMs: 3, status: 402, error: "HTTP 402: Insufficient credits" };
+        }
+        if (model.endsWith("/paid-b")) {
+          return { ok: false, latencyMs: 3, status: 403, error: "HTTP 403: paid_models_require_credits" };
+        }
+        return { ok: true, latencyMs: 3, status: 200 };
+      },
+      persistFn: async () => {},
+    });
+
+    const snapshot = await onceDone(job);
+    assert.equal(calls, 3, "every model on the provider is attempted despite billing errors on paid models");
+    assert.equal(snapshot.summary.passed, 1);
+    assert.equal(snapshot.summary.notConfigured, 2);
+    assert.equal(snapshot.summary.failed, 0);
+    assert.equal(snapshot.report.skippedByReason.deadProvider || 0, 0);
+    assert.equal(snapshot.results.find((r) => r.modelId === "openrouter/paid-a").errorCode, "billing");
+    assert.equal(snapshot.results.find((r) => r.modelId === "openrouter/paid-b").errorCode, "billing");
+    assert.equal(snapshot.results.find((r) => r.modelId === "openrouter/free-c").status, "passed");
+  });
+
+  it("classifies 403 paid_models_require_credits as billing and per-model 403 as provider", () => {
+    assert.equal(classifyTestError({ status: 403, error: "HTTP 403: paid_models_require_credits" }), "billing");
+    assert.equal(classifyTestError({ status: 403, error: "HTTP 403: model is disabled for this key" }), "provider");
+  });
 });

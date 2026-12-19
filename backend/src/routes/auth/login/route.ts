@@ -56,9 +56,9 @@ export async function POST_handler(req, res) {
 
     if (isValid) {
       recordSuccess(ip);
-      await setDashboardAuthCookie(res, req);
+      const token = await setDashboardAuthCookie(res, req);
 
-      return res.json({ success: true });
+      return res.json({ success: true, token });
     }
 
     const { remainingBeforeLock } = recordFail(ip);

@@ -53,7 +53,11 @@ export function parseCookieValue(header, name) {
 export function getDashboardSessionToken(request) {
   const header =
     request?.headers?.get?.("cookie") ?? request?.headers?.["cookie"] ?? "";
-  return parseCookieValue(String(header || ""), DASHBOARD_SESSION_COOKIE);
+  const cookieToken = parseCookieValue(String(header || ""), DASHBOARD_SESSION_COOKIE);
+  if (cookieToken) return cookieToken;
+  const fallback =
+    request?.headers?.get?.("x-9r-session") ?? request?.headers?.["x-9r-session"] ?? "";
+  return typeof fallback === "string" ? fallback.trim() : "";
 }
 
 /** True when the request carries an unexpired dashboard session cookie. */

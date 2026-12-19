@@ -262,10 +262,11 @@ function hasVideoHandle(parsed) {
 // the provider connection test's chat fallback.
 export function buildChatProbeBody(model, attempt = 0, options = {}) {
   const retry = attempt > 0;
+  const maxTokens = retry ? PROBE_CHAT_RETRY_MAX_TOKENS : PROBE_CHAT_MAX_TOKENS;
+  const useFallbackShape = Number(options.variant || 0) > 0;
   const body = {
     model,
-    max_tokens: retry ? PROBE_CHAT_RETRY_MAX_TOKENS : PROBE_CHAT_MAX_TOKENS,
-    temperature: 0,
+    ...(useFallbackShape ? { max_completion_tokens: maxTokens } : { max_tokens: maxTokens, temperature: 0 }),
     stream: false,
     messages: [{ role: "user", content: retry ? PROBE_CHAT_RETRY_PROMPT : PROBE_CHAT_PROMPT }],
   };
@@ -284,6 +285,9 @@ function textOf(value) {
 }
 
 export function validateChatProbeResponse(parsed) {
+  if (!parsed || typeof parsed !== "object") {
+    return { ok: false, error: "Provider returned no completion choices for this model" };
+  }
   const providerStatus = parsed?.status;
   const hasProviderErrorStatus = providerStatus !== undefined
     && providerStatus !== null
@@ -299,7 +303,24 @@ export function validateChatProbeResponse(parsed) {
     const providerError = parsed.error?.message || parsed.error || "Provider returned an error";
     return { ok: false, error: String(providerError).slice(0, 240) };
   }
-  if (!Array.isArray(parsed?.choices) || parsed.choices.length === 0) {
+
+  // Fallback support if an upstream returned raw Anthropic or Gemini shapes
+  if (!Array.isArray(parsed?.choices)) {
+    if (Array.isArray(parsed?.content)) {
+      const text = textOf(parsed.content).trim();
+      if (text) return { ok: true, verdictNote: `Answered: ${text.slice(0, 60)}` };
+      const thinking = parsed.content.filter((b) => b?.type === "thinking").map((b) => b?.thinking || "").join("").trim();
+      if (thinking) return { ok: true, verdictNote: "Returned reasoning content (model is reasoning-capable)" };
+      if (parsed.stop_reason === "max_tokens") {
+        return { ok: true, verdictNote: "Hit the token budget before emitting text (finish_reason: length)" };
+      }
+    }
+    const candidateText = parsed?.candidates?.[0]?.content?.parts?.map((p) => p?.text || "").join("").trim();
+    if (candidateText) return { ok: true, verdictNote: `Answered: ${candidateText.slice(0, 60)}` };
+    return { ok: false, error: "Provider returned no completion choices for this model" };
+  }
+
+  if (parsed.choices.length === 0) {
     return { ok: false, error: "Provider returned no completion choices for this model" };
   }
 
@@ -320,6 +341,10 @@ export function validateChatProbeResponse(parsed) {
     return { ok: true, verdictNote: "Returned reasoning content (model is reasoning-capable)" };
   }
 
+  if (Array.isArray(message.tool_calls) && message.tool_calls.length > 0) {
+    return { ok: true, verdictNote: "Returned tool call response" };
+  }
+
   // A reasoning model can spend the whole budget before emitting text. It
   // still answered the request, so the provider is reachable and working.
   if (choice.finish_reason === "length") {
@@ -334,11 +359,12 @@ export function validateChatProbeResponse(parsed) {
 
 const chatProbe = {
   timeoutMs: DEFAULT_TIMEOUT_MS_BY_KIND.llm,
-  async build({ model, attempt = 0, options = {} }) {
+  requestVariants: 2,
+  async build({ model, attempt = 0, variant = 0, options = {} }) {
     return {
       path: "/api/v1/chat/completions",
       method: "POST",
-      body: buildChatProbeBody(model, attempt, options),
+      body: buildChatProbeBody(model, attempt, { ...options, variant }),
     };
   },
   validate({ parsed }) {

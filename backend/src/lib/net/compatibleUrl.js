@@ -25,6 +25,11 @@ const ENDPOINT_SUFFIXES = [
   "/models",
   "/messages",
   "/embeddings",
+  "/images/generations",
+  "/audio/speech",
+  "/audio/transcriptions",
+  "/video/generations",
+  "/videos/generations",
   "/v1/models",
 ];
 
@@ -111,4 +116,28 @@ export function buildCompatibleModelsUrl(rawBaseUrl, providerId = "") {
 export function buildCompatibleEmbeddingsUrl(rawBaseUrl) {
   const base = normalizeCompatibleBaseUrl(rawBaseUrl);
   return base ? `${base}/embeddings` : "";
+}
+
+/** Images generation endpoint for an OpenAI-compatible provider node. */
+export function buildCompatibleImagesUrl(rawBaseUrl) {
+  const base = normalizeCompatibleBaseUrl(rawBaseUrl);
+  return base ? `${base}/images/generations` : "";
+}
+
+/** Text-to-speech endpoint for an OpenAI-compatible provider node. */
+export function buildCompatibleSpeechUrl(rawBaseUrl) {
+  const base = normalizeCompatibleBaseUrl(rawBaseUrl);
+  return base ? `${base}/audio/speech` : "";
+}
+
+/** Speech-to-text endpoint for an OpenAI-compatible provider node. */
+export function buildCompatibleTranscriptionsUrl(rawBaseUrl) {
+  const base = normalizeCompatibleBaseUrl(rawBaseUrl);
+  return base ? `${base}/audio/transcriptions` : "";
+}
+
+/** Video generation endpoint for an OpenAI-compatible provider node. */
+export function buildCompatibleVideoUrl(rawBaseUrl, pathSegment = "/video/generations") {
+  const base = normalizeCompatibleBaseUrl(rawBaseUrl);
+  return base ? `${base}${pathSegment}` : "";
 }

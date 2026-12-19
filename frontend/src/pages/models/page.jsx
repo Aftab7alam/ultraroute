@@ -1,14 +1,24 @@
 import { useState, useEffect, useMemo, useCallback, useRef, startTransition } from "react";
+import { Link } from "react-router-dom";
 import { AI_PROVIDERS, getProviderAlias } from "@/shared/constants/providers";
 import { getModelsByProviderId } from "@/shared/constants/models";
 import { useCopyToClipboard } from "@/shared/hooks/useCopyToClipboard";
-import { ConfirmModal, Modal } from "@/shared/components";
+import { ConfirmModal, Modal, Skeleton, Spinner } from "@/shared/components";
 import { matchesStatusFilter } from "@/shared/utils/modelEligibility";
 import { buildActiveModelCatalog, normalizeProviderKey, READY_NO_AUTH_PROVIDER_IDS } from "@/shared/utils/activeModelCatalog";
 import { modelPrimaryLabel, hasDistinctDisplayName } from "@/shared/utils/modelDisplay";
 import { cachedJson, invalidateCache } from "@/shared/utils/cachedJson";
 import ModelBatchTest from "../providers/components/ModelBatchTest";
 import AutoTestPanel from "./components/AutoTestPanel";
+
+const CATEGORY_BADGE = {
+  image: { label: "IMAGE", cls: "text-purple-400 bg-purple-500/10" },
+  video: { label: "VIDEO", cls: "text-orange-400 bg-orange-500/10" },
+  tts: { label: "TTS", cls: "text-emerald-400 bg-emerald-500/10" },
+  stt: { label: "STT", cls: "text-cyan-400 bg-cyan-500/10" },
+  embedding: { label: "EMBED", cls: "text-indigo-400 bg-indigo-500/10" },
+  search: { label: "SEARCH", cls: "text-amber-400 bg-amber-500/10" },
+};
 
 const MODEL_TYPE_FILTERS = [
   ["chat", "Chat"],
@@ -506,6 +516,9 @@ export default function ModelsPage() {
   const [compatEntry, setCompatEntry] = useState(null);
   const [confirmDisable, setConfirmDisable] = useState(null);
   const [notice, setNotice] = useState(null); // { type: "success" | "error", text }
+  const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState("");
+  const hasLoadedRef = useRef(false);
 
   const [providerFilter, setProviderFilter] = useState("connected");
   const [search, setSearch] = useState("");
@@ -548,41 +561,40 @@ export default function ModelsPage() {
   const providerIds = useMemo(() => Object.keys(AI_PROVIDERS || {}), []);
 
   const refresh = useCallback(async ({ force = false } = {}) => {
-    // cachedJson dedupes in-flight requests and reuses recent reads, so
-    // remounting this page (every tab switch) does not refire all six GETs.
-    const read = (url) => cachedJson(url, { force });
+    const isInitial = !hasLoadedRef.current;
+    if (isInitial) setLoading(true);
+    setLoadError("");
     try {
-      const [connRes, customRes, disRes, blockRes, resRes, aliasRes, syncRes, nodesRes] = await Promise.all([
-        read("/api/providers"),
-        read("/api/models/custom"),
-        read("/api/models/disabled"),
-        read("/api/models/blocks"),
-        read("/api/models/test-results"),
-        read("/api/models/alias"),
-        read("/api/models/synced"),
-        read("/api/provider-nodes"),
-      ]);
-      if (connRes.ok) setConnections(connRes.data.connections || []);
-      if (nodesRes.ok) setProviderNodes(nodesRes.data.nodes || []);
-      if (customRes.ok) setCustomModels(customRes.data.models || []);
-      if (syncRes.ok) setSyncedModels(syncRes.data.models || []);
-      if (aliasRes.ok) setModelAliases(aliasRes.data.aliases || {});
-      if (disRes.ok) setDisabledMap(disRes.data.disabled || {});
-      if (blockRes.ok) setBlocksMap(blockRes.data.blocked || {});
-      if (resRes.ok) {
-        const all = resRes.data.results || {};
-        const mapped = {};
-        const details = {};
-        for (const [fullModel, r] of Object.entries(all)) {
-          const status = testStatusFromRecord(r);
-          if (status === "untested") continue;
-          mapped[fullModel] = status;
-          details[fullModel] = r;
-        }
-        setTestResults(mapped);
-        setTestDetails(details);
+      const bootRes = await cachedJson("/api/models/bootstrap", { force });
+      if (!bootRes.ok) {
+        throw new Error(bootRes.data?.error || `Failed to load models (${bootRes.status})`);
       }
-    } catch { /* ignore */ }
+      const data = bootRes.data || {};
+      setConnections(data.connections || []);
+      setProviderNodes(data.nodes || []);
+      setCustomModels(data.customModels || []);
+      setSyncedModels(data.syncedModels || []);
+      setModelAliases(data.aliases || {});
+      setDisabledMap(data.disabled || {});
+      setBlocksMap(data.blocked || {});
+      setCapabilityMap(data.capabilities || {});
+      const all = data.testResults || {};
+      const mapped = {};
+      const details = {};
+      for (const [fullModel, r] of Object.entries(all)) {
+        const status = testStatusFromRecord(r);
+        if (status === "untested") continue;
+        mapped[fullModel] = status;
+        details[fullModel] = r;
+      }
+      setTestResults(mapped);
+      setTestDetails(details);
+      hasLoadedRef.current = true;
+    } catch (err) {
+      if (isInitial) setLoadError(err?.message || "Could not load models.");
+    } finally {
+      setLoading(false);
+    }
   }, []);
 
   useEffect(() => { refresh(); }, [refresh]);
@@ -669,31 +681,7 @@ export default function ModelsPage() {
     return counts;
   }, [filteredByStatus]);
 
-  // Load only probe-verified capabilities for chat models currently in view.
-  // Unprobed capabilities come back as null and are never treated as support.
-  const capabilitySignature = useMemo(
-    () => filteredByStatus.filter((entry) => entry.category === "chat").map((entry) => entry.fullModel).join("|"),
-    [filteredByStatus]
-  );
-  useEffect(() => {
-    if (!capabilitySignature) { setCapabilityMap({}); return; }
-    const ids = capabilitySignature.split("|");
-    let cancelled = false;
-    const timer = setTimeout(async () => {
-      const merged = {};
-      for (let i = 0; i < ids.length; i += 200) {
-        const chunk = ids.slice(i, i + 200);
-        try {
-          const res = await fetch(`/api/models/capabilities?ids=${encodeURIComponent(chunk.join(","))}`, { cache: "no-store" });
-          if (!res.ok) continue;
-          const body = await res.json().catch(() => ({}));
-          Object.assign(merged, body.capabilities || {});
-        } catch { /* leave the chunk unknown */ }
-      }
-      if (!cancelled) setCapabilityMap(merged);
-    }, 400);
-    return () => { cancelled = true; clearTimeout(timer); };
-  }, [capabilitySignature]);
+  // Capabilities are loaded upfront in /api/models/bootstrap.
 
   const capabilityCounts = useMemo(() => {
     const counts = { tools: 0, vision: 0, jsonSchema: 0, reasoning: 0 };
@@ -723,9 +711,11 @@ export default function ModelsPage() {
   const safePage = Math.min(page, pageCount);
   const paged = useMemo(() => filtered.slice((safePage - 1) * PAGE_SIZE, safePage * PAGE_SIZE), [filtered, safePage]);
 
-  // Metadata is fetched only for the visible page (one batched request). The
-  // chips render "unknown" until a real provenance-carrying value arrives.
-  const pagedSignature = useMemo(() => paged.map((entry) => entry.fullModel).join("|"), [paged]);
+  // Metadata is fetched only for the visible page once initial catalog load completes.
+  const pagedSignature = useMemo(
+    () => (loading ? "" : paged.map((entry) => entry.fullModel).join("|")),
+    [loading, paged]
+  );
   useEffect(() => {
     if (!pagedSignature) return;
     let cancelled = false;
@@ -1073,6 +1063,56 @@ export default function ModelsPage() {
     return withCounts;
   }, [providerIds, connectedProviders, syncedModels, customModels, modelAliases]);
 
+  if (loading) {
+    return (
+      <div className="flex flex-col gap-4" aria-busy="true" aria-live="polite">
+        <div className="flex flex-wrap items-center gap-2">
+          <h1 className="text-xl font-semibold mr-auto">Available Models</h1>
+        </div>
+        <div className="rounded-xl border border-border bg-card px-4 py-3 flex items-center gap-3">
+          <Spinner size="md" />
+          <div className="flex flex-col">
+            <span className="text-sm font-medium text-text-main">Loading models…</span>
+            <span className="text-xs text-text-muted">Fetching connected providers, synced catalog, and test results.</span>
+          </div>
+        </div>
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+          {Array.from({ length: 8 }).map((_, idx) => (
+            <div key={idx} className="flex items-center gap-3 px-3 py-3 rounded-xl border border-border bg-card">
+              <Skeleton className="size-6 rounded-md shrink-0" />
+              <div className="flex flex-col gap-1.5 flex-1 min-w-0">
+                <Skeleton className="h-3.5 w-2/3" />
+                <Skeleton className="h-3 w-1/3" />
+              </div>
+              <Skeleton className="h-7 w-20 rounded-lg shrink-0" />
+            </div>
+          ))}
+        </div>
+      </div>
+    );
+  }
+
+  if (loadError && !hasLoadedRef.current) {
+    return (
+      <div className="flex flex-col gap-4">
+        <div className="flex flex-wrap items-center gap-2">
+          <h1 className="text-xl font-semibold mr-auto">Available Models</h1>
+        </div>
+        <div className="rounded-xl border border-red-500/40 bg-red-500/10 px-4 py-3 flex items-center gap-3 text-xs text-red-500">
+          <span className="material-symbols-outlined text-base">error</span>
+          <span className="mr-auto">{loadError}</span>
+          <button
+            type="button"
+            onClick={() => refresh({ force: true })}
+            className="px-3 py-1.5 rounded-lg border border-red-500/40 text-red-400 hover:bg-red-500/10"
+          >
+            Retry
+          </button>
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div className="flex flex-col gap-4">
       <div className="flex flex-wrap items-center gap-2">
@@ -1196,20 +1236,14 @@ export default function ModelsPage() {
         scopeLocked
       />
 
-      <div className="grid grid-cols-1 xl:grid-cols-2 gap-3">
+      <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
         {paged.map((entry) => {
           const status = entry.testStatus;
           const testing = testingSetRef.current.has(entry.key) || singleTestingIds.includes(entry.key);
-          // Primary label = the actual upstream model id (or a custom display
-          // name). The full provider-prefixed identity stays one click away
-          // via the tooltip and the copy button — never truncated away.
           const primaryLabel = modelPrimaryLabel(entry);
           const secondaryName = hasDistinctDisplayName(entry.name, { id: entry.id, fullModel: entry.fullModel })
             ? entry.name
             : "";
-          // A failed probe that never reached the model is a skip, not a model
-          // failure: auth/billing problems become "NEEDS KEY", a provider with
-          // no usable connection becomes "NO CONNECTION" — never a red cross.
           const errorCode = entry.testRecord?.errorCode || null;
           const skipChip = errorCode === "auth" || errorCode === "billing"
             ? { label: "NEEDS KEY", className: "text-amber-500 bg-amber-500/10", title: "The provider rejected credentials or has no credit — the model itself was not judged." }
@@ -1222,8 +1256,14 @@ export default function ModelsPage() {
           const declaredFree = !!pricingValue
             && Number(pricingValue.input) === 0
             && Number(pricingValue.output) === 0;
+          const categoryBadge = CATEGORY_BADGE[entry.category] || null;
+          const testerKind = String(entry.kind || "").toLowerCase() === "imagetotext"
+            ? "imageToText"
+            : testKindOfCategory(entry.category);
+          const testerHref = `/dashboard/model-tester?model=${encodeURIComponent(entry.fullModel)}&kind=${encodeURIComponent(testerKind)}`;
+
           return (
-            <div key={entry.key} className={`flex items-center gap-2 px-3 py-2.5 rounded-xl border bg-card ${entry.disabled ? "border-amber-500/40 opacity-80" : status === "ok" ? "border-green-500/40" : skipChip ? "border-border" : status === "error" ? "border-red-500/40" : status === "deprecated" ? "border-amber-500/40" : "border-border"}`}>
+            <div key={entry.key} className={`min-w-0 flex items-center gap-2 px-3 py-2.5 rounded-xl border bg-card ${entry.disabled ? "border-amber-500/40 opacity-80" : status === "ok" ? "border-green-500/40" : skipChip ? "border-border" : status === "error" ? "border-red-500/40" : status === "deprecated" ? "border-amber-500/40" : "border-border"}`}>
               <span className="material-symbols-outlined text-lg shrink-0" style={status === "ok" ? { color: "#22c55e" } : status === "error" && !skipChip ? { color: "#ef4444" } : status === "deprecated" ? { color: "#f59e0b" } : status === "not_configured" || skipChip ? { color: "#9ca3af" } : undefined} title={describeTestRecord(entry.testRecord) || undefined}>smart_toy</span>
               <div className="flex flex-col gap-1 min-w-0 flex-1">
                 <span
@@ -1232,8 +1272,9 @@ export default function ModelsPage() {
                 >
                   {primaryLabel}
                 </span>
-                <div className="flex items-center gap-1.5">
+                <div className="flex flex-wrap items-center gap-1.5">
                   <span className="text-[9px] font-bold px-1.5 py-0.5 rounded bg-sidebar text-text-muted">{entry.isCustom ? "CUSTOM" : "BUILT-IN"}</span>
+                  {categoryBadge && <span className={`text-[9px] font-bold px-1.5 py-0.5 rounded ${categoryBadge.cls}`}>{categoryBadge.label}</span>}
                   {entry.isFree && <span className="text-[9px] font-bold text-green-500 bg-green-500/10 px-1.5 py-0.5 rounded">FREE</span>}
                   {entry.disabled && <span className="text-[9px] font-bold text-amber-500 bg-amber-500/10 px-1.5 py-0.5 rounded">DISABLED</span>}
                   {entry.hidden && !entry.disabled && <span className="text-[9px] font-bold text-text-muted bg-sidebar px-1.5 py-0.5 rounded">HIDDEN</span>}
@@ -1256,31 +1297,41 @@ export default function ModelsPage() {
                   {status === "not_configured" && !skipChip && <span className="material-symbols-outlined text-sm" style={{ color: "#9ca3af" }} title={describeTestRecord(entry.testRecord) || "Provider has no active connection — model was not tested"}>link_off</span>}
                 </div>
               </div>
-              <button onClick={() => handleSingleTest(entry)} disabled={testing || !entry.hasConnection || entry.disabled || !TESTABLE_CATEGORIES.has(entry.category)} title={entry.disabled ? "Disabled — re-enable to test" : !TESTABLE_CATEGORIES.has(entry.category) ? "Testing is unavailable for this model type" : entry.hasConnection ? "Test model" : "No connection"} className="p-1 rounded text-text-muted hover:text-primary hover:bg-sidebar disabled:opacity-40">
-                <span className="material-symbols-outlined text-base" style={testing ? { animation: "spin 1s linear infinite" } : undefined}>{testing ? "progress_activity" : "play_arrow"}</span>
-              </button>
-              <button onClick={() => setHidden(entry, !entry.hidden)} title={entry.hidden ? "Show" : "Hide"} className="p-1 rounded text-text-muted hover:text-primary hover:bg-sidebar">
-                <span className="material-symbols-outlined text-base">{entry.hidden ? "visibility_off" : "visibility"}</span>
-              </button>
-              {entry.disabled ? (
-                <button onClick={() => handleEnable(entry)} title="Enable — allow this model again" className="flex items-center gap-1 px-2 py-1 rounded text-xs text-amber-500 hover:text-green-500 hover:bg-sidebar">
-                  <span className="material-symbols-outlined text-base">undo</span> Enable
+              <div className="flex shrink-0 items-center gap-0.5">
+                <button onClick={() => handleSingleTest(entry)} disabled={testing || !entry.hasConnection || entry.disabled || !TESTABLE_CATEGORIES.has(entry.category)} title={entry.disabled ? "Disabled — re-enable to test" : !TESTABLE_CATEGORIES.has(entry.category) ? "Testing is unavailable for this model type" : entry.hasConnection ? "Quick health check" : "No connection"} className="p-1 rounded text-text-muted hover:text-primary hover:bg-sidebar disabled:opacity-40">
+                  <span className="material-symbols-outlined text-base" style={testing ? { animation: "spin 1s linear infinite" } : undefined}>{testing ? "progress_activity" : "play_arrow"}</span>
                 </button>
-              ) : (
-                <button onClick={() => setConfirmDisable(entry)} title="Disable — exclude from model selectors and combos" className="p-1 rounded text-text-muted hover:text-amber-500 hover:bg-sidebar">
-                  <span className="material-symbols-outlined text-base">block</span>
+                <Link
+                  to={testerHref}
+                  title="Open in Model Tester"
+                  className="p-1 rounded text-text-muted hover:text-primary hover:bg-sidebar"
+                >
+                  <span className="material-symbols-outlined text-base">biotech</span>
+                </Link>
+                <button onClick={() => setHidden(entry, !entry.hidden)} title={entry.hidden ? "Show" : "Hide"} className="p-1 rounded text-text-muted hover:text-primary hover:bg-sidebar">
+                  <span className="material-symbols-outlined text-base">{entry.hidden ? "visibility_off" : "visibility"}</span>
                 </button>
-              )}
-              <button
-                onClick={() => copy(entry.fullModel, `avail-${entry.key}`)}
-                title={`Copy full id: ${entry.fullModel}`}
-                className="p-1 rounded text-text-muted hover:text-primary hover:bg-sidebar"
-              >
-                <span className="material-symbols-outlined text-base">{copied === `avail-${entry.key}` ? "check" : "content_copy"}</span>
-              </button>
-              <button onClick={() => setCompatEntry(entry)} title="Compatibility" className="flex items-center gap-1 px-2 py-1 rounded-lg border border-border text-[11px] text-text-muted hover:text-primary hover:border-primary/40 whitespace-nowrap">
-                <span className="material-symbols-outlined text-sm">tune</span> Compatibility
-              </button>
+                {entry.disabled ? (
+                  <button onClick={() => handleEnable(entry)} title="Enable — allow this model again" className="flex items-center gap-1 px-1.5 py-1 rounded text-xs text-amber-500 hover:text-green-500 hover:bg-sidebar">
+                    <span className="material-symbols-outlined text-base">undo</span>
+                  </button>
+                ) : (
+                  <button onClick={() => setConfirmDisable(entry)} title="Disable — exclude from model selectors and combos" className="p-1 rounded text-text-muted hover:text-amber-500 hover:bg-sidebar">
+                    <span className="material-symbols-outlined text-base">block</span>
+                  </button>
+                )}
+                <button
+                  onClick={() => copy(entry.fullModel, `avail-${entry.key}`)}
+                  title={`Copy full id: ${entry.fullModel}`}
+                  className="p-1 rounded text-text-muted hover:text-primary hover:bg-sidebar"
+                >
+                  <span className="material-symbols-outlined text-base">{copied === `avail-${entry.key}` ? "check" : "content_copy"}</span>
+                </button>
+                <button onClick={() => setCompatEntry(entry)} title="Compatibility" className="flex items-center gap-1 px-2 py-1 rounded-lg border border-border text-[11px] text-text-muted hover:text-primary hover:border-primary/40 whitespace-nowrap">
+                  <span className="material-symbols-outlined text-sm">tune</span>
+                  <span className="hidden sm:inline">Compat</span>
+                </button>
+              </div>
             </div>
           );
         })}
