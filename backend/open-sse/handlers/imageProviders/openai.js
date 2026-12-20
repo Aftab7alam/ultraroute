@@ -27,6 +27,8 @@ const ENDPOINTS = {
   openrouter: "https://openrouter.ai/api/v1/images/generations",
   recraft: "https://external.api.recraft.ai/v1/images/generations",
   xai: "https://api.x.ai/v1/images/generations",
+  "api-airforce": "https://api.airforce/v1/images/generations",
+  electronhub: "https://api.electronhub.ai/v1/images/generations",
 };
 
 export default function createOpenAIAdapter(providerId) {

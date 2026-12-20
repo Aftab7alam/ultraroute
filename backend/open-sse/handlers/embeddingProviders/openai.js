@@ -12,6 +12,9 @@ const ENDPOINTS = {
   github: "https://models.github.ai/inference/embeddings",
   nvidia: "https://integrate.api.nvidia.com/v1/embeddings",
   "jina-ai": "https://api.jina.ai/v1/embeddings",
+  "api-airforce": "https://api.airforce/v1/embeddings",
+  plugsky: "https://api.plugsky.com/v1/embeddings",
+  electronhub: "https://api.electronhub.ai/v1/embeddings",
 };
 
 export default function createOpenAIEmbeddingAdapter(providerId) {

@@ -283,6 +283,18 @@ const PROVIDER_MODELS_CONFIG = {
   assemblyai: createOpenAIModelsConfig("https://api.assemblyai.com/v1/models"),
   "vercel-ai-gateway": createOpenAIModelsConfig("https://ai-gateway.vercel.sh/v1/models"),
 
+  // Verified OpenAI-compatible built-in providers (first-10 batch)
+  agnes: createOpenAIModelsConfig("https://apihub.agnes-ai.com/v1/models"),
+  "api-airforce": createOpenAIModelsConfig("https://api.airforce/v1/models"),
+  bai: createOpenAIModelsConfig("https://api.b.ai/v1/models"),
+  kenari: createOpenAIModelsConfig("https://kenari.id/v1/models"),
+  "freemodel-dev": createOpenAIModelsConfig("https://api.freemodel.dev/v1/models"),
+  orcarouter: createOpenAIModelsConfig("https://api.orcarouter.ai/v1/models"),
+  anyapi: createOpenAIModelsConfig("https://api.anyapi.ai/v1/models"),
+  plugsky: createOpenAIModelsConfig("https://api.plugsky.com/v1/models"),
+  electronhub: createOpenAIModelsConfig("https://api.electronhub.ai/v1/models"),
+  "llm-kiwi": createOpenAIModelsConfig("https://api.llm.kiwi/v1/models"),
+
   // Custom resolvers (non-OpenAI-shaped APIs / token-refresh flows)
   codebuddy: {
     customResolver: async (connection) => {
@@ -560,7 +572,9 @@ export async function GET_handler(req, res, { params }) {
       return res.status(502).json({ error: "Upstream returned a non-JSON model catalog" });
     }
 
-    const models = config.parseResponse(body.json);
+    const models = config.parseResponse(body.json)
+      .map(normalizeCatalogEntry)
+      .filter((m) => m !== null && m.id !== connection.provider);
 
     return res.json({
       provider: connection.provider,

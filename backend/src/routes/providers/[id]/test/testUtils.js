@@ -4,7 +4,7 @@ import { testProxyUrl } from "@/lib/network/proxyTest";
 import { isOpenAICompatibleProvider, isAnthropicCompatibleProvider } from "@/shared/constants/providers";
 import { PROVIDER_ENDPOINTS } from "@/shared/constants/config";
 import { getDefaultModel } from "open-sse/config/providerModels.js";
-import { resolveOllamaLocalHost } from "open-sse/config/providers.js";
+import { resolveOllamaLocalHost, PROVIDERS } from "open-sse/config/providers.js";
 import {
   refreshProviderCredentials,
   shouldRefreshCredentials,
@@ -788,8 +788,74 @@ async function testApiKeyConnection(connection, effectiveProxy = null) {
           return { valid: false, error: "Failed to refresh the Weavy token. Make sure browser login works correctly." };
         }
       }
-      default:
-        return { valid: false, error: "Provider test not supported" };
+      default: {
+        const cfg = PROVIDERS[connection.provider];
+        if (!cfg || cfg.format !== "openai" || !cfg.baseUrl) {
+          return { valid: false, error: "Provider test not supported" };
+        }
+        const headers = { "Content-Type": "application/json", ...(cfg.headers || {}) };
+        if (connection.apiKey) {
+          if (cfg.authHeader === "x-api-key") headers["X-API-Key"] = connection.apiKey;
+          else headers["Authorization"] = `Bearer ${connection.apiKey}`;
+        }
+        const modelsUrl = cfg.modelsUrl || cfg.baseUrl.replace(/\/chat\/completions\/?$/, "/models").replace(/\/chatbot\/?$/, "/models");
+        const modelsRes = await fetchWithConnectionProxy(modelsUrl, { headers }, effectiveProxy);
+        if (modelsRes.ok) {
+          // Guard against public /models endpoints giving false-positive key validation.
+          let isPublicCatalog = Boolean(cfg.publicModelsEndpoint);
+          if (!isPublicCatalog && cfg.modelsAuthUnverified) {
+            try {
+              const unauthRes = await fetchWithConnectionProxy(
+                modelsUrl,
+                { headers: { "Content-Type": "application/json", ...(cfg.headers || {}) } },
+                effectiveProxy
+              );
+              if (unauthRes.ok) isPublicCatalog = true;
+            } catch { /* ignore unauth probe failure */ }
+          }
+          if (isPublicCatalog) {
+            return {
+              valid: false,
+              keyVerified: false,
+              error: "Catalog endpoint (/v1/models) is public and does not verify API key validity",
+            };
+          }
+          return { valid: true, keyVerified: true, error: null };
+        }
+        if (modelsRes.status === 401 || modelsRes.status === 403) {
+          return { valid: false, error: "Invalid API key" };
+        }
+        if (modelsRes.status === 402) {
+          return { valid: false, error: "Billing or credits required" };
+        }
+        if (modelsRes.status === 429) {
+          return { valid: false, error: "Rate limited by provider" };
+        }
+        if (modelsRes.status !== 404 && modelsRes.status !== 405 && modelsRes.status !== 501) {
+          const detail = await readResponseError(modelsRes);
+          return { valid: false, error: detail || `Upstream error HTTP ${modelsRes.status}` };
+        }
+        await readResponseError(modelsRes);
+        const probeModel = connection.defaultModel || getDefaultModel(connection.provider);
+        if (!probeModel) {
+          return { valid: false, error: "Cannot verify connection: /v1/models unavailable and no default model configured" };
+        }
+        const chatRes = await fetchWithConnectionProxy(cfg.baseUrl, {
+          method: "POST",
+          headers,
+          body: JSON.stringify(buildChatProbeBody(probeModel)),
+        }, effectiveProxy);
+        if (chatRes.ok) {
+          const parsed = await chatRes.json().catch(() => null);
+          const verdict = validateChatProbeResponse(parsed);
+          return { valid: verdict.ok, error: verdict.ok ? null : verdict.error };
+        }
+        if (chatRes.status === 401 || chatRes.status === 403) return { valid: false, error: "Invalid API key" };
+        if (chatRes.status === 402) return { valid: false, error: "Billing or credits required" };
+        if (chatRes.status === 429) return { valid: false, error: "Rate limited by provider" };
+        const detail = await readResponseError(chatRes);
+        return { valid: false, error: detail || `Upstream error HTTP ${chatRes.status}` };
+      }
     }
   } catch (err) {
     return { valid: false, error: err.message };

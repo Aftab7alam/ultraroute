@@ -21,6 +21,8 @@ const ADAPTERS = {
   openrouter: createOpenAIAdapter("openrouter"),
   recraft: createOpenAIAdapter("recraft"),
   xai: createOpenAIAdapter("xai"),
+  "api-airforce": createOpenAIAdapter("api-airforce"),
+  electronhub: createOpenAIAdapter("electronhub"),
   gemini,
   codex,
   sdwebui,

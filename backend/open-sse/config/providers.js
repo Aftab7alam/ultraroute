@@ -439,6 +439,82 @@ export const PROVIDERS = {
   "nous-research": { baseUrl: "https://inference-api.nousresearch.com/v1/chat/completions", format: "openai" },
   glhf: { baseUrl: "https://glhf.chat/api/openai/v1/chat/completions", format: "openai" },
   blackbox: { baseUrl: "https://api.blackbox.ai/chat/completions", format: "openai" },
+  // === Verified OpenAI-compatible built-in providers (first-10 batch) ===
+  agnes: {
+    baseUrl: "https://apihub.agnes-ai.com/v1/chat/completions",
+    modelsUrl: "https://apihub.agnes-ai.com/v1/models",
+    format: "openai",
+    authHeader: "bearer",
+    modelsAuthUnverified: true,
+    unknownKindDefault: "unknown",
+  },
+  "api-airforce": {
+    baseUrl: "https://api.airforce/v1/chat/completions",
+    modelsUrl: "https://api.airforce/v1/models",
+    format: "openai",
+    authHeader: "bearer",
+    unknownKindDefault: "unknown",
+  },
+  bai: {
+    baseUrl: "https://api.b.ai/v1/chat/completions",
+    modelsUrl: "https://api.b.ai/v1/models",
+    format: "openai",
+    authHeader: "bearer",
+    modelsAuthUnverified: true,
+    unknownKindDefault: "unknown",
+  },
+  kenari: {
+    baseUrl: "https://kenari.id/v1/chat/completions",
+    modelsUrl: "https://kenari.id/v1/models",
+    format: "openai",
+    authHeader: "bearer",
+    // Docs verify /v1/models is publicly readable without auth; never treat 200 as key validity.
+    publicModelsEndpoint: true,
+    unknownKindDefault: "unknown",
+  },
+  "freemodel-dev": {
+    baseUrl: "https://api.freemodel.dev/v1/chat/completions",
+    modelsUrl: "https://api.freemodel.dev/v1/models",
+    format: "openai",
+    authHeader: "bearer",
+    unknownKindDefault: "unknown",
+  },
+  orcarouter: {
+    baseUrl: "https://api.orcarouter.ai/v1/chat/completions",
+    modelsUrl: "https://api.orcarouter.ai/v1/models",
+    format: "openai",
+    authHeader: "bearer",
+    unknownKindDefault: "unknown",
+  },
+  anyapi: {
+    baseUrl: "https://api.anyapi.ai/v1/chat/completions",
+    modelsUrl: "https://api.anyapi.ai/v1/models",
+    format: "openai",
+    authHeader: "bearer",
+    unknownKindDefault: "unknown",
+  },
+  plugsky: {
+    baseUrl: "https://api.plugsky.com/v1/chat/completions",
+    modelsUrl: "https://api.plugsky.com/v1/models",
+    format: "openai",
+    authHeader: "bearer",
+    unknownKindDefault: "unknown",
+  },
+  electronhub: {
+    baseUrl: "https://api.electronhub.ai/v1/chat/completions",
+    modelsUrl: "https://api.electronhub.ai/v1/models",
+    format: "openai",
+    authHeader: "bearer",
+    unknownKindDefault: "unknown",
+  },
+  "llm-kiwi": {
+    baseUrl: "https://api.llm.kiwi/v1/chat/completions",
+    modelsUrl: "https://api.llm.kiwi/v1/models",
+    format: "openai",
+    authHeader: "bearer",
+    modelsAuthUnverified: true,
+    unknownKindDefault: "unknown",
+  },
 };
 
 export const OLLAMA_LOCAL_DEFAULT_HOST = "http://localhost:11434";

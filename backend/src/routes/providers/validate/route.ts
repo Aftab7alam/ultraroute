@@ -128,6 +128,7 @@ export async function POST_handler(req, res) {
 
     let isValid = false;
     let error = null;
+    let keyVerified;
 
     // Validate with each provider
     try {
@@ -671,27 +672,76 @@ export async function POST_handler(req, res) {
           const headers = { "Content-Type": "application/json", ...(cfg.headers || {}) };
           if (cfg.authHeader === "x-api-key") headers["X-API-Key"] = apiKey;
           else headers["Authorization"] = `Bearer ${apiKey}`;
-          // Try /models first (fast GET), fallback to chat probe on ambiguous response
-          const modelsUrl = cfg.baseUrl.replace(/\/chat\/completions$/, "/models").replace(/\/chatbot$/, "/models");
+          // Resolve /models URL without doubling /chat/completions or /models.
+          const modelsUrl = cfg.modelsUrl || cfg.baseUrl.replace(/\/chat\/completions\/?$/, "/models").replace(/\/chatbot\/?$/, "/models");
           let probeOk = null;
+          let probeStatus = null;
           try {
             const probeRes = await fetch(modelsUrl, { headers, signal: AbortSignal.timeout(8000) });
-            if (probeRes.status === 401 || probeRes.status === 403) probeOk = false;
-            else if (probeRes.ok) probeOk = true;
-          } catch { /* fallback to chat */ }
+            probeStatus = probeRes.status;
+            if (probeRes.status === 401 || probeRes.status === 403) {
+              probeOk = false;
+              error = "Invalid API key";
+            } else if (probeRes.status === 402) {
+              probeOk = false;
+              error = "Billing or credits required";
+            } else if (probeRes.status === 429) {
+              probeOk = false;
+              error = "Rate limited by provider";
+            } else if (probeRes.ok) {
+              // Never treat a public /models 200 as proof that the supplied API key is valid.
+              let isPublicCatalog = Boolean(cfg.publicModelsEndpoint);
+              if (!isPublicCatalog && cfg.modelsAuthUnverified) {
+                try {
+                  const unauthRes = await fetch(modelsUrl, {
+                    headers: { "Content-Type": "application/json", ...(cfg.headers || {}) },
+                    signal: AbortSignal.timeout(5000),
+                  });
+                  if (unauthRes.ok) isPublicCatalog = true;
+                } catch {
+                  // Could not verify public accessibility; do not falsely reject.
+                }
+              }
+              if (isPublicCatalog) {
+                probeOk = false;
+                keyVerified = false;
+                error = "Catalog endpoint (/v1/models) is public and does not verify API key validity";
+              } else {
+                probeOk = true;
+                keyVerified = true;
+              }
+            }
+          } catch { /* fallback to chat probe on unreachable /models */ }
           if (probeOk !== null) {
             isValid = probeOk;
             break;
           }
-          // Fallback: minimal chat probe
-          const defaultModel = getDefaultModel(provider) || "test";
+          // Only fall back to a minimal chat probe when /models was absent/ambiguous (404/405/501/network).
+          if (probeStatus !== null && probeStatus !== 404 && probeStatus !== 405 && probeStatus !== 501) {
+            isValid = false;
+            error = error || `Provider returned HTTP ${probeStatus}`;
+            break;
+          }
+          const defaultModel = getDefaultModel(provider) || null;
+          if (!defaultModel) {
+            isValid = false;
+            keyVerified = false;
+            error = "Cannot verify API key: no default model configured and /v1/models did not authenticate";
+            break;
+          }
           const chatRes = await fetch(cfg.baseUrl, {
             method: "POST",
             headers,
             body: JSON.stringify({ model: defaultModel, messages: [{ role: "user", content: "ping" }], max_tokens: 1 }),
             signal: AbortSignal.timeout(10000),
           });
-          isValid = chatRes.status !== 401 && chatRes.status !== 403;
+          isValid = chatRes.status !== 401 && chatRes.status !== 403 && chatRes.status !== 402 && chatRes.status !== 429 && chatRes.status < 500;
+          if (!isValid) {
+            if (chatRes.status === 401 || chatRes.status === 403) error = "Invalid API key";
+            else if (chatRes.status === 402) error = "Billing or credits required";
+            else if (chatRes.status === 429) error = "Rate limited by provider";
+            else error = `Provider returned HTTP ${chatRes.status}`;
+          }
           break;
         }
       }
@@ -703,6 +753,7 @@ export async function POST_handler(req, res) {
     return res.json({
       valid: isValid,
       error: isValid ? null : (error || "Invalid API key"),
+      ...(keyVerified !== undefined ? { keyVerified } : {}),
     });
   } catch (error) {
     console.log("Error validating API key:", error);

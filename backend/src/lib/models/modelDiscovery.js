@@ -1,6 +1,7 @@
 import { getApiKeys } from "../localDb.js";
 import { getConsistentMachineId } from "../../shared/utils/machineId.js";
 import { isOpenAICompatibleProvider, isAnthropicCompatibleProvider } from "../../shared/constants/providers.js";
+import { PROVIDERS } from "../../../open-sse/config/providers.js";
 
 const CLI_TOKEN_SALT = "9r-cli-auth";
 const DISCOVERY_TIMEOUT_MS = 45000;
@@ -112,22 +113,45 @@ function inferFree(entry) {
   return null;
 }
 
+function explicitDiscoveredType(entry, modalities) {
+  const declared = entry?.type || entry?.media_type;
+  if (typeof declared === "string" && declared.trim()) {
+    return declared.trim().toLowerCase();
+  }
+  const outputMods = modalities?.output;
+  if (Array.isArray(outputMods) && outputMods.length > 0) {
+    if (outputMods.includes("image") && !outputMods.includes("text")) return "image";
+    if (outputMods.includes("video") && !outputMods.includes("text")) return "video";
+    if (outputMods.includes("audio") && !outputMods.includes("text")) return "tts";
+    if (outputMods.includes("text")) return "llm";
+  }
+  return null;
+}
+
 export function normalizeDiscoveredModel(entry, { provider, connectionId }) {
   // Only explicit identifier fields — never invent an id from a display name.
   const id = entry?.id || entry?.model || entry?.slug;
   if (!id || typeof id !== "string") return null;
+  const trimmedId = id.trim().slice(0, 200);
+  if (!trimmedId) return null;
+  // Never treat a provider ID itself as a real model entry.
+  if (provider && trimmedId === provider) return null;
+  const modalities = normalizeDiscoveredModalities(entry);
+  const preserveUnknown = PROVIDERS[provider]?.unknownKindDefault === "unknown";
+  const resolvedType = explicitDiscoveredType(entry, modalities)
+    || (preserveUnknown ? "unknown" : inferType(trimmedId));
   return {
-    id: id.trim().slice(0, 200),
-    name: String(entry?.name || entry?.display_name || entry?.displayName || id).slice(0, 200),
+    id: trimmedId,
+    name: String(entry?.name || entry?.display_name || entry?.displayName || trimmedId).slice(0, 200),
     provider,
     connectionId,
     source: "upstream",
     apiFormat: inferApiFormat(provider),
-    type: entry?.type || inferType(id),
+    type: resolvedType,
     contextLength: toNumberOrNull(entry?.context_length ?? entry?.contextLength ?? entry?.context_window),
     maxOutputTokens: toNumberOrNull(entry?.max_output_tokens ?? entry?.maxOutputTokens),
     pricing: normalizeDiscoveredPricing(entry?.pricing),
-    modalities: normalizeDiscoveredModalities(entry),
+    modalities,
     isFree: inferFree(entry),
     upstreamModelId: entry?.upstreamModelId || null,
     quotaFamily: entry?.quotaFamily || null,
