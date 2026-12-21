@@ -14,6 +14,7 @@ import {
 import ProviderIcon from "@/shared/components/ProviderIcon";
 import { OAUTH_PROVIDERS, APIKEY_PROVIDERS } from "@/shared/constants/config";
 import {
+  AI_PROVIDERS,
   FREE_PROVIDERS,
   FREE_TIER_PROVIDERS,
   WEB_COOKIE_PROVIDERS,
@@ -215,9 +216,15 @@ export default function ProvidersPage() {
   useEffect(() => () => clearTimeout(refetchTimer.current), []);
   useConnectionEvents({ onEvent: refetchSoon, onRevision: refetchSoon });
 
+  const isDualAuthProvider = (providerId) => {
+    const modes = AI_PROVIDERS[providerId]?.authModes;
+    return Array.isArray(modes) && modes.includes("oauth") && (modes.includes("apikey") || modes.includes("cookie"));
+  };
+
   const getProviderStats = (providerId, authType) => {
+    const dual = isDualAuthProvider(providerId);
     const providerConnections = connections.filter(
-      (c) => c.provider === providerId && (c.authType === authType || (providerId === "codebuddy" && c.authType === "apikey")),
+      (c) => c.provider === providerId && (dual || c.authType === authType),
     );
 
     const getEffectiveStatus = (conn) => {
@@ -260,12 +267,13 @@ export default function ProvidersPage() {
 
   // Toggle all connections for a provider on/off (cascades to associated models server-side)
   const handleToggleProvider = async (providerId, authType, newActive) => {
+    const dual = isDualAuthProvider(providerId);
     const providerConns = connections.filter(
-      (c) => c.provider === providerId && c.authType === authType,
+      (c) => c.provider === providerId && (dual || c.authType === authType),
     );
     setConnections((prev) =>
       prev.map((c) =>
-        c.provider === providerId && c.authType === authType
+        c.provider === providerId && (dual || c.authType === authType)
           ? { ...c, isActive: newActive }
           : c,
       ),

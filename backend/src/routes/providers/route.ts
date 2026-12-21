@@ -86,6 +86,7 @@ export async function GET(req, res) {
         accessToken: undefined,
         refreshToken: undefined,
         idToken: undefined,
+        cookie: undefined,
       };
     });
 
@@ -135,13 +136,14 @@ export async function POST_handler(req, res) {
 
     // Validation
     const isWebCookieProvider = !!WEB_COOKIE_PROVIDERS[provider];
+    const supportsApiKeyAuthMode = !!AI_PROVIDERS[provider]?.authModes?.includes("apikey");
     const isValidProvider = APIKEY_PROVIDERS[provider] ||
       FREE_TIER_PROVIDERS[provider] ||
+      supportsApiKeyAuthMode ||
       isWebCookieProvider ||
       isOpenAICompatibleProvider(provider) ||
       isAnthropicCompatibleProvider(provider) ||
-      isCustomEmbeddingProvider(provider) ||
-      provider === "codebuddy";
+      isCustomEmbeddingProvider(provider);
 
     if (!provider || !isValidProvider) {
       return res.status(400).json({ error: "Invalid provider" });
@@ -209,6 +211,10 @@ export async function POST_handler(req, res) {
       connectionNoProxy: proxyConfig.connectionNoProxy,
     };
 
+    if (provider === "qoder" && apiKey) {
+      mergedProviderSpecificData.authKind = String(apiKey).trim().startsWith("pt-") ? "pat" : "apikey";
+    }
+
     if (proxyPoolId !== null) {
       mergedProviderSpecificData.proxyPoolId = proxyPoolId;
     }
@@ -230,6 +236,10 @@ export async function POST_handler(req, res) {
     // Hide sensitive fields
     const result = { ...newConnection };
     delete result.apiKey;
+    delete result.accessToken;
+    delete result.refreshToken;
+    delete result.idToken;
+    delete result.cookie;
 
     return res.status(201).json({ connection: result });
   } catch (error) {

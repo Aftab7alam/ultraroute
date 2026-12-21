@@ -346,7 +346,7 @@ amp --model "{{model}}"
       },
       {
         type: "info",
-        text: "Configure 9router as an OpenAI-compatible provider to route all jcode requests through 9router's optimization layer."
+        text: "Configure Ultraroute as an OpenAI-compatible provider to route all jcode requests through Ultraroute's optimization layer."
       },
       {
         type: "warning",

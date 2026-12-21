@@ -38,7 +38,7 @@ export default function AmmailTutorialPage() {
           <span className="material-symbols-outlined text-primary text-[28px]">auto_stories</span>
           <div>
             <h1 className="text-xl font-bold">Complete Temporary Mail Deployment Guide</h1>
-            <p className="text-xs text-white/50 mt-0.5">Cloudflare Worker and D1 Database integration guide for 9Router</p>
+            <p className="text-xs text-white/50 mt-0.5">Cloudflare Worker and D1 Database integration guide for Ultraroute</p>
           </div>
         </div>
         <div className="flex gap-2">
@@ -129,10 +129,10 @@ export default function AmmailTutorialPage() {
         <div className="bg-neutral-900 border border-white/5 rounded-xl p-6 space-y-4">
           <h4 className="text-base font-bold text-white flex items-center gap-2">
             <span className="bg-primary/20 text-primary w-6 h-6 rounded-full flex items-center justify-center text-xs">5</span>
-            Create an API Access Key for 9Router
+            Create an API Access Key for Ultraroute
           </h4>
           <p>
-            9Router communicates with the Worker through a secure API key. Run this SQL command to register the 9Router administrator in your D1 database:
+            Ultraroute communicates with the Worker through a secure API key. Run this SQL command to register the Ultraroute administrator in your D1 database:
           </p>
           <div className="space-y-3">
             <div className="flex items-center justify-between bg-white/5 p-3 rounded-lg border border-white/10 font-mono text-xs text-amber-300 gap-4">
@@ -144,7 +144,7 @@ export default function AmmailTutorialPage() {
             <div className="bg-amber-500/10 border border-amber-500/20 rounded-lg p-3.5 text-xs text-amber-300 flex items-start gap-2.5">
               <span className="material-symbols-outlined shrink-0 mt-0.5">info</span>
               <span>
-                Replace <code>tm_YOUR_SECURE_API_KEY</code> with a random API key (for example, <code>tm_</code> followed by random hexadecimal characters). Copy this API key into your 9Router settings.
+                Replace <code>tm_YOUR_SECURE_API_KEY</code> with a random API key (for example, <code>tm_</code> followed by random hexadecimal characters). Copy this API key into your Ultraroute settings.
               </span>
             </div>
           </div>

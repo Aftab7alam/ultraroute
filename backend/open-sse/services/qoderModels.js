@@ -18,6 +18,7 @@ import { proxyAwareFetch } from "../utils/proxyFetch.js";
 import { buildCosyHeaders } from "@/lib/qoder/cosy.js";
 import {
   QODER_MODEL_LIST_URL,
+  resolveQoderToken,
 } from "@/lib/qoder/constants.js";
 
 const FETCH_TIMEOUT_MS = 15_000;
@@ -40,7 +41,8 @@ const inflight = new Map();
  */
 function cacheKey(credentials) {
   const psd = credentials?.providerSpecificData || {};
-  const seed = psd.userId || credentials?.refreshToken || credentials?.accessToken || "anonymous";
+  const token = resolveQoderToken(credentials);
+  const seed = psd.userId || credentials?.refreshToken || token || "anonymous";
   return createHash("sha256").update(`qoder:${seed}`).digest("hex");
 }
 
@@ -51,7 +53,7 @@ function cosyCredsFromConnection(credentials) {
   const psd = credentials?.providerSpecificData || {};
   return {
     userId: psd.userId,
-    authToken: credentials.accessToken,
+    authToken: resolveQoderToken(credentials),
     name: credentials.displayName || "",
     email: credentials.email || "",
     machineId: psd.machineId || "",
@@ -159,7 +161,7 @@ export async function getQoderModelConfig(credentials, modelKey, options = {}) {
  * one upstream request per credential.
  */
 export async function resolveQoderModels(credentials, options = {}) {
-  if (!credentials?.accessToken) return null;
+  if (!resolveQoderToken(credentials)) return null;
   const psd = credentials.providerSpecificData || {};
   if (!psd.userId) return null;
 

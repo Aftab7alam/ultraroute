@@ -177,12 +177,13 @@ function resolveCacheSessionId(body, credentials, machineId) {
 }
 
 // Cleanup expired entries periodically
-setInterval(() => {
+const _codexSessionCleanup = setInterval(() => {
   const now = Date.now();
   for (const [key, entry] of assistantSessionMap) {
     if (now - entry.lastUsed > SESSION_TTL_MS) assistantSessionMap.delete(key);
   }
 }, 10 * 60 * 1000);
+_codexSessionCleanup?.unref?.();
 
 /**
  * Codex Executor - handles OpenAI Codex API (Responses API format)

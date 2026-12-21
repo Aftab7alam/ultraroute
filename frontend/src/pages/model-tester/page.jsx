@@ -183,7 +183,7 @@ export default function ModelTesterPage() {
   const [vidVideoUrl, setVidVideoUrl] = useState("");
 
   // TTS fields
-  const [ttsInput, setTtsInput] = useState("Hello! This is a quick voice synthesis check through the 9Router media gateway.");
+  const [ttsInput, setTtsInput] = useState("Hello! This is a quick voice synthesis check through the Ultraroute media gateway.");
   const [ttsVoice, setTtsVoice] = useState("alloy");
   const [ttsFormat, setTtsFormat] = useState("mp3");
   const [ttsSpeed, setTtsSpeed] = useState("1.0");

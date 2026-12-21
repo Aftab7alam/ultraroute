@@ -3,7 +3,7 @@
   "private": true,
   "version": "3.0.0",
   "type": "module",
-  "description": "9Router V3 by codestorm — Vite + React dashboard",
+  "description": "Ultraroute — Vite + React dashboard",
   "scripts": {
     "dev": "vite --port 5177",
     "build": "tsc -b && vite build",

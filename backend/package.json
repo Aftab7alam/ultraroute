@@ -3,7 +3,7 @@
   "version": "3.0.0",
   "private": true,
   "type": "module",
-  "description": "9Router V3 by codestorm — Express backend",
+  "description": "Ultraroute — Express backend",
   "main": "src/server.ts",
   "bin": {
     "9router-v3": "bin/cli.cjs"

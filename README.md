@@ -2,66 +2,70 @@
 
 > A self-hosted AI gateway: one endpoint, many providers, automatic fallback.
 
-**Ultraroute** is a downstream fork of **9Router V3**, focused on trustworthy model testing, direct combo diagnostics, portable deployment, persistent storage, and a reliable dashboard experience.
+**Ultraroute** is an AI routing gateway and dashboard focused on trustworthy per-kind model testing, direct combo diagnostics, safe failed-model cleanup, persistent storage, and portable deployment.
 
-Project lineage:
+## Project lineage
 
 1. [decolua/9router](https://github.com/decolua/9router) — original routing engine and provider integrations.
-2. [ahwanulm/9router-v2](https://github.com/ahwanulm/9router-v2) — Express backend + Vite/React frontend rewrite.
-3. **9Router V3 by codestorm** — portable deployment, persistent storage, dashboard reliability.
-4. **Ultraroute** — trustworthy per-kind model probes, direct combo testing, safe failed-model review/removal, and rebranded UI.
+2. [ahwanulm/9router-v2](https://github.com/ahwanulm/9router-v2) — Express backend and Vite/React frontend rewrite.
+3. **9Router V3 by codestorm** — portable deployment, persistent storage, and dashboard reliability.
+4. **Ultraroute** — trustworthy per-kind probes, direct combo testing, safe failed-model review/removal with Select All/Deselect All and Undo, provider-to-model disable cascade, and full Ultraroute branding.
 
 ## Features
 
-- **OpenAI-compatible REST API** — chat, images, audio (TTS/STT), embeddings, web search: `GET /api/health`, `GET /v1/models`, `POST /v1/chat/completions`, and more.
-- **Multi-provider routing** with fallback, key rotation, and per-model cooldowns.
-- **Model discovery** — live per-connection model lists (OpenAI/Anthropic-shaped, OAuth, paginated where supported), static catalogs, custom models, and aliases. Sync jobs persist discoveries without truncating lists.
-- **Model testing** — single-test buttons (concurrent, per-model state), batched **Test All** with configurable concurrency (1–10) and automatic chunking past 200 models, persisted pass/fail results.
-- **Working / Error / Hidden / Disabled filters** — working means *latest test passed, not hidden, not blocked* (shared definition, backend + frontend).
-- **Playground** — searchable provider/model pickers, working-models mode across providers, manual model-ID entry, streaming chat with per-message model attribution.
-- **Combos** — named multi-model fallback chains; disabled members are skipped explicitly, never silently substituted.
-- **SQLite or PostgreSQL** — `DATABASE_URL` selects PostgreSQL; otherwise SQLite. Migrations run automatically on boot, additive only.
-- **One-command startup** (`./start.sh`, `start.bat`) with optional public **Cloudflare Quick Tunnel** URL.
-- **Production Docker** — multi-stage image, non-root user, healthcheck, Compose file.
+- **OpenAI-compatible REST API** — chat, images, audio (TTS/STT), video, embeddings, web search: `GET /api/health`, `GET /v1/models`, `POST /v1/chat/completions`, and more.
+- **Multi-provider routing** — automatic fallback, key rotation, and per-model cooldowns across OAuth, API-key, no-auth free tier, and custom OpenAI/Anthropic-compatible nodes.
+- **Model discovery** — live per-connection model lists, static catalogs, custom models, and aliases with deduplication and non-truncating sync jobs.
+- **Trustworthy per-kind model testing** — dedicated probes for chat, image, video, TTS, STT, embeddings, and web search with strict content-type validation, concurrent single tests, and chunked **Test All** batch runs.
+- **Working / Error / Hidden / Disabled filters** — shared backend + frontend eligibility definition (`working` = latest test passed, not hidden, not blocked).
+- **Provider-to-model disable cascade** — disabling a provider automatically disables its models and reconciles stale state on startup; re-enabling restores cleanly.
+- **Combos with direct testing & safe cleanup** — named multi-model fallback or round-robin chains with direct combo tests, **Select All / Deselect All** review modal, paid-probe confirmation, and one-click Undo.
+- **Playground & Model Tester** — searchable provider/model pickers, streaming chat with per-message attribution, and dedicated testers for image, video, TTS, STT, and embeddings.
+- **SQLite or PostgreSQL** — set `DATABASE_URL` for PostgreSQL; otherwise SQLite is used automatically. Additive schema migrations run on boot.
+- **Portable deployment** — local Node.js, startup scripts (`./start.sh`, `start.bat`), multi-stage Docker image, Railway, Render, and VPS.
 
 ## Supported providers and model discovery
 
-Providers are configured in code (`backend/open-sse/config/providers.js`, `frontend/src/shared/config/providerModels.js`) plus dashboard connections (OAuth / API key / cookies, stored in the DB).
+Providers are configured in code (`backend/open-sse/config/providers.js`, `frontend/src/shared/config/providerModels.js`) plus dashboard connections stored in the database.
 
 | Provider kind | Examples | Model list source |
 |---|---|---|
 | OAuth coding tools | Gemini CLI, Codex, Kiro, Qoder, Cursor, Copilot | Live upstream `models` endpoints with token refresh |
-| API-key gateways | OpenRouter, DeepSeek, Groq, xAI, NVIDIA NIM, OpenCode Zen | Live OpenAI-shaped `/models` (+ static catalog fallback) |
+| API-key gateways | OpenRouter, DeepSeek, Groq, xAI, NVIDIA NIM, OpenCode Zen, Agnes AI, API Airforce, B.AI, Kenari, FreeModel, OrcaRouter, AnyAPI, Plugsky, ElectronHub, LLM.kiwi | Live OpenAI-shaped `/models` (+ static catalog fallback) |
 | No-auth free tier | OpenCode Free | Public Zen `/v1/models` (+ curated static list) |
 | Custom nodes | OpenAI/Anthropic-compatible base URLs | Live `<baseUrl>/models` |
 
-The Models page merges static catalog + custom models + aliases, dedupes by `alias/model`, and never truncates. The shared working definition lives in `backend/src/lib/models/eligibility.js` (`getWorkingModels`, `GET /api/models/working`) mirrored by `frontend/src/shared/utils/modelEligibility.js`.
+The shared working-model definition lives in `backend/src/lib/models/eligibility.js` (`getWorkingModels`, `GET /api/models/working`), mirrored by `frontend/src/shared/utils/modelEligibility.js`.
 
 ## Model testing and working-model filters
 
-- **Single test** (`POST /api/models/test`): one ping per model; the UI runs independent tests concurrently with per-model spinners and duplicate guards.
-- **Test All** (`POST /api/models/test-batch`): job-based, SSE + polling progress, concurrency configurable (default 4, max 10), lists over 200 models run as sequential chunks. Tests only the currently filtered, visible, eligible models — the button shows the exact count.
-- Results persist (`modelTestResults` KV: `passed|failed|timeout`, latency, error, `testedAt`) and survive reloads. Retries happen only for timeout/network errors; failures never stop unrelated tests.
-- **Working** = latest test `passed` AND not hidden AND not blocked. Use the Models-page Working filter, Playground working mode, or `GET /api/models/working`.
+- **Single test** (`POST /api/models/test`): runs a kind-appropriate probe per model with independent per-model loading states and duplicate guards.
+- **Test All** (`POST /api/models/test-batch`): job-based with SSE + polling progress, configurable concurrency (default 4, max 10), and automatic chunking past 200 models.
+- **Strict validation**: probes verify actual response shape and content types rather than treating empty or HTML error payloads as healthy.
+- **Persistence**: results (`passed | failed | timeout`, latency, error, `testedAt`) persist in the database across restarts.
+- **Working** = latest test `passed`, not hidden, and not blocked.
 
-## Playground and Combos
+## Playground, Model Tester, and Combos
 
-- **Playground** (`/dashboard/playground`): pick any configured provider/model (searchable), or enter a raw model ID. Requests go through the normal `/v1/chat/completions` routing with the exact shown `alias/model` string; every assistant reply is stamped `via <model>`.
-- **Combos** (`/dashboard/combos`): ordered model lists with fallback or round-robin strategy. Disabled members are excluded before execution; a combo with no eligible models returns a clear error.
+- **Playground** (`/dashboard/playground`): streaming chat against any configured model or manual model ID through `/v1/chat/completions`, stamped `via <model>`.
+- **Model Tester** (`/dashboard/model-tester`): dedicated interactive testing for image, video, speech (TTS), speech-to-text (STT), embeddings, and chat models.
+- **Combos** (`/dashboard/combos`): ordered fallback or round-robin chains with direct combo testing (`/api/combos/:id/test`), cancellation, a **Review failed models** modal with **Select All / Deselect All** toggle, removal of selected failed targets, and Undo support. Disabled members and models from disabled providers are excluded explicitly.
 
 ## SQLite and PostgreSQL support
 
 - Default: SQLite at `${DATA_DIR}/db/data.sqlite` (dev default `~/.9router-v3`, Docker default `/data`).
-- Set `DATABASE_URL=postgresql://USER:PASS@HOST:5432/9router` to use PostgreSQL for **all** application data. If PostgreSQL is unreachable, the server fails fast with an actionable error — it never silently falls back to SQLite.
-- Migrations are automatic and additive on every boot (versioned migrations + schema sync). No manual migration command exists or is needed. Back up SQLite via the file, PostgreSQL via provider backups/`pg_dump`.
+- Set `DATABASE_URL=postgresql://USER:PASS@HOST:5432/dbname` to store **all** application data in PostgreSQL. If PostgreSQL is unreachable, the server fails fast with an actionable error instead of silently falling back.
+- Migrations run automatically and additively on every boot.
+
+> **Compatibility note:** Existing local directory defaults (`~/.9router-v3`), database/volume names, internal API headers (`x-9r-*`), default localhost key (`sk_9router`), and CLI config keys are preserved intentionally so upgrades from older installations and connected CLI tools continue working without breaking.
 
 ## Prerequisites
 
-- Node.js 20+ and npm (no other runtime needed for local use)
-- Docker 24+ (only for container deployment)
-- A `cloudflared` binary is auto-downloaded by `start.sh --public` when missing
+- Node.js 20+ and npm
+- Docker 24+ (optional, for container deployment)
+- `cloudflared` (auto-downloaded by `./start.sh --public` when missing)
 
-## Environment variable configuration
+## Environment variables
 
 ```bash
 cp backend/.env.example backend/.env   # then edit INITIAL_PASSWORD + secrets
@@ -72,159 +76,104 @@ Key variables (`backend/.env.example` documents all):
 | Variable | Required | Default | Purpose |
 |---|---|---|---|
 | `INITIAL_PASSWORD` | first boot | — | Dashboard password until changed in-app |
-| `PORT` | no | `3001` | Backend listen port (PaaS injects it) |
+| `PORT` | no | `3000` | Server listen port (PaaS platforms inject it) |
 | `DATA_DIR` | no | `~/.9router-v3` (dev) / `/data` (Docker) | SQLite dir, logs, runtime files |
-| `JWT_SECRET` / `API_KEY_SECRET` | recommended | auto-generated into `DATA_DIR` | Session/API-key signing |
+| `JWT_SECRET` / `API_KEY_SECRET` | recommended | auto-generated into `DATA_DIR` | Session and API-key signing |
 | `DATABASE_URL` | no | — | Enables PostgreSQL when set |
-| `AUTH_COOKIE_SECURE` | no | `false` | `true` only when serving HTTPS directly |
-| `REQUIRE_API_KEY` | no | `false` | Require API key for `/v1` traffic |
+| `AUTH_COOKIE_SECURE` | no | `false` | Set `true` only when serving HTTPS directly |
+| `REQUIRE_API_KEY` | no | `false` | Require an API key for `/v1` traffic |
 
-The backend automatically reads `backend/.env` first, then the project-root `.env`, for direct `npm run dev`, `npm run backend`, `npm start`, and source launches through the existing `tsx` loader, as well as the startup scripts and Docker. Existing shell, platform, and container environment variables take precedence. `DATA_DIR` defaults to `~/.9router-v3` for local development and `/data` in Docker.
+The backend loads `backend/.env` first, then the project-root `.env`. Existing shell, platform, and container environment variables always take precedence.
 
-## Running without a startup script
+## Running locally
 
 ```bash
-git clone <repo> 9router-v3 && cd 9router-v3
 npm install --no-audit --no-fund
 cp backend/.env.example backend/.env   # set INITIAL_PASSWORD
 
 # Backend + frontend together:
 npm run dev
 # ...or individually:
-npm run backend     # http://localhost:3001
+npm run backend     # http://localhost:3000
 npm run frontend    # http://localhost:5177
 ```
 
-Production-mode local run: `npm run build && npm start` (serves API + built dashboard on `PORT`).
-
-To launch the TypeScript source directly, run `node --import tsx src/server.ts` from `backend/`. Bare `node src/server.ts` does not resolve the source tree's `.js` import specifiers to TypeScript files.
-
-Windows (PowerShell/CMD): same commands work with Node.js installed; or run `start.bat` for the guided version. The launcher loads `backend/.env` and replaces any remaining generated-secret placeholders before starting.
-
-## Running with the startup script
+Production-mode local run:
 
 ```bash
-./start.sh            # checks node/npm, installs if missing, guards ports,
-                      # exports backend/.env, boots backend+frontend, waits for health
-./start.sh --public   # additionally prints a public Cloudflare tunnel URL
-./start.sh --no-install  # fail instead of npm-installing
+npm run build && npm start   # serves API + built dashboard on PORT (default 3000)
 ```
 
-Stop with `Ctrl+C` (children are cleaned up). The script refuses to start when ports are busy and never overwrites `.env` files or databases.
-
-## Optional Cloudflare public URL setup
-
-`./start.sh --public` starts a **Cloudflare Quick Tunnel** to the local dashboard and prints the generated `https://<name>.trycloudflare.com` URL **only after the tunnel is actually created**. No account, no port forwarding, local port stays private. The URL is **temporary** (changes every restart), not a production host; the tunnel and app shut down together on `Ctrl+C`. Manual equivalent: `cloudflared tunnel --url http://localhost:5177`.
-
-## Docker build and run instructions
+Or use the guided startup scripts:
 
 ```bash
-docker build -t 9router-v3 .
-docker run -d --name 9router --env-file .env -p 3001:3001 \
-  -v 9router-data:/data --restart unless-stopped 9router-v3
+./start.sh              # installs deps if needed, checks ports, boots and waits for health
+./start.sh --public     # also opens a temporary Cloudflare Quick Tunnel URL
+./start.sh --no-install # fail instead of running npm install
+```
+
+Windows users can run `start.bat`.
+
+## Docker deployment
+
+```bash
+docker build -t ultraroute .
+docker run -d --name ultraroute --env-file .env -p 3000:3000 \
+  -v ultraroute-data:/data --restart unless-stopped ultraroute
 # or: docker compose up -d --build
-curl http://localhost:3001/api/health   # {"status":"ok",...}
+curl http://localhost:3000/api/health
 ```
 
-The image is multi-stage (`node:22-alpine`), production-only deps, non-root `appuser`, `HEALTHCHECK` on `/api/health`, binds `0.0.0.0`, respects `PORT`. No secrets are baked in. See `DEPLOYMENT.md` for details.
+The image is multi-stage (`node:22-alpine`), runs as non-root `appuser`, includes a `HEALTHCHECK` on `/api/health`, binds `0.0.0.0`, and respects `PORT`. See [`DEPLOYMENT.md`](./DEPLOYMENT.md) for reverse-proxy and VPS guidance.
 
-## Railway deployment
+## Render / Railway deployment
 
-Repo service → Dockerfile detected via `railway.toml`. Set Variables from `.env.example` (`PORT` auto-injected), attach a Volume at `/data` **or** a PostgreSQL plugin with its `DATABASE_URL`, generate a domain under Networking. Healthcheck path `/api/health` is preconfigured. Logs/redeploy under Deployments.
+- **Render:** Deploy as a Docker web service from this repository. Set environment variables from `.env.example` (leave the platform-injected `PORT`), set health check path to `/api/health`, and attach either a persistent disk at `/data` or a PostgreSQL database via `DATABASE_URL`. After pushing branding or code updates, trigger a new deploy so Render rebuilds and serves the updated `frontend/dist` bundle.
+- **Railway:** Create a service from the repository (`railway.toml` detects the Dockerfile), configure variables from `.env.example`, and attach a `/data` volume or PostgreSQL plugin (`DATABASE_URL`).
 
-## Render deployment
+## Branding assets
 
-Docker web service from the repo, env vars from `.env.example` (leave injected `PORT`), health check `/api/health`. Mount a disk at `/data` (paid) or attach Render PostgreSQL + `DATABASE_URL` (recommended). Logs tab for output, Manual Deploy for redeploys, automatic restarts on crash.
+Optimized Ultraroute brand assets live in `frontend/public/branding/` and are copied into `frontend/dist/branding/` on every Vite build:
 
-## VPS deployment
-
-Install Docker (`curl -fsSL https://get.docker.com | sh`), clone, `cp .env.example .env` (fill secrets), `docker compose up -d --build`, verify `/api/health`. Put Nginx/Caddy in front for HTTPS (proxy `127.0.0.1:3001`, disable buffering for SSE, 300s timeouts), `restart: unless-stopped` is already in compose. Full proxy sample in `DEPLOYMENT.md`.
-
-## Database initialization and migrations
-
-Automatic on boot for both dialects; nothing to run manually. SQLite file appears at `${DATA_DIR}/db/data.sqlite` on first DB touch. PostgreSQL schema syncs inside one transaction at connect. Moving SQLite→PostgreSQL: export from the dashboard first, set `DATABASE_URL`, restart, import — the stores don't auto-sync.
-
-## Updating and upgrading the project
-
-```bash
-git pull
-npm install --no-audit --no-fund   # local
-# docker:
-docker compose up -d --build
-```
-
-Migrations are additive; downgrades unsupported — restore from backup to roll back.
+- `ultraroute-logo.png` (512×512 PNG, ~124 KB) — sidebar, login page, navigation, and topology views.
+- `ultraroute-favicon.png` (128×128 PNG, ~10 KB) — browser tab icon.
 
 ## Frontend performance notes
 
-A few constraints are load-bearing — changing them reintroduces the slow first
-paint and slow tab switching this setup was tuned to avoid.
+- **Icon font:** `frontend/public/fonts/` stores static, subset Material Symbols fonts with `font-display: swap`.
+- **Request cache:** `frontend/src/shared/utils/cachedJson.js` provides short-TTL GET caching with in-flight deduplication; mutations call `invalidateCache(...)` to keep views fresh.
+- **Suspense boundary:** Placed around the `<Outlet>` in `DashboardLayout` so lazy chunk loads never unmount the sidebar or header.
+- **Static asset caching:** Content-hashed `/assets/*` files are served immutable for 1 year; `index.html` and unhashed assets stay revalidated.
+- **Outbound timeouts:** Provider calls go through `backend/src/lib/net/fetchWithTimeout.js` (default 15s) to prevent hung requests.
 
-**Icon font.** `frontend/public/fonts/` holds two *static, subset* instances of
-Material Symbols (272 KB outlined + 332 KB filled) instead of one 3.96 MB
-variable file. The subset covers exactly the icon names used in `frontend/src`.
-If you add an icon name, verify it is present, otherwise it will render as
-literal text:
+## Backup and restore
 
-```bash
-nix-shell -p python3Packages.fonttools python3Packages.brotli --run \
-  "python3 -c \"from fontTools.ttLib import TTFont; f=TTFont('frontend/public/fonts/material-symbols-outlined.woff2'); print(len(f.getGlyphOrder()))\""
-```
+- **SQLite:** Copy `${DATA_DIR}/db/data.sqlite` (or `docker cp <container>:/data/db/data.sqlite ./backup-$(date +%F).sqlite`).
+- **PostgreSQL:** Use provider snapshots or `pg_dump`.
 
-Both faces use `font-display: swap` deliberately. Do **not** switch to `block`:
-`block` holds icons invisible for 3s and then paints the ligature name
-("progress_activity") in the fallback face at full text size, which is how icon
-names previously appeared as oversized words.
-
-**Request cache.** `frontend/src/shared/utils/cachedJson.js` provides a short-TTL
-GET cache with in-flight deduplication. Pages must invalidate on mutation —
-`invalidateCache("/api/settings")` after a write, `refresh({ force: true })` to
-bypass the cache. Read-modify-write flows must pass `force: true` when reading
-so they cannot clobber a concurrent update with a stale snapshot. Plain
-`fetch(..., { cache: "no-store" })` on a GET defeats this and is the reason tab
-switches used to refire a dozen requests.
-
-**Suspense boundary.** The boundary lives in `DashboardLayout`, around the
-`<Outlet>` only. Do not wrap the whole router in `Suspense`, or a lazy chunk
-loading will unmount the sidebar and header and flash a full-screen fallback.
-
-**Static asset caching.** `backend/src/server.ts` sets `immutable` +
-`max-age=31536000` on content-hashed `/assets/*`, one week on fonts, and
-`max-age=0, must-revalidate` on `index.html`. Express defaults to `max-age=0`,
-which forces a full re-download of every chunk and the icon font on each load.
-
-**Outbound timeouts.** Provider calls go through
-`backend/src/lib/net/fetchWithTimeout.js` (default 15s) so a stalled upstream
-degrades to an error instead of holding a dashboard request open forever.
-
-## Backup and restore guidance
-
-SQLite: `docker cp 9router:/data/db/data.sqlite ./backup-$(date +%F).sqlite` (or copy the volume). PostgreSQL: provider snapshots + `pg_dump`. Keep 7+ daily copies; always back up before upgrades; test restores.
-
-## Troubleshooting common errors
+## Troubleshooting
 
 | Symptom | Fix |
 |---|---|
-| Port busy on `./start.sh` | Stop the other instance first (script refuses duplicates by design) |
+| Port busy on `./start.sh` | Stop the existing instance first |
 | Login loops | Set `INITIAL_PASSWORD` in `backend/.env` and restart |
-| Data "gone" | Check which `DATA_DIR` is active: `backend/.env` (script/Docker) vs `~/.9router-v3` (bare `npm run dev`) |
-| `/api/health` fails | Backend down — read terminal/Docker logs |
-| Model 401/403/429 | Provider credential/quota issue — reconnect in dashboard; app is fine |
-| PG boot error | Fix `DATABASE_URL` or unset it for SQLite (fail-fast by design) |
-| Tunnel URL never prints | `start.sh` only prints after creation; check network egress to Cloudflare |
+| Old logo or UI on Render | Push latest changes and trigger a fresh Render deploy |
+| Data missing after switching modes | Verify `DATA_DIR` and whether `DATABASE_URL` is set |
+| Model 401/403/429 | Check provider API key, OAuth connection, or quota in the dashboard |
+| PostgreSQL boot error | Verify `DATABASE_URL` or unset it to use SQLite (fail-fast by design) |
 
-## Development and contribution instructions
+## Development and testing
 
-- Backend: `npm run backend` (tsx watch, `backend/src/server.ts`). Frontend: `npm run frontend` (Vite, `frontend/src`).
-- Path alias `@/` maps to `src/` in each workspace (backend resolves via `bin/alias-loader.mjs`, cwd must be `backend/`).
-- DB access only through `backend/src/lib/db` (`getAdapter()`); never open SQLite directly. KV scopes for simple records; repos for tables.
-- Chat routing: `backend/src/sse/handlers/chat.js` → `open-sse/handlers/chatCore.js` → provider executors. Model util rules live in `backend/src/lib/models/eligibility.js` + `frontend/src/shared/utils/modelEligibility.js` — keep them in sync.
-- Run `npm run build` (tsc + vite) before submitting; keep UI to existing theme tokens/components.
+```bash
+npm test             # runs backend + frontend test suites
+npm run lint:js      # JS syntax verification
+npm run build        # compiles backend TypeScript + frontend Vite bundle
+```
 
-## Donate
-
-If this fork helps your work: [PayPal — paypal.me/selaris](https://www.paypal.com/paypalme/selaris)
+- DB access goes strictly through `backend/src/lib/db` (`getAdapter()`).
+- Chat routing: `backend/src/sse/handlers/chat.js` → `open-sse/handlers/chatCore.js` → provider executors.
+- Model eligibility rules stay in sync across `backend/src/lib/models/eligibility.js` and `frontend/src/shared/utils/modelEligibility.js`.
 
 ## License and Attribution
 
-MIT — see [`LICENSE`](./LICENSE). Routing engine: [decolua/9router](https://github.com/decolua/9router); V2 rewrite: [ahwanulm/9router-v2](https://github.com/ahwanulm/9router-v2); V3 continuation: **codestorm**.
+MIT — see [`LICENSE`](./LICENSE). Original routing engine: [decolua/9router](https://github.com/decolua/9router); V2 rewrite: [ahwanulm/9router-v2](https://github.com/ahwanulm/9router-v2); V3 continuation: **codestorm**; current fork: **Ultraroute**.

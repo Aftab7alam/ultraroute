@@ -63,9 +63,9 @@ export class IFlowExecutor extends BaseExecutor {
       "x-iflow-signature": signature
     };
 
-    // Add authorization
-    if (credentials.apiKey) {
-      headers["Authorization"] = `Bearer ${credentials.apiKey}`;
+    // Add authorization (supports both API-key and OAuth accessToken connections)
+    if (apiKey) {
+      headers["Authorization"] = `Bearer ${apiKey}`;
     }
 
     // Add streaming header

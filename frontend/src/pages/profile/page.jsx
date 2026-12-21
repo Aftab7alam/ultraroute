@@ -641,7 +641,7 @@ export default function ProfilePage() {
       const anchor = document.createElement("a");
       const stamp = new Date().toISOString().replace(/[.:]/g, "-");
       anchor.href = url;
-      anchor.download = `9router-backup-${stamp}.json`;
+      anchor.download = `ultraroute-backup-${stamp}.json`;
       document.body.appendChild(anchor);
       anchor.click();
       document.body.removeChild(anchor);
@@ -943,7 +943,7 @@ export default function ProfilePage() {
               <div className="flex flex-col gap-2">
                 <label className="font-medium text-sm sm:text-base">Issuer URL</label>
                 <Input
-                  placeholder="https://auth.example.com/application/o/9router/"
+                  placeholder="https://auth.example.com/application/o/ultraroute/"
                   value={oidcForm.oidcIssuerUrl}
                   onChange={(e) => updateOidcForm("oidcIssuerUrl", e.target.value)}
                   disabled={loading || oidcLoading}
@@ -953,7 +953,7 @@ export default function ProfilePage() {
               <div className="flex flex-col gap-2">
                 <label className="font-medium text-sm sm:text-base">Client ID</label>
                 <Input
-                  placeholder="9router-dashboard"
+                  placeholder="ultraroute-dashboard"
                   value={oidcForm.oidcClientId}
                   onChange={(e) => updateOidcForm("oidcClientId", e.target.value)}
                   disabled={loading || oidcLoading}
@@ -1241,8 +1241,8 @@ export default function ProfilePage() {
 
                 <div className="flex items-start sm:items-center justify-between gap-4 pt-2 border-t border-border/50">
                   <div className="flex-1 min-w-0">
-                    <p className="font-medium text-sm sm:text-base">Auto Inject to 9router</p>
-                    <p className="text-xs sm:text-sm text-text-muted">Automatically add newly generated CodeBuddy API keys to 9router connections.</p>
+                    <p className="font-medium text-sm sm:text-base">Auto Inject to Ultraroute</p>
+                    <p className="text-xs sm:text-sm text-text-muted">Automatically add newly generated CodeBuddy API keys to Ultraroute connections.</p>
                   </div>
                   <Toggle
                     checked={automationForm.codebuddy_auto_9router}

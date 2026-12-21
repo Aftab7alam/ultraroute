@@ -1,4 +1,4 @@
-# Adding an OAuth Provider to 9Router V3
+# Adding an OAuth Provider to Ultraroute
 
 This guide explains how to add a new OAuth provider using the registry workflow.
 Read it together with the capability matrix from `GET /api/oauth/providers`.

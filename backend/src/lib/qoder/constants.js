@@ -62,3 +62,25 @@ MIGfMA0GCSqGSIb3DQEBAQUAA4GNADCBiQKBgQDA8iMH5c02LilrsERw9t6Pv5Nc
 6HRkPJ7S236FZz73In/KVuLnwI8JJ2CbuJap8kvheCCZpmAWpb/cPx/3Vr/J6I17
 XcW+ML9FoCI6AOvOzwIDAQAB
 -----END PUBLIC KEY-----`;
+
+/**
+ * Return true when a credential matches Qoder's Personal Access Token prefix (`pt-`).
+ * Used to keep Qoder PATs strictly routed to Qoder OpenAPI (never DashScope).
+ * @param {string} token
+ * @returns {boolean}
+ */
+export function isQoderPat(token) {
+  return typeof token === "string" && token.trim().startsWith("pt-");
+}
+
+/**
+ * Resolve the active Qoder bearer token from either OAuth (`accessToken`)
+ * or Personal Access Token (`apiKey`) connections.
+ * @param {object} credentials
+ * @returns {string}
+ */
+export function resolveQoderToken(credentials) {
+  const raw = credentials?.accessToken || credentials?.apiKey || "";
+  return typeof raw === "string" ? raw.trim() : "";
+}
+

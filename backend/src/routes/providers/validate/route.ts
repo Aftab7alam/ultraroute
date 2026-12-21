@@ -7,11 +7,8 @@ import { openaiToCommandCode } from "../../../../open-sse/translator/request/ope
 import { PROVIDER_ENDPOINTS } from "../../../shared/constants/config.js";
 import { normalizeProviderId } from "../../../lib/providerNormalization.js";
 import { fetchWithTimeout } from "../../../lib/net/fetchWithTimeout.js";
-
-const fetchWithTimeout = (url, options = {}, timeout = 10000) => {
-  const signal = options.signal || AbortSignal.timeout(timeout);
-  return fetch(url, { ...options, signal });
-};
+import { validateExternalBaseUrl } from "../../../lib/net/safeUrl.js";
+import { QODER_USERINFO_URL } from "../../../lib/qoder/constants.js";
 
 async function readResponseError(response) {
   const text = await response.text().catch(() => "");
@@ -162,6 +159,7 @@ export async function POST_handler(req, res) {
             stream: false,
             messages: [{ role: "user", content: "ping" }],
           }),
+          timeoutMs: 10000,
         });
         isValid = chatRes.ok || isReachableInferenceStatus(chatRes.status);
         return res.json({
@@ -656,6 +654,131 @@ export async function POST_handler(req, res) {
             isValid = true;
           }
           break;
+        }
+
+        case "qoder": {
+          // Validate Qoder Personal Access Token (pt-...) or bearer token against
+          // Qoder OpenAPI userinfo — never route pt- tokens to DashScope.
+          const token = String(apiKey || "").trim();
+          const probeRes = await fetchWithTimeout(QODER_USERINFO_URL, {
+            method: "GET",
+            headers: {
+              Authorization: `Bearer ${token}`,
+              Accept: "application/json",
+            },
+            timeoutMs: 10000,
+          });
+          if (probeRes.ok) {
+            const profile = await probeRes.json().catch(() => ({}));
+            const userId = profile?.user_id || profile?.id || "";
+            const email = profile?.email || "";
+            const name = profile?.name || profile?.display_name || "";
+            return res.json({
+              valid: true,
+              error: null,
+              keyVerified: true,
+              ...(userId || email || name
+                ? { profile: { userId, email, name } }
+                : {}),
+            });
+          }
+          isValid = false;
+          keyVerified = false;
+          if (isAuthFailure(probeRes.status)) {
+            error = "Invalid Qoder Personal Access Token or OAuth token";
+          } else {
+            error = `Qoder validation failed (HTTP ${probeRes.status})`;
+          }
+          break;
+        }
+
+        case "codebuddy":
+        case "cb": {
+          const cbRes = await fetchWithTimeout("https://www.codebuddy.ai/v2/chat/completions", {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              Accept: "application/json",
+              "X-Api-Key": apiKey,
+              "X-Requested-With": "XMLHttpRequest",
+              "User-Agent": "CLI/1.0.7 CodeBuddy/1.0.7",
+            },
+            body: JSON.stringify({
+              model: "default-model",
+              messages: [
+                { role: "system", content: "You are a helpful assistant." },
+                { role: "user", content: "ping" },
+              ],
+              max_tokens: 1,
+              stream: false,
+            }),
+            timeoutMs: 10000,
+          });
+          isValid = cbRes.status !== 401 && cbRes.status !== 403;
+          error = isValid ? null : "Invalid CodeBuddy API key";
+          if (cbRes.status === 429) {
+            const bodyText = await cbRes.text().catch(() => "");
+            if (bodyText.includes("trial version is not yet") || bodyText.includes("14017")) {
+              isValid = false;
+              error = "Trial not activated (Login via Web first)";
+            } else if (bodyText.includes("quota") || bodyText.includes("exhausted")) {
+              isValid = false;
+              error = "Quota exhausted";
+            }
+          }
+          break;
+        }
+
+        case "gitlab": {
+          const urlCheck = validateExternalBaseUrl(providerSpecificData?.baseUrl, "https://gitlab.com");
+          if (!urlCheck.ok) {
+            return res.status(400).json({ valid: false, error: urlCheck.error });
+          }
+          const glRes = await fetchWithTimeout(`${urlCheck.baseUrl}/api/v4/user`, {
+            method: "GET",
+            headers: {
+              "Private-Token": String(apiKey || "").trim(),
+              Accept: "application/json",
+            },
+            timeoutMs: 10000,
+          });
+          if (glRes.ok) {
+            isValid = true;
+            keyVerified = true;
+          } else {
+            isValid = false;
+            keyVerified = false;
+            error = isAuthFailure(glRes.status)
+              ? "Invalid GitLab Personal Access Token"
+              : `GitLab validation failed (HTTP ${glRes.status})`;
+          }
+          break;
+        }
+
+        case "iflow": {
+          const token = String(apiKey || "").trim();
+          const ifRes = await fetchWithTimeout(
+            `https://iflow.cn/api/oauth/getUserInfo?accessToken=${encodeURIComponent(token)}`,
+            { method: "GET", timeoutMs: 10000 }
+          );
+          if (ifRes.ok) {
+            isValid = true;
+            keyVerified = true;
+          } else {
+            isValid = false;
+            keyVerified = false;
+            error = isAuthFailure(ifRes.status)
+              ? "Invalid iFlow token"
+              : `iFlow validation failed (HTTP ${ifRes.status})`;
+          }
+          break;
+        }
+
+        case "kiro": {
+          return res.status(400).json({
+            valid: false,
+            error: "Kiro uses OAuth or token import — use the Connect / Import Token flow instead of API key validation.",
+          });
         }
 
         default: {

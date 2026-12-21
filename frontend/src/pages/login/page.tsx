@@ -1,7 +1,6 @@
 import React, { useState, useEffect } from "react";
 import { useNavigate } from 'react-router-dom';
 import { SignInPage } from "@/components/ui/sign-in";
-import { GITHUB_CONFIG } from "@/shared/constants/config";
 
 export default function LoginPage() {
   const [password, setPassword] = useState("");
@@ -127,7 +126,7 @@ export default function LoginPage() {
     <SignInPage
       title={
         <span className="font-semibold tracking-tight text-zinc-900 dark:text-zinc-50">
-          9Router <span className="font-light text-zinc-400">V3</span>
+          Ultraroute
         </span>
       }
       description={
@@ -137,8 +136,6 @@ export default function LoginPage() {
             ? "Password login is not configured on this instance"
             : "Enter your dashboard password to continue"
       }
-      donateUrl={GITHUB_CONFIG.donateUrl}
-      donateQrSrc="/images/paypal-donate-qr.svg"
       password={password}
       setPassword={setPassword}
       onSignIn={handleLogin}

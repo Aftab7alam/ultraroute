@@ -1,4 +1,4 @@
-# 9Router V3 Linux Deployment
+# Ultraroute Linux Deployment
 
 This guide covers a manual production deployment on Debian, Ubuntu, or Armbian using systemd and Nginx. Railway users should follow the deployment steps in the main README instead.
 
@@ -79,7 +79,7 @@ Create `/etc/systemd/system/9router-v3.service`:
 
 ```ini
 [Unit]
-Description=9Router V3 Backend
+Description=Ultraroute Backend
 After=network.target
 
 [Service]

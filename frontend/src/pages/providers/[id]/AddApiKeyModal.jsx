@@ -28,10 +28,22 @@ export default function AddApiKeyModal({ isOpen, provider, providerName, isCompa
   const isOllamaLocal = provider === "ollama-local";
   const isCookie = authType === "cookie";
   const isXaiApiKey = provider === "xai" && !isCookie;
-  const credentialLabel = isCookie ? "Cookie Value" : "API Key";
+  const isQoderPatMode = provider === "qoder" && !isCookie;
+  const isGitlabPatMode = provider === "gitlab" && !isCookie;
+  const credentialLabel = isCookie
+    ? "Cookie Value"
+    : isQoderPatMode || isGitlabPatMode
+      ? "Personal Access Token"
+      : "API Key";
   const credentialPlaceholder = isCookie
     ? (provider === "grok-web" ? "sso=xxxxx... or just the raw value" : "eyJhbGciOi...")
-    : (isXaiApiKey ? "xai-..." : "");
+    : isXaiApiKey
+      ? "xai-..."
+      : isQoderPatMode
+        ? "pt-..."
+        : isGitlabPatMode
+          ? "glpat-..."
+          : "";
 
   const isAzure = provider === "azure";
   const isCloudflareAi = provider === "cloudflare-ai";
@@ -313,6 +325,16 @@ export default function AddApiKeyModal({ isOpen, provider, providerName, isCompa
         {isXaiApiKey && (
           <p className="text-xs text-text-muted">
             Use a direct xAI API key from console.x.ai. This is separate from Grok Build OAuth.
+          </p>
+        )}
+        {isQoderPatMode && (
+          <p className="text-xs text-text-muted">
+            Validated against <code>openapi.qoder.sh/api/v1/userinfo</code> (never routed to DashScope). Live chat via <code>api3.qoder.sh</code> with a PAT is unverified until tested with a real token.
+          </p>
+        )}
+        {isGitlabPatMode && (
+          <p className="text-xs text-text-muted">
+            Requires a GitLab Personal Access Token with <code>api</code>, <code>read_user</code>, and <code>ai_features</code> scopes.
           </p>
         )}
         {isCookie && authHint && (

@@ -21,6 +21,8 @@ import {
 import { buildClineHeaders } from "@/shared/utils/clineAuth";
 import { apiTypeOf, buildCompatibleChatUrl, buildCompatibleModelsUrl } from "@/lib/net/compatibleUrl";
 import { buildChatProbeBody, validateChatProbeResponse } from "@/lib/models/kindProbes.js";
+import { validateExternalBaseUrl } from "@/lib/net/safeUrl.js";
+import { QODER_USERINFO_URL } from "@/lib/qoder/constants.js";
 
 async function readResponseError(response) {
   const text = await response.text().catch(() => "");
@@ -93,7 +95,7 @@ const OAUTH_TEST_CONFIG = {
     method: "GET",
     authHeader: "Authorization",
     authPrefix: "Bearer ",
-    extraHeaders: { "User-Agent": "9Router", "Accept": "application/vnd.github+json" },
+    extraHeaders: { "User-Agent": "Ultraroute", "Accept": "application/vnd.github+json" },
   },
   iflow: {
     // iFlow getUserInfo requires accessToken as query param, not header
@@ -121,7 +123,12 @@ const OAUTH_TEST_CONFIG = {
   },
   cline: { refreshable: true },
   gitlab: {
-    // Test by hitting the GitLab user API — requires api or read_user scope
+    // Test by hitting the GitLab user API — requires api or read_user scope.
+    // Respects self-hosted providerSpecificData.baseUrl when safe.
+    buildUrl: (_token, connection) => {
+      const check = validateExternalBaseUrl(connection?.providerSpecificData?.baseUrl, "https://gitlab.com");
+      return check.ok ? `${check.baseUrl}/api/v4/user` : null;
+    },
     url: "https://gitlab.com/api/v4/user",
     method: "GET",
     authHeader: "Authorization",
@@ -335,7 +342,10 @@ async function testOAuthConnection(connection, effectiveProxy = null) {
   }
 
   try {
-    const testUrl = config.buildUrl ? config.buildUrl(accessToken) : config.url;
+    const testUrl = config.buildUrl ? config.buildUrl(accessToken, connection) : config.url;
+    if (!testUrl) {
+      return { valid: false, error: "Configured provider base URL is invalid or not allowed", refreshed };
+    }
     const headers = config.noAuth
       ? { ...config.extraHeaders }
       : { [config.authHeader]: `${config.authPrefix}${accessToken}`, ...config.extraHeaders };
@@ -745,6 +755,55 @@ async function testApiKeyConnection(connection, effectiveProxy = null) {
         }
         
         return { valid, error: errorMessage };
+      }
+      case "qoder": {
+        const token = String(connection.apiKey || "").trim();
+        if (!token) return { valid: false, error: "Missing Qoder Personal Access Token" };
+        const res = await fetchWithConnectionProxy(QODER_USERINFO_URL, {
+          method: "GET",
+          headers: {
+            Authorization: `Bearer ${token}`,
+            Accept: "application/json",
+          },
+        }, effectiveProxy);
+        if (res.ok) {
+          const profile = await res.json().catch(() => ({}));
+          const userId = profile?.user_id || profile?.id || "";
+          const email = profile?.email || "";
+          const name = profile?.name || profile?.display_name || "";
+          const psdUpdate = {};
+          if (userId) psdUpdate.userId = userId;
+          if (email) psdUpdate.email = email;
+          if (name) psdUpdate.name = name;
+          return {
+            valid: true,
+            error: null,
+            ...(Object.keys(psdUpdate).length > 0
+              ? { refreshed: true, newTokens: { providerSpecificData: psdUpdate } }
+              : {}),
+          };
+        }
+        return {
+          valid: false,
+          error: isAuthFailure(res.status)
+            ? "Invalid Qoder Personal Access Token"
+            : `Qoder returned HTTP ${res.status}`,
+        };
+      }
+      case "gitlab": {
+        const urlCheck = validateExternalBaseUrl(connection.providerSpecificData?.baseUrl, "https://gitlab.com");
+        if (!urlCheck.ok) return { valid: false, error: urlCheck.error };
+        const res = await fetchWithConnectionProxy(`${urlCheck.baseUrl}/api/v4/user`, {
+          method: "GET",
+          headers: {
+            "Private-Token": String(connection.apiKey || "").trim(),
+            Accept: "application/json",
+          },
+        }, effectiveProxy);
+        return {
+          valid: res.ok,
+          error: res.ok ? null : (isAuthFailure(res.status) ? "Invalid GitLab Personal Access Token" : `GitLab returned HTTP ${res.status}`),
+        };
       }
       case "leonardo": {
         const { refreshLeonardoToken } = await import("open-sse/services/tokenRefresh.js");

@@ -1,5 +1,7 @@
 
 import { createProviderConnection } from "../../../../models/index.js";
+import { validateExternalBaseUrl } from "../../../../lib/net/safeUrl.js";
+import { fetchWithTimeout } from "../../../../lib/net/fetchWithTimeout.js";
 
 const GITLAB_DEFAULT_BASE = "https://gitlab.com";
 
@@ -21,16 +23,20 @@ export async function POST_handler(req, res) {
       return res.status(400).json({ error: "Personal Access Token is required" });
     }
 
-    const base = (baseUrl?.trim() || GITLAB_DEFAULT_BASE).replace(/\/$/, "");
+    const urlCheck = validateExternalBaseUrl(baseUrl, GITLAB_DEFAULT_BASE);
+    if (!urlCheck.ok) {
+      return res.status(400).json({ error: urlCheck.error });
+    }
+    const base = urlCheck.baseUrl;
 
     // Verify token by fetching current user
-    const userRes = await fetch(`${base}/api/v4/user`, {
+    const userRes = await fetchWithTimeout(`${base}/api/v4/user`, {
       headers: { "Private-Token": token.trim(), Accept: "application/json" },
+      timeoutMs: 10000,
     });
 
     if (!userRes.ok) {
-      const err = await userRes.text();
-      return res.status(401).json({ error: `GitLab token verification failed: ${err}` });
+      return res.status(401).json({ error: `GitLab token verification failed (HTTP ${userRes.status})` });
     }
 
     const user = await userRes.json();

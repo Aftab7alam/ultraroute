@@ -154,8 +154,20 @@ export default function ProviderDetailPage() {
   const isAnthropicCompatible = isAnthropicCompatibleProvider(providerId);
   const isCompatible = isOpenAICompatible || isAnthropicCompatible;
   const hasDualAuthModes = !isCompatible && isOAuth && supportsApiKeyAuth;
-  const oauthConnectionLabel = providerId === "xai" ? "Grok Build OAuth" : "OAuth";
-  const apiKeyConnectionLabel = providerId === "xai" ? "xAI API Key" : "API Key";
+  const oauthConnectionLabel = providerId === "xai"
+    ? "Grok Build OAuth"
+    : providerId === "qoder"
+      ? "Qoder Device OAuth"
+      : providerId === "gitlab"
+        ? "GitLab OAuth / PAT"
+        : "OAuth";
+  const apiKeyConnectionLabel = providerId === "xai"
+    ? "xAI API Key"
+    : providerId === "qoder"
+      ? "Personal Access Token (pt-...)"
+      : providerId === "gitlab"
+        ? "GitLab PAT"
+        : "API Key";
   const thinkingConfig = AI_PROVIDERS[providerId]?.thinkingConfig || THINKING_CONFIG.extended;
   
   const providerStorageAlias = isCompatible ? providerId : providerAlias;

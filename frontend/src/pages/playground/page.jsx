@@ -725,7 +725,7 @@ export default function PlaygroundPage() {
                 <span className="material-symbols-outlined text-[26px]">science</span>
               </div>
               <p className="text-sm font-semibold text-text-main">Test any configured model</p>
-              <p className="mt-1 text-xs text-text-muted">Pick a provider and model above, then send a message. Requests go through the normal 9Router routing.</p>
+              <p className="mt-1 text-xs text-text-muted">Pick a provider and model above, then send a message. Requests go through the normal Ultraroute routing.</p>
             </div>
           ) : messages.map((m) => (
             <div key={m.id} className={`flex ${m.role === "user" ? "justify-end" : "justify-start"}`}>

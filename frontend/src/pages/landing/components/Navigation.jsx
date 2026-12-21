@@ -15,7 +15,7 @@ export default function Navigation() {
           onClick={() => navigate("/")}
           aria-label="Navigate to home"
         >
-          <img src="/branding/ultraroute-logo.png" alt="Ultraroute" className="size-8 rounded-lg object-cover" />
+          <img src="/branding/ultraroute-logo.png" alt="Ultraroute" width={32} height={32} className="size-8 shrink-0 rounded-lg object-cover" />
           <h2 className="text-white text-xl font-bold tracking-tight">Ultraroute</h2>
         </button>
 

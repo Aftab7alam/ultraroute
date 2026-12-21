@@ -31,6 +31,8 @@ import { proxyAwareFetch } from "../utils/proxyFetch.js";
 import {
   QODER_CHAT_URL_ENCODED,
   QODER_MODEL_MAP,
+  isQoderPat,
+  resolveQoderToken,
 } from "@/lib/qoder/constants.js";
 import { getQoderModelConfig, resolveQoderModels } from "../services/qoderModels.js";
 
@@ -340,20 +342,22 @@ export class QoderExecutor extends BaseExecutor {
     const url = this.buildUrl();
 
     const psd = credentials?.providerSpecificData || {};
-    if (!psd.userId) {
-      // No user id → no way to sign. Surface a 401 so the dashboard nudges
-      // the user back to OAuth.
+    const authToken = resolveQoderToken(credentials);
+    if (!authToken) {
+      // Clean 401 so chatCore prompts reconnection instead of bubbling cosy.js's throw as 500.
       const fakeResp = new Response(
-        JSON.stringify({ error: { message: "qoder credential is missing userId; reconnect the account" } }),
+        JSON.stringify({ error: { message: "qoder credential is missing accessToken or PAT; reconnect the account" } }),
         { status: 401, headers: { "Content-Type": "application/json" } },
       );
       return { response: fakeResp, url, headers: {}, transformedBody: body };
     }
-    if (!credentials?.accessToken) {
-      // Same shape as the userId guard — clean 401 so chatCore reports
-      // "reconnect" rather than bubbling cosy.js's synchronous throw as 500.
+    if (!psd.userId) {
+      // No user id → no way to sign COSY headers. Never misroute pt- tokens to DashScope.
+      const hint = isQoderPat(authToken)
+        ? "Qoder PAT connection is missing userId from openapi.qoder.sh/api/v1/userinfo; re-validate the PAT (live PAT chat via api3.qoder.sh is unverified)."
+        : "qoder credential is missing userId; reconnect the account";
       const fakeResp = new Response(
-        JSON.stringify({ error: { message: "qoder credential is missing accessToken; reconnect the account" } }),
+        JSON.stringify({ error: { message: hint } }),
         { status: 401, headers: { "Content-Type": "application/json" } },
       );
       return { response: fakeResp, url, headers: {}, transformedBody: body };
@@ -382,7 +386,7 @@ export class QoderExecutor extends BaseExecutor {
         url,
         {
           userId: psd.userId,
-          authToken: credentials.accessToken,
+          authToken,
           name: credentials.displayName || "",
           email: credentials.email || "",
           machineId: psd.machineId || "",

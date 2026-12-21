@@ -467,7 +467,7 @@ function CodeBuddyTab() {
 
   const handleBulkAddTo9Router = async () => {
     const providerName = providerNames[targetProvider] || "CodeBuddy";
-    if (!confirm(`Inject all Ready ${providerName} accounts into 9router?`)) return;
+    if (!confirm(`Inject all Ready ${providerName} accounts into Ultraroute?`)) return;
     try {
       const res = await fetch("/api/automation/codebuddy", {
         method: "POST",
@@ -488,7 +488,7 @@ function CodeBuddyTab() {
 
   const handleSingleDelete = async (id) => {
     if (!confirm("Delete this account?")) return;
-    const deleteFrom9router = confirm("Also delete this account connection from 9Router?");
+    const deleteFrom9router = confirm("Also delete this account connection from Ultraroute?");
     const deletedAcc = accounts.find(a => a.id === id);
     try {
       await fetch(`/api/automation/codebuddy/${id}`, {
@@ -509,7 +509,7 @@ function CodeBuddyTab() {
   const handleBulkDelete = async (statuses, ids = null) => {
     const label = ids ? `${ids.length} selected accounts` : `all accounts with status: ${statuses.join(", ")}`;
     if (!confirm(`Delete ${label}?`)) return;
-    const deleteFrom9router = confirm("Also delete these account connections from 9Router?");
+    const deleteFrom9router = confirm("Also delete these account connections from Ultraroute?");
     const deletedEmailsList = accounts
       .filter(a => ids ? ids.includes(a.id) : (a.provider === targetProvider && statuses.includes(a.api_key_status)))
       .map(a => a.email.toLowerCase());
@@ -684,7 +684,7 @@ function CodeBuddyTab() {
                     <Toggle checked={debugMode} onChange={setDebugMode} />
                   </div>
                   <div className="flex items-center justify-between gap-4">
-                    <span className="text-xs font-medium text-text-main">Auto Inject to 9router</span>
+                    <span className="text-xs font-medium text-text-main">Auto Inject to Ultraroute</span>
                     <Toggle checked={auto9Router} onChange={setAuto9Router} />
                   </div>
                 </div>
@@ -978,7 +978,7 @@ function CodeBuddyTab() {
                 Run All Pending
               </Button>
               <Button variant="secondary" size="sm" onClick={handleBulkAddTo9Router}>
-                ⚡ Add All Ready → 9router
+                ⚡ Add All Ready → Ultraroute
               </Button>
               <Button variant="danger" size="sm" onClick={() => handleBulkDelete(["pending", "failed"])}>
                 🗑 Delete Pending/Failed
@@ -1110,7 +1110,7 @@ function CodeBuddyTab() {
                             className="inline-flex items-center gap-0.5 text-[11px] font-bold text-green-400 hover:text-green-300 hover:underline transition-all cursor-pointer"
                           >
                             <span className="material-symbols-outlined text-[13px]">add_link</span>
-                            +9router
+                            +Ultraroute
                           </button>
                         )}
                         <button
