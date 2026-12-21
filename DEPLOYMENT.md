@@ -1,10 +1,10 @@
-# 9Router V3 — Production Deployment Guide
+# Ultraroute — Production Deployment Guide
 
 Single-service deployment: one Node process serves **both** the API (`/api`, `/v1`, `/v1beta`)
 and the built dashboard SPA from `frontend/dist`. No separate frontend server in production.
 
 - **Stack:** Node 22 · Express 5 backend (`backend/`, TS compiled to `backend/dist`) · Vite + React dashboard (`frontend/`, built to `frontend/dist`)
-- **Container port:** `3001` by default, overridable via `PORT` (PaaS platforms inject it)
+- **Container port:** `3000` by default, overridable via `PORT` (PaaS platforms inject it)
 - **Health endpoint (no auth):** `GET /api/health` → `{"status":"ok",...}`
 - **Database:** SQLite by default (`${DATA_DIR}/db/data.sqlite`), PostgreSQL when `DATABASE_URL` is set. Migrations run automatically at startup (`runMigrationOnce`) — never destructive.
 
@@ -21,7 +21,7 @@ Copy `.env.example` to `.env` and set secrets. Never commit `.env`.
 | Variable | Required | Purpose |
 |---|---|---|
 | `INITIAL_PASSWORD` | **Yes (first boot)** | Dashboard password until changed in-app |
-| `PORT` | No (default `3001`) | Container listen port; Railway/Render inject automatically |
+| `PORT` | No (default `3000`) | Container listen port; Railway/Render inject automatically |
 | `NODE_ENV` | No (`production` set in image) | `production` outside dev |
 | `DATA_DIR` | No (default `/data`) | SQLite dir, logs, runtime files |
 | `JWT_SECRET` / `API_KEY_SECRET` | Recommended | Auto-generated + persisted under `DATA_DIR` if unset; set explicitly for multi-instance |
@@ -41,7 +41,7 @@ docker build -t 9router-v3 .
 # Run (SQLite, persistent volume)
 docker run -d --name 9router \
   --env-file .env \
-  -p 3001:3001 \
+  -p 3000:3000 \
   -v 9router-data:/data \
   --restart unless-stopped \
   9router-v3
@@ -57,12 +57,12 @@ Verify:
 
 ```bash
 docker ps                          # STATUS should become healthy (~60s)
-curl http://localhost:3001/api/health
-curl -s http://localhost:3001/ | head -c 200   # dashboard HTML
+curl http://localhost:3000/api/health
+curl -s http://localhost:3000/ | head -c 200   # dashboard HTML
 docker logs 9router | grep -iE "error|secret|key|token"  # no secrets expected
 ```
 
-Then open `http://localhost:3001`, log in with `INITIAL_PASSWORD`, connect a provider,
+Then open `http://localhost:3000`, log in with `INITIAL_PASSWORD`, connect a provider,
 and confirm **Playground** (`/dashboard/playground`) and **Models → Test** work.
 
 ## 4. Database setup
@@ -113,7 +113,7 @@ sudo usermod -aG docker $USER && newgrp docker
 git clone <your-repo-url> 9router-v3 && cd 9router-v3
 cp .env.example .env && nano .env   # set INITIAL_PASSWORD + secrets
 docker compose up -d --build
-curl http://localhost:3001/api/health
+curl http://localhost:3000/api/health
 ```
 
 Reverse proxy (Nginx example, dashboard + streaming API):
@@ -122,7 +122,7 @@ Reverse proxy (Nginx example, dashboard + streaming API):
 server {
   listen 80; server_name 9router.example.com;
   location / {
-    proxy_pass http://127.0.0.1:3001;
+    proxy_pass http://127.0.0.1:3000;
     proxy_set_header Host $host;
     # SSE streaming needs buffering off + long timeouts
     proxy_buffering off; proxy_cache off; proxy_read_timeout 300s;
@@ -146,7 +146,7 @@ docker inspect 9router | grep -A5 Health
 
 | Symptom | Cause / fix |
 |---|---|
-| `EADDRINUSE` / won't start | Host port taken — change `-p HOST:3001` or `HOST_PORT` |
+| `EADDRINUSE` / won't start | Host port taken — change `-p HOST:3000` or `HOST_PORT` |
 | Login loops / can't log in | `INITIAL_PASSWORD` unset and no password stored — set it and restart |
 | Data gone after recreate | `/data` not mounted — add the volume (SQLite is file-based) |
 | `/api/health` fails, models 5xx | Upstream/provider issue — check provider connections in dashboard, not fatal to boot |

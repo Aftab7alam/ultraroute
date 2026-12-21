@@ -258,7 +258,7 @@ export default function ProvidersPage() {
     return { connected, error, total, errorCode, errorTime, allDisabled };
   };
 
-  // Toggle all connections for a provider on/off
+  // Toggle all connections for a provider on/off (cascades to associated models server-side)
   const handleToggleProvider = async (providerId, authType, newActive) => {
     const providerConns = connections.filter(
       (c) => c.provider === providerId && c.authType === authType,
@@ -270,16 +270,43 @@ export default function ProvidersPage() {
           : c,
       ),
     );
-    await Promise.allSettled(
-      providerConns.map((c) =>
-        fetch(`/api/providers/${c.id}`, {
+    const results = await Promise.allSettled(
+      providerConns.map(async (c) => {
+        const res = await fetch(`/api/providers/${c.id}`, {
           method: "PUT",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ isActive: newActive }),
-        }),
-      ),
+        });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        return res.json().catch(() => ({}));
+      }),
     );
     invalidateCache("/api/providers");
+    invalidateCache("/api/models/disabled");
+    invalidateCache("/api/combos");
+
+    const failedCount = results.filter((r) => r.status === "rejected").length;
+    if (failedCount > 0) {
+      notify.error(`Failed to update ${failedCount} connection(s)`);
+      return;
+    }
+    const lastCascade = [...results]
+      .reverse()
+      .find((r) => r.status === "fulfilled" && r.value?.modelCascade)?.value?.modelCascade;
+    const count = lastCascade?.affectedCount || 0;
+    if (!newActive) {
+      notify.info(
+        count > 0
+          ? `Provider disabled along with ${count} associated model${count === 1 ? "" : "s"}.`
+          : "Provider disabled.",
+      );
+    } else {
+      notify.success(
+        count > 0
+          ? `Provider enabled and ${count} associated model${count === 1 ? "" : "s"} restored.`
+          : "Provider enabled.",
+      );
+    }
   };
 
   const handleBatchTest = async (mode, providerId = null) => {

@@ -73,35 +73,48 @@ const ID_KIND_PATTERNS = [
   ["search", /(?:sonar|tavily|serper|brave[-_\s]?search|\bexa\b|jina|search)/i],
 ];
 
-export function classifyModelCategory(model, provider = {}) {
-  const modelId = String(model?.id || model?.model || "");
+export function classifyModelKindInfo(model, provider = {}) {
+  const modelId = String(model?.id || model?.model || "").trim();
+  if (!modelId && !model) {
+    return { kind: "chat", source: "unknown", verified: false, isFallback: true };
+  }
 
   const explicit = explicitKind(model?.type)
     || explicitKind(model?.kinds)
     || explicitKind(model?.kind)
     || explicitKind(model?.category);
-  if (explicit) return explicit;
+  if (explicit) {
+    return { kind: explicit, source: "declared", verified: true, isFallback: false };
+  }
 
   for (const [category, configKey] of PROVIDER_CONFIG_LISTS) {
     const configModels = provider?.[configKey]?.models;
     if (Array.isArray(configModels) && configModels.some((entry) => String(entry?.id || entry) === modelId)) {
-      return category;
+      return { kind: category, source: "provider-config", verified: true, isFallback: false };
     }
   }
 
-  const serviceKinds = Array.isArray(provider.serviceKinds) ? provider.serviceKinds : [];
+  const serviceKinds = Array.isArray(provider?.serviceKinds) ? provider.serviceKinds : [];
   if (serviceKinds.length > 0) {
     const mapped = [...new Set(serviceKinds.map(normalizeModelCategory).filter(Boolean))];
     const nonChat = mapped.filter((kind) => kind !== "chat");
-    if (!mapped.includes("chat") && nonChat.length === 1) return nonChat[0];
+    if (!mapped.includes("chat") && nonChat.length === 1) {
+      return { kind: nonChat[0], source: "provider-service-kind", verified: true, isFallback: false };
+    }
   }
 
   const haystack = String(modelId || model?.name || "");
   for (const [category, pattern] of ID_KIND_PATTERNS) {
-    if (pattern.test(haystack)) return category;
+    if (pattern.test(haystack)) {
+      return { kind: category, source: "inferred", verified: false, isFallback: false };
+    }
   }
 
-  return "chat";
+  return { kind: "chat", source: "unknown", verified: false, isFallback: true };
+}
+
+export function classifyModelCategory(model, provider = {}) {
+  return classifyModelKindInfo(model, provider).kind;
 }
 
 export function splitFullModel(fullModel) {

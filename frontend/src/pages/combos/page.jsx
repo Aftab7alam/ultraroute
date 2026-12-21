@@ -33,6 +33,12 @@ export default function CombosPage() {
   const [blocksMap, setBlocksMap] = useState({});
   const [disabledMap, setDisabledMap] = useState({});
   const [confirmState, setConfirmState] = useState(null);
+  const [comboTests, setComboTests] = useState({});
+  const [testingComboId, setTestingComboId] = useState(null);
+  const [expandedTestComboId, setExpandedTestComboId] = useState(null);
+  const [paidConfirmState, setPaidConfirmState] = useState(null);
+  const [reviewState, setReviewState] = useState(null);
+  const [banner, setBanner] = useState(null);
   const { copied, copy } = useCopyToClipboard();
 
   const blockedInCombo = (models) => (models || []).filter((m) => {
@@ -43,6 +49,29 @@ export default function CombosPage() {
   useEffect(() => {
     fetchData();
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const fetchComboTests = async (comboList) => {
+    if (!Array.isArray(comboList) || comboList.length === 0) return;
+    const entries = await Promise.all(
+      comboList.map(async (combo) => {
+        try {
+          const res = await fetch(`/api/combos/${combo.id}/test`, { cache: "no-store" });
+          if (!res.ok) return [combo.id, null];
+          const data = await res.json();
+          return [combo.id, data?.result || null];
+        } catch {
+          return [combo.id, null];
+        }
+      })
+    );
+    setComboTests((prev) => {
+      const next = { ...prev };
+      for (const [id, result] of entries) {
+        if (result) next[id] = result;
+      }
+      return next;
+    });
+  };
 
   const fetchData = async () => {
     try {
@@ -58,7 +87,11 @@ export default function CombosPage() {
       const settingsData = settingsRes.ok ? await settingsRes.json() : {};
       
       // Only LLM combos here — webSearch/webFetch combos belong to media-providers/web
-      if (combosRes.ok) setCombos((combosData.combos || []).filter(c => !c.kind));
+      if (combosRes.ok) {
+        const list = (combosData.combos || []).filter(c => !c.kind);
+        setCombos(list);
+        fetchComboTests(list);
+      }
       if (blocksRes?.ok) setBlocksMap((await blocksRes.json().catch(() => ({}))).blocked || {});
       if (disabledRes?.ok) setDisabledMap((await disabledRes.json().catch(() => ({}))).disabled || {});
       if (providersRes.ok) {
@@ -69,6 +102,110 @@ export default function CombosPage() {
       console.log("Error fetching data:", error);
     } finally {
       setLoading(false);
+    }
+  };
+
+  const handleTestCombo = async (combo, confirmPaidProbes = false) => {
+    setBanner(null);
+    setTestingComboId(combo.id);
+    setExpandedTestComboId(combo.id);
+    try {
+      const res = await fetch(`/api/combos/${combo.id}/test`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ confirmPaidProbes }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (data?.requiresPaidConfirmation) {
+        setPaidConfirmState({
+          combo,
+          paidTargets: data.paidTargets || [],
+          paidKinds: data.paidKinds || [],
+          message: data.message,
+        });
+        return;
+      }
+      if (!res.ok) {
+        setBanner({ type: "error", message: data.error || "Failed to test combo" });
+        return;
+      }
+      setComboTests((prev) => ({ ...prev, [combo.id]: data }));
+      const s = data.summary || {};
+      setBanner({
+        type: s.failed > 0 ? "warning" : "success",
+        message: `Tested ${combo.name}: ${s.working || 0} working, ${s.failed || 0} failed, ${s.inconclusive || 0} inconclusive${s.skipped ? `, ${s.skipped} skipped` : ""}.`,
+      });
+    } catch (error) {
+      setBanner({ type: "error", message: error?.message || "Failed to test combo" });
+    } finally {
+      setTestingComboId(null);
+    }
+  };
+
+  const handleCancelTest = async (comboId) => {
+    try {
+      await fetch(`/api/combos/${comboId}/test/cancel`, { method: "POST" });
+    } catch { /* ignore */ }
+  };
+
+  const handleOpenReview = (combo) => {
+    const testResult = comboTests[combo.id];
+    if (!testResult) return;
+    setReviewState({ combo, testResult });
+  };
+
+  const handleConfirmRemove = async (combo, testResult, selectedIndices) => {
+    try {
+      const res = await fetch(`/api/combos/${combo.id}/remove-targets`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          expectedUpdatedAt: testResult.comboUpdatedAt,
+          targetIndices: selectedIndices,
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setBanner({ type: "error", message: data.error || "Failed to remove models from combo" });
+        return false;
+      }
+      invalidateCache("/api/combos");
+      setReviewState(null);
+      await fetchData();
+      setBanner({
+        type: data.warning ? "warning" : "success",
+        message: `Removed ${data.removed?.length || 0} model${data.removed?.length === 1 ? "" : "s"} from ${combo.name}.${data.warning ? ` ${data.warning}` : ""}`,
+        undoSnapshot: data.undoSnapshot || null,
+      });
+      return true;
+    } catch (error) {
+      setBanner({ type: "error", message: error?.message || "Failed to remove models from combo" });
+      return false;
+    }
+  };
+
+  const handleUndoRemoval = async (undoSnapshot) => {
+    if (!undoSnapshot?.comboId) return;
+    try {
+      const res = await fetch(`/api/combos/${undoSnapshot.comboId}`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          models: undoSnapshot.models,
+          strategy: undoSnapshot.strategy,
+          stepCount: undoSnapshot.stepCount,
+        }),
+      });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        setBanner({ type: "error", message: err.error || "Failed to undo removal" });
+        return;
+      }
+      invalidateCache("/api/combos");
+      setBanner({ type: "success", message: `Restored ${undoSnapshot.name || "combo"} models.` });
+      await fetchData();
+    } catch (error) {
+      setBanner({ type: "error", message: error?.message || "Failed to undo removal" });
     }
   };
 
@@ -84,11 +221,11 @@ export default function CombosPage() {
         await fetchData();
         setShowCreateModal(false);
       } else {
-        const err = await res.json();
-        alert(err.error || "Failed to create combo");
+        const err = await res.json().catch(() => ({}));
+        setBanner({ type: "error", message: err.error || "Failed to create combo" });
       }
     } catch (error) {
-      console.log("Error creating combo:", error);
+      setBanner({ type: "error", message: error?.message || "Failed to create combo" });
     }
   };
 
@@ -104,11 +241,11 @@ export default function CombosPage() {
         await fetchData();
         setEditingCombo(null);
       } else {
-        const err = await res.json();
-        alert(err.error || "Failed to update combo");
+        const err = await res.json().catch(() => ({}));
+        setBanner({ type: "error", message: err.error || "Failed to update combo" });
       }
     } catch (error) {
-      console.log("Error updating combo:", error);
+      setBanner({ type: "error", message: error?.message || "Failed to update combo" });
     }
   };
 
@@ -155,6 +292,35 @@ export default function CombosPage() {
         </Button>
       </div>
 
+      {/* Feedback Banner */}
+      {banner && (
+        <div
+          className={`flex flex-wrap items-center justify-between gap-3 rounded-lg border px-4 py-2.5 text-sm ${
+            banner.type === "error"
+              ? "border-red-500/30 bg-red-500/10 text-red-500"
+              : banner.type === "warning"
+                ? "border-amber-500/30 bg-amber-500/10 text-amber-500"
+                : "border-emerald-500/30 bg-emerald-500/10 text-emerald-500"
+          }`}
+        >
+          <span>{banner.message}</span>
+          <div className="flex items-center gap-2">
+            {banner.undoSnapshot && (
+              <Button size="sm" variant="secondary" onClick={() => handleUndoRemoval(banner.undoSnapshot)}>
+                Undo
+              </Button>
+            )}
+            <button
+              onClick={() => setBanner(null)}
+              className="rounded px-1.5 py-0.5 text-xs opacity-80 hover:opacity-100"
+              title="Dismiss"
+            >
+              ✕
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* Combos List */}
       {combos.length === 0 ? (
         <Card>
@@ -179,6 +345,13 @@ export default function CombosPage() {
               onCopy={copy}
               onEdit={() => setEditingCombo(combo)}
               onDelete={() => handleDelete(combo.id)}
+              onTest={() => handleTestCombo(combo, false)}
+              onCancelTest={() => handleCancelTest(combo.id)}
+              onReviewFailed={() => handleOpenReview(combo)}
+              isTesting={testingComboId === combo.id}
+              testResult={comboTests[combo.id] || null}
+              expanded={expandedTestComboId === combo.id}
+              onToggleExpand={() => setExpandedTestComboId((prev) => (prev === combo.id ? null : combo.id))}
               blockedModels={blockedInCombo(combo.models)}
               strategy={combo.strategy || (comboStrategies[combo.name]?.fallbackStrategy === "round-robin" ? "round-robin" : "priority")}
             />
@@ -209,6 +382,53 @@ export default function CombosPage() {
         activeProviders={activeProviders}
       />
 
+      {/* Paid Probe Confirmation Modal */}
+      <Modal
+        isOpen={!!paidConfirmState}
+        onClose={() => setPaidConfirmState(null)}
+        title="Confirm Live Media Probes"
+      >
+        {paidConfirmState && (
+          <div className="flex flex-col gap-4">
+            <p className="text-sm text-text-main">{paidConfirmState.message}</p>
+            <div className="rounded-lg border border-amber-500/30 bg-amber-500/10 p-3 text-xs text-amber-500">
+              <p className="font-semibold mb-1">Potentially billable targets ({paidConfirmState.paidKinds.join(", ")}):</p>
+              <ul className="list-disc list-inside space-y-0.5 font-mono">
+                {paidConfirmState.paidTargets.map((m) => (
+                  <li key={m}>{m}</li>
+                ))}
+              </ul>
+            </div>
+            <p className="text-xs text-text-muted">
+              Each unique target is probed once directly (no fallback masking). Image and video probes may incur provider charges.
+            </p>
+            <div className="flex justify-end gap-2">
+              <Button variant="ghost" size="sm" onClick={() => setPaidConfirmState(null)}>
+                Cancel
+              </Button>
+              <Button
+                variant="primary"
+                size="sm"
+                onClick={() => {
+                  const target = paidConfirmState.combo;
+                  setPaidConfirmState(null);
+                  handleTestCombo(target, true);
+                }}
+              >
+                Run live probes
+              </Button>
+            </div>
+          </div>
+        )}
+      </Modal>
+
+      {/* Review Failed Models Modal */}
+      <ReviewFailedModelsModal
+        state={reviewState}
+        onClose={() => setReviewState(null)}
+        onConfirm={handleConfirmRemove}
+      />
+
       {/* Confirm Delete Modal */}
       <ConfirmModal
         isOpen={!!confirmState}
@@ -222,9 +442,28 @@ export default function CombosPage() {
   );
 }
 
-function ComboCard({ combo, copied, onCopy, onEdit, onDelete, blockedModels = [], strategy = "priority" }) {
+function ComboCard({
+  combo,
+  copied,
+  onCopy,
+  onEdit,
+  onDelete,
+  onTest,
+  onCancelTest,
+  onReviewFailed,
+  isTesting = false,
+  testResult = null,
+  expanded = false,
+  onToggleExpand,
+  blockedModels = [],
+  strategy = "priority",
+}) {
   const allBlocked = combo.models.length > 0 && blockedModels.length >= combo.models.length;
   const strategyLabel = COMBO_STRATEGIES.find(([value]) => value === strategy)?.[1] || "Priority";
+  const summary = testResult?.summary || null;
+  const hasFailed = summary && summary.failed > 0;
+  const results = Array.isArray(testResult?.results) ? testResult.results : [];
+
   return (
     <Card padding="sm" className="group">
       <div className="flex min-w-0 flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
@@ -245,6 +484,19 @@ function ComboCard({ combo, copied, onCopy, onEdit, onDelete, blockedModels = []
                   {allBlocked ? "UNAVAILABLE — all models disabled" : `${blockedModels.length} disabled model${blockedModels.length === 1 ? "" : "s"} skipped`}
                 </span>
               ) : null}
+              {testResult?.isStale && (
+                <span className="text-[10px] font-medium px-1.5 py-0.5 rounded text-amber-500 bg-amber-500/10">
+                  Test stale — re-run
+                </span>
+              )}
+              {summary && !testResult?.isStale && (
+                <button
+                  onClick={onToggleExpand}
+                  className="text-[10px] font-medium px-1.5 py-0.5 rounded bg-black/5 dark:bg-white/5 text-text-muted hover:text-text-main"
+                >
+                  {summary.working} ok · {summary.failed} failed · {summary.inconclusive} inconclusive{summary.skipped ? ` · ${summary.skipped} skipped` : ""}
+                </button>
+              )}
             </div>
             <div className="mt-1 flex min-w-0 flex-wrap items-center gap-1">
               {combo.models.length === 0 ? (
@@ -269,7 +521,27 @@ function ComboCard({ combo, copied, onCopy, onEdit, onDelete, blockedModels = []
             {strategyLabel}
           </span>
 
-          <div className="grid grid-cols-3 gap-1 sm:flex">
+          <div className="grid grid-cols-4 gap-1 sm:flex">
+            {isTesting ? (
+              <button
+                onClick={onCancelTest}
+                className="flex flex-col items-center rounded px-2 py-1 text-amber-500 transition-colors hover:bg-amber-500/10"
+                title="Cancel test"
+              >
+                <span className="material-symbols-outlined text-[18px]">stop_circle</span>
+                <span className="text-[10px] leading-tight">Cancel</span>
+              </button>
+            ) : (
+              <button
+                onClick={onTest}
+                disabled={combo.models.length === 0}
+                className="flex flex-col items-center rounded px-2 py-1 text-text-muted transition-colors hover:bg-black/5 hover:text-primary disabled:opacity-40 dark:hover:bg-white/5"
+                title="Test every model directly"
+              >
+                <span className="material-symbols-outlined text-[18px]">biotech</span>
+                <span className="text-[10px] leading-tight">Test</span>
+              </button>
+            )}
             <button
               onClick={(e) => { e.stopPropagation(); onCopy(combo.name, `combo-${combo.id}`); }}
               className="flex flex-col items-center rounded px-2 py-1 text-text-muted transition-colors hover:bg-black/5 hover:text-primary dark:hover:bg-white/5"
@@ -299,7 +571,253 @@ function ComboCard({ combo, copied, onCopy, onEdit, onDelete, blockedModels = []
           </div>
         </div>
       </div>
+
+      {/* Inline test progress & results */}
+      {isTesting && (
+        <div className="mt-3 rounded-lg border border-primary/20 bg-primary/5 px-3 py-2 text-xs text-primary flex items-center justify-between gap-2">
+          <span className="flex items-center gap-2">
+            <span className="material-symbols-outlined text-[16px] animate-spin">progress_activity</span>
+            Testing {combo.models.length} target{combo.models.length === 1 ? "" : "s"} directly (no fallback masking)…
+          </span>
+          <button onClick={onCancelTest} className="underline text-amber-500 hover:opacity-80">
+            Cancel
+          </button>
+        </div>
+      )}
+
+      {!isTesting && testResult && (
+        <div className="mt-3 border-t border-black/5 pt-2.5 dark:border-white/5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <button
+              onClick={onToggleExpand}
+              className="flex items-center gap-1.5 text-xs text-text-muted hover:text-text-main"
+            >
+              <span className="material-symbols-outlined text-[16px]">
+                {expanded ? "expand_less" : "expand_more"}
+              </span>
+              <span>
+                Last tested {testResult.finishedAt ? new Date(testResult.finishedAt).toLocaleString() : "—"}
+                {summary ? ` · ${summary.tested}/${summary.total} tested` : ""}
+              </span>
+            </button>
+            {hasFailed && !testResult.isStale && (
+              <Button size="sm" variant="secondary" icon="cleaning_services" onClick={onReviewFailed}>
+                Review failed models ({summary.failed})
+              </Button>
+            )}
+          </div>
+
+          {expanded && results.length > 0 && (
+            <div className="mt-2 flex flex-col gap-1.5">
+              {results.map((r, idx) => (
+                <div
+                  key={`${r.entryIndex}-${r.model}-${idx}`}
+                  className="flex flex-col gap-0.5 rounded-md border border-black/5 bg-black/[0.02] px-2.5 py-1.5 text-xs dark:border-white/5 dark:bg-white/[0.02]"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+                      <span className="text-[10px] text-text-muted">#{r.entryIndex + 1}</span>
+                      <code className="truncate font-mono text-xs text-text-main">{r.model}</code>
+                      <span className="rounded bg-black/5 px-1.5 py-0.5 text-[10px] text-text-muted dark:bg-white/10">
+                        {r.kind}{!r.kindVerified ? ` (${r.kindSource})` : ""}
+                      </span>
+                      {r.viaCombo && (
+                        <span className="rounded bg-black/5 px-1.5 py-0.5 text-[10px] text-text-muted dark:bg-white/10">
+                          via {r.viaCombo}
+                        </span>
+                      )}
+                      {r.reusedProbe && (
+                        <span className="text-[10px] text-text-muted italic">reused probe</span>
+                      )}
+                    </div>
+                    <div className="flex shrink-0 items-center gap-2 text-[10px]">
+                      {r.connectionName && <span className="text-text-muted">{r.connectionName}</span>}
+                      {Number.isFinite(Number(r.latencyMs)) && r.latencyMs !== null && (
+                        <span className="text-text-muted">{r.latencyMs}ms</span>
+                      )}
+                      <span
+                        className={`rounded px-1.5 py-0.5 font-semibold uppercase ${
+                          r.status === "working"
+                            ? "bg-emerald-500/10 text-emerald-500"
+                            : r.status === "failed"
+                              ? "bg-red-500/10 text-red-500"
+                              : r.status === "skipped"
+                                ? "bg-gray-500/10 text-text-muted"
+                                : "bg-amber-500/10 text-amber-500"
+                        }`}
+                      >
+                        {r.status}{r.errorCode && r.status !== "working" ? ` · ${r.errorCode}` : ""}
+                      </span>
+                    </div>
+                  </div>
+                  {r.error && <p className="text-[11px] text-red-400 break-words">{r.error}</p>}
+                  {r.hint && <p className="text-[11px] text-amber-400">{r.hint}</p>}
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
     </Card>
+  );
+}
+
+function ReviewFailedModelsModal({ state, onClose, onConfirm }) {
+  const [selected, setSelected] = useState(new Set());
+  const [submitting, setSubmitting] = useState(false);
+
+  const results = state?.testResult?.results || [];
+  const isStale = Boolean(state?.testResult?.isStale);
+  const candidates = results.filter((r) => r.status !== "working" && !r.isNested);
+
+  useEffect(() => {
+    if (!state) return;
+    // STRICT: only preselect current, non-stale, top-level, model-specific failures.
+    const pre = new Set();
+    if (!state.testResult?.isStale) {
+      for (const r of state.testResult?.results || []) {
+        if (r.eligibleForAutoSelect === true) {
+          pre.add(r.entryIndex);
+        }
+      }
+    }
+    setSelected(pre);
+  }, [state]);
+
+  if (!state) return null;
+
+  const { combo, testResult } = state;
+  const totalModels = (combo.models || []).length;
+  const selectedIndices = [...selected].sort((a, b) => a - b);
+  const willEmptyCombo = totalModels > 0 && selectedIndices.length >= totalModels;
+  const selectedNames = selectedIndices.map((idx) => combo.models[idx]).filter(Boolean);
+
+  const candidateIndices = [...new Set(candidates.map((r) => r.entryIndex))];
+  const allSelected = candidateIndices.length > 0 && candidateIndices.every((idx) => selected.has(idx));
+
+  const toggleIndex = (idx) => {
+    setSelected((prev) => {
+      const next = new Set(prev);
+      if (next.has(idx)) next.delete(idx);
+      else next.add(idx);
+      return next;
+    });
+  };
+
+  const handleToggleSelectAll = () => {
+    if (isStale || candidateIndices.length === 0) return;
+    setSelected(allSelected ? new Set() : new Set(candidateIndices));
+  };
+
+  const handleSubmit = async () => {
+    if (selectedIndices.length === 0) return;
+    setSubmitting(true);
+    await onConfirm(combo, testResult, selectedIndices);
+    setSubmitting(false);
+  };
+
+  return (
+    <Modal isOpen={true} onClose={onClose} title={`Review failed models in ${combo.name}`}>
+      <div className="flex flex-col gap-3">
+        <p className="text-xs text-text-muted">
+          Only confirmed model-specific failures (<code className="font-mono">deprecated</code> / <code className="font-mono">not_found</code>) are preselected.
+          Auth, billing, rate-limit, timeout, network, probe-mismatch, unknown, and skipped entries are never preselected.
+          Removing entries only affects this combo — global models, providers, and API keys are untouched.
+        </p>
+
+        {isStale && (
+          <div className="rounded-lg border border-amber-500/30 bg-amber-500/10 p-2.5 text-xs text-amber-500">
+            This test result is stale because the combo was modified after testing. Re-run the test before removing models.
+          </div>
+        )}
+
+        {candidates.length > 0 && (
+          <div className="flex items-center justify-between gap-2 border-b border-black/5 pb-2 dark:border-white/5">
+            <span className="text-xs text-text-muted">
+              {selectedIndices.length} of {candidateIndices.length} selected
+            </span>
+            <Button
+              size="sm"
+              variant="secondary"
+              disabled={isStale}
+              onClick={handleToggleSelectAll}
+            >
+              {allSelected ? "Deselect All" : "Select All"}
+            </Button>
+          </div>
+        )}
+
+        <div className="flex max-h-[45vh] flex-col gap-1.5 overflow-y-auto">
+          {candidates.length === 0 ? (
+            <p className="py-4 text-center text-xs text-text-muted">No top-level failed or inconclusive targets to review.</p>
+          ) : (
+            candidates.map((r) => (
+              <label
+                key={`${r.entryIndex}-${r.model}`}
+                className="flex cursor-pointer items-start gap-2.5 rounded-md border border-black/5 bg-black/[0.02] p-2 text-xs hover:bg-black/[0.04] dark:border-white/5 dark:bg-white/[0.02]"
+              >
+                <input
+                  type="checkbox"
+                  checked={selected.has(r.entryIndex)}
+                  disabled={isStale}
+                  onChange={() => toggleIndex(r.entryIndex)}
+                  className="mt-0.5"
+                />
+                <div className="min-w-0 flex-1">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="text-[10px] text-text-muted">#{r.entryIndex + 1}</span>
+                    <code className="truncate font-mono text-xs text-text-main">{r.model}</code>
+                    <span
+                      className={`rounded px-1.5 py-0.5 text-[10px] font-semibold uppercase ${
+                        r.status === "failed" ? "bg-red-500/10 text-red-500" : "bg-amber-500/10 text-amber-500"
+                      }`}
+                    >
+                      {r.errorCode || r.status}
+                    </span>
+                    {r.eligibleForAutoSelect && (
+                      <span className="text-[10px] text-emerald-500">suggested</span>
+                    )}
+                  </div>
+                  {r.error && <p className="mt-0.5 text-[11px] text-text-muted break-words">{r.error}</p>}
+                  {r.hint && <p className="mt-0.5 text-[11px] text-amber-400">{r.hint}</p>}
+                </div>
+              </label>
+            ))
+          )}
+        </div>
+
+        {selectedIndices.length > 0 && (
+          <div className="rounded-lg border border-black/10 bg-black/[0.03] p-2.5 text-xs dark:border-white/10 dark:bg-white/[0.03]">
+            <p className="font-medium text-text-main">
+              Selected to remove ({selectedIndices.length}):
+            </p>
+            <p className="mt-0.5 font-mono text-[11px] text-text-muted break-all">
+              {selectedNames.join(", ")}
+            </p>
+          </div>
+        )}
+
+        {willEmptyCombo && (
+          <div className="rounded-lg border border-red-500/30 bg-red-500/10 p-2.5 text-xs text-red-500 font-medium">
+            Warning: Removing these entries will leave this combo empty. Requests routed to it will fail until you add models or undo.
+          </div>
+        )}
+
+        <div className="flex justify-end gap-2 pt-1">
+          <Button variant="ghost" size="sm" onClick={onClose}>
+            Cancel
+          </Button>
+          <Button
+            variant="danger"
+            size="sm"
+            disabled={isStale || selectedIndices.length === 0 || submitting}
+            onClick={handleSubmit}
+          >
+            {submitting ? "Removing…" : `Remove ${selectedIndices.length} model${selectedIndices.length === 1 ? "" : "s"} from combo`}
+          </Button>
+        </div>
+      </div>
+    </Modal>
   );
 }
 

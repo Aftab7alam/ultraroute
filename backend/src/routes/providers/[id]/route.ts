@@ -7,6 +7,7 @@ import {
   deleteProviderConnection,
 } from "../../../models/index.js";
 import { listCodeBuddyAccounts, deleteCodeBuddyAccount } from "../../../lib/db/index.js";
+import { syncProviderDisabledModels } from "../../../lib/models/providerDisableCascade.js";
 
 
 function normalizeProxyConfig(body = {}) {
@@ -199,6 +200,17 @@ export async function PUT_handler(req, res, { params }) {
 
     const updated = await updateProviderConnection(id, updateData);
 
+    // Cascade provider enable/disable state to its associated models.
+    // Preserves manual per-model disables via providerAutoDisabledModels KV.
+    let modelCascade = null;
+    if (isActive !== undefined && existing.provider) {
+      try {
+        modelCascade = await syncProviderDisabledModels(existing.provider);
+      } catch (cascadeErr) {
+        console.warn("Error cascading provider disabled state to models:", cascadeErr?.message || cascadeErr);
+      }
+    }
+
     // Hide sensitive fields
     const result = { ...updated };
     delete result.apiKey;
@@ -206,7 +218,7 @@ export async function PUT_handler(req, res, { params }) {
     delete result.refreshToken;
     delete result.idToken;
 
-    return res.json({ connection: result });
+    return res.json({ connection: result, ...(modelCascade ? { modelCascade } : {}) });
   } catch (error) {
     console.log("Error updating connection:", error);
     return res.status(500).json({ error: "Failed to update connection" });

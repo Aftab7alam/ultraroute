@@ -2,7 +2,7 @@
   "name": "9router-v3",
   "version": "3.0.0",
   "private": true,
-  "description": "9Router V3 — AI provider router and management dashboard",
+  "description": "Ultraroute — AI provider router and management dashboard (fork of 9Router V3)",
   "workspaces": [
     "backend",
     "backend/open-sse",
@@ -13,6 +13,10 @@
     "build:fast": "npm --workspace=9router-frontend exec -- vite build && npm run build --workspace=9router-backend",
     "build": "npm run build --workspace=9router-frontend && npm run build --workspace=9router-backend",
     "start": "PORT=3000 npm run start --workspace=9router-backend",
-    "lint": "npm run typecheck --workspace=9router-frontend && npm run typecheck --workspace=9router-backend"
+    "test:backend": "node --test backend/test/*.test.js",
+    "test:frontend": "node --test frontend/test/*.test.js",
+    "test": "npm run test:backend && npm run test:frontend",
+    "lint:js": "node scripts/check-js.mjs",
+    "lint": "npm run lint:js && npm run typecheck --workspace=9router-frontend && npm run typecheck --workspace=9router-backend"
   }
 }

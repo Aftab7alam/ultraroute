@@ -147,6 +147,19 @@ async function start() {
   await initDb();
   console.log("[db] initialized");
 
+  // Ensure models belonging to already-disabled providers are marked disabled too.
+  import("./lib/models/providerDisableCascade.js")
+    .then((mod) => mod.reconcileDisabledProviders())
+    .then((summary) => {
+      if (summary?.disabledProviders > 0) {
+        console.log(`[providers] synced ${summary.disabledProviders} disabled provider(s) (${summary.affectedModels} model(s))`);
+      }
+    })
+    .catch((error) => {
+      const message = error instanceof Error ? error.message : String(error);
+      console.warn(`[providers] disabled-model reconcile skipped: ${message}`);
+    });
+
   // Catalog enrichment is optional and fire-and-forget: it must never delay or
   // break boot, and MODEL_CATALOG_ENRICH=off makes no outbound call at all.
   if (String(process.env.MODEL_CATALOG_ENRICH || "").trim().toLowerCase() !== "off") {
@@ -236,7 +249,7 @@ async function start() {
   });
 
   app.listen(PORT, "0.0.0.0", () => {
-    console.log(`\n🚀 9Router V3 Backend running on http://localhost:${PORT}`);
+    console.log(`\n🚀 Ultraroute Backend running on http://localhost:${PORT}`);
     console.log(`   Frontend origin: ${FRONTEND_ORIGIN}`);
     console.log(`   Environment: ${process.env.NODE_ENV || "development"}\n`);
   });

@@ -74,18 +74,16 @@ function explicitKindFrom(value) {
 }
 
 /**
- * @param {object} input
- * @param {string} input.modelId
- * @param {string} [input.providerId]
- * @param {object} [input.provider] - provider registry entry (config lists,
- *   serviceKinds). Optional.
- * @param {object[]} [input.providerModels] - static entries for this provider.
- * @param {object} [input.model] - the model record itself (may carry type).
- * @returns {"chat"|"image"|"tts"|"stt"|"embedding"|"video"|"search"}
+ * Resolve model kind with provenance metadata so callers can distinguish
+ * declared/verified kinds from inferred keyword matches or unknown fallbacks.
+ *
+ * @returns {{ kind: string, source: "declared"|"provider-config"|"provider-service-kind"|"inferred"|"unknown", verified: boolean, isFallback: boolean }}
  */
-export function resolveModelKind({ modelId, providerId, provider = {}, providerModels = [], model = null } = {}) {
+export function resolveModelKindInfo({ modelId, providerId, provider = {}, providerModels = [], model = null } = {}) {
   const id = String(modelId ?? model?.id ?? model?.model ?? "").trim();
-  if (!id && !model) return "chat";
+  if (!id && !model) {
+    return { kind: "chat", source: "unknown", verified: false, isFallback: true };
+  }
 
   // 1. Explicit declaration on the model entry.
   const staticEntry = Array.isArray(providerModels)
@@ -99,13 +97,15 @@ export function resolveModelKind({ modelId, providerId, provider = {}, providerM
     || explicitKindFrom(staticEntry?.kinds)
     || explicitKindFrom(staticEntry?.kind)
     || explicitKindFrom(staticEntry?.category);
-  if (explicit) return explicit;
+  if (explicit) {
+    return { kind: explicit, source: "declared", verified: true, isFallback: false };
+  }
 
   // 2. Provider per-kind config lists.
   for (const [kind, configKey] of PROVIDER_CONFIG_LISTS) {
     const models = provider?.[configKey]?.models;
     if (Array.isArray(models) && models.some((entry) => String(entry?.id || entry) === id)) {
-      return kind;
+      return { kind, source: "provider-config", verified: true, isFallback: false };
     }
   }
 
@@ -115,15 +115,33 @@ export function resolveModelKind({ modelId, providerId, provider = {}, providerM
   if (serviceKinds.length > 0) {
     const mapped = [...new Set(serviceKinds.map(normalizeModelKind).filter(Boolean))];
     const nonChat = mapped.filter((kind) => kind !== "chat");
-    if (!mapped.includes("chat") && nonChat.length === 1) return nonChat[0];
+    if (!mapped.includes("chat") && nonChat.length === 1) {
+      return { kind: nonChat[0], source: "provider-service-kind", verified: true, isFallback: false };
+    }
   }
 
-  // 4. Strict id keywords.
+  // 4. Strict id keywords (heuristic inference — not verified metadata).
   const haystack = String(id || model?.name || "");
   for (const [kind, pattern] of ID_KIND_PATTERNS) {
-    if (pattern.test(haystack)) return kind;
+    if (pattern.test(haystack)) {
+      return { kind, source: "inferred", verified: false, isFallback: false };
+    }
   }
 
-  // 5. Chat.
-  return "chat";
+  // 5. Unknown metadata: preserve "chat" fallback for legacy routing, explicitly flagged unverified.
+  return { kind: "chat", source: "unknown", verified: false, isFallback: true };
+}
+
+/**
+ * @param {object} input
+ * @param {string} input.modelId
+ * @param {string} [input.providerId]
+ * @param {object} [input.provider] - provider registry entry (config lists,
+ *   serviceKinds). Optional.
+ * @param {object[]} [input.providerModels] - static entries for this provider.
+ * @param {object} [input.model] - the model record itself (may carry type).
+ * @returns {"chat"|"image"|"tts"|"stt"|"embedding"|"video"|"search"}
+ */
+export function resolveModelKind(input = {}) {
+  return resolveModelKindInfo(input).kind;
 }

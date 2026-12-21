@@ -1,14 +1,15 @@
-# 9Router V3
+# Ultraroute
 
 > A self-hosted AI gateway: one endpoint, many providers, automatic fallback.
 
-**9Router V3** is a downstream fork maintained by **codestorm**, focused on portable deployment, persistent storage, secure configuration, and a reliable dashboard experience.
+**Ultraroute** is a downstream fork of **9Router V3**, focused on trustworthy model testing, direct combo diagnostics, portable deployment, persistent storage, and a reliable dashboard experience.
 
 Project lineage:
 
 1. [decolua/9router](https://github.com/decolua/9router) — original routing engine and provider integrations.
 2. [ahwanulm/9router-v2](https://github.com/ahwanulm/9router-v2) — Express backend + Vite/React frontend rewrite.
 3. **9Router V3 by codestorm** — portable deployment, persistent storage, dashboard reliability.
+4. **Ultraroute** — trustworthy per-kind model probes, direct combo testing, safe failed-model review/removal, and rebranded UI.
 
 ## Features
 

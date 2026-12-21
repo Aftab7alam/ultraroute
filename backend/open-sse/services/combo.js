@@ -256,13 +256,13 @@ export async function handleComboChat({
   let lastError = null;
   let earliestRetryAfter = null;
   let lastStatus = null;
-  for (let i = 0; i < readyModels.length; i++) {
-    const model = readyModels[i];
+  for (let i = 0; i < orderedModels.length; i++) {
+    const model = orderedModels[i];
     const runtime = getRuntime(model);
     const usage = getComboUsage(comboName, model);
     usage.attempts++;
     const startedAt = Date.now();
-    log.info("COMBO", `Trying model ${i + 1}/${readyModels.length}: ${model}`);
+    log.info("COMBO", `Trying model ${i + 1}/${orderedModels.length}: ${model}`);
 
     try {
       const result = await handleSingleModel(body, model);

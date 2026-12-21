@@ -414,6 +414,7 @@ export const USAGE_SUPPORTED_PROVIDERS = [
   "codex",
   "kimi-coding",
   "ollama",
+  "ollama-local",
   "gemini-cli",
   "glm",
   "glm-cn",
@@ -421,6 +422,10 @@ export const USAGE_SUPPORTED_PROVIDERS = [
   "minimax-cn",
   "codebuddy",
   "cloudflare-ai",
+  "cursor",
+  "qwen",
+  "kilocode",
+  "cline",
 ];
 
 // Subset that uses apikey auth (still surfaced on quota page)

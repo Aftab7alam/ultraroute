@@ -27,7 +27,7 @@ export default defineConfig(() => {
     ? readEnvValue(path.resolve(backendDir, "../.env"), "PORT")
     : undefined;
   const configuredPort = process.env.PORT || backendPort || rootPort;
-  const backendTarget = `http://localhost:${Number(configuredPort) || 3001}`;
+  const backendTarget = `http://localhost:${Number(configuredPort) || 3000}`;
 
   return {
     plugins: [tailwindcss(), react()],

@@ -245,7 +245,8 @@ export async function pingModelByKind(model, kind, baseUrl = `http://127.0.0.1:$
         return lastFailure;
       }
 
-      const verdict = probe.validate({ ok: true, status: res.status, parsed, rawText, bytes }) || {};
+      const contentType = res.headers.get("content-type") || "";
+      const verdict = probe.validate({ ok: true, status: res.status, parsed, rawText, bytes, contentType }) || {};
       const metadataSources = verdict.ok ? await recordProbeEvidence(model, normalizedKind) : null;
       const preview = verdict.ok && options.includePreview
         ? buildProbePreview(normalizedKind, parsed, rawText, res.headers, bytes)

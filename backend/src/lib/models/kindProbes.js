@@ -257,6 +257,27 @@ function hasVideoHandle(parsed) {
       && candidate[key] !== ""));
 }
 
+function hasProviderErrorStatus(parsed) {
+  const providerStatus = parsed?.status;
+  if (providerStatus === undefined || providerStatus === null) return false;
+  const normalized = String(providerStatus).toLowerCase();
+  if (["failed", "error", "cancelled", "canceled", "rejected"].includes(normalized)) return true;
+  if (normalized !== "200" && normalized !== "0" && /^\d+$/.test(normalized) && Number(normalized) >= 400) {
+    return true;
+  }
+  return false;
+}
+
+function isNonEmptyString(value) {
+  return typeof value === "string" && value.trim().length > 0;
+}
+
+function looksLikeHtml(rawText, contentType = "") {
+  if (/text\/html/i.test(String(contentType || ""))) return true;
+  const trimmed = String(rawText || "").trimStart().slice(0, 80).toLowerCase();
+  return trimmed.startsWith("<!doctype html") || trimmed.startsWith("<html");
+}
+
 // The chat request body and the response verdict are exported so every test
 // path uses the same definition: the internal batch/single-model probe, and
 // the provider connection test's chat fallback.
@@ -399,9 +420,26 @@ export const KIND_PROBES = {
         verdictNote: size ? `Requested ${size}` : "Requested without a size parameter",
       };
     },
-    validate({ parsed }) {
+    validate({ parsed, rawText = "", contentType = "" }) {
+      if (looksLikeHtml(rawText, contentType)) {
+        return { ok: false, error: "Provider returned HTML instead of an image payload" };
+      }
+      if (parsed?.error) {
+        return { ok: false, error: String(parsed.error?.message || parsed.error).slice(0, 240) };
+      }
+      if (hasProviderErrorStatus(parsed)) {
+        return { ok: false, error: `Provider returned error status: ${String(parsed.status).slice(0, 60)}` };
+      }
+      if (Array.isArray(parsed?.choices)) {
+        return { ok: false, error: "Provider returned a chat completion instead of an image payload" };
+      }
       const first = Array.isArray(parsed?.data) ? parsed.data[0] : null;
-      if (!first || (!first.url && !first.b64_json)) {
+      const hasUrl = isNonEmptyString(first?.url);
+      const hasB64 = isNonEmptyString(first?.b64_json);
+      if (!first || (!hasUrl && !hasB64)) {
+        if (parsed?.id || parsed?.jobId || parsed?.job_id || parsed?.taskId || parsed?.task_id) {
+          return { ok: false, error: "Provider returned an async job id without image output" };
+        }
         return { ok: false, error: "Provider returned no image URL or base64 data for this model" };
       }
       return { ok: true };
@@ -417,10 +455,21 @@ export const KIND_PROBES = {
         body: { model, input: "test" },
       };
     },
-    validate({ parsed }) {
+    validate({ parsed, rawText = "", contentType = "" }) {
+      if (looksLikeHtml(rawText, contentType)) {
+        return { ok: false, error: "Provider returned HTML instead of embedding data" };
+      }
+      if (parsed?.error) {
+        return { ok: false, error: String(parsed.error?.message || parsed.error).slice(0, 240) };
+      }
+      if (hasProviderErrorStatus(parsed)) {
+        return { ok: false, error: `Provider returned error status: ${String(parsed.status).slice(0, 60)}` };
+      }
+      const firstVector = parsed?.data?.[0]?.embedding;
       const hasEmbedding = Array.isArray(parsed?.data)
         && parsed.data.length > 0
-        && Array.isArray(parsed.data[0]?.embedding);
+        && Array.isArray(firstVector)
+        && firstVector.length > 0;
       if (!hasEmbedding) {
         return { ok: false, error: "Provider returned no embedding data" };
       }
@@ -444,13 +493,37 @@ export const KIND_PROBES = {
         },
       };
     },
-    validate({ bytes, parsed }) {
-      if (parsed?.error) {
-        return { ok: false, error: String(parsed.error?.message || parsed.error).slice(0, 240) };
+    validate({ bytes, parsed, rawText = "", contentType = "" }) {
+      if (looksLikeHtml(rawText, contentType)) {
+        return { ok: false, error: "Provider returned HTML instead of audio data" };
       }
-      const hasAudio = bytes > 0 || !!(parsed?.audio || parsed?.audio_url || parsed?.url);
-      if (!hasAudio) {
+      if (parsed && typeof parsed === "object") {
+        if (parsed.error) {
+          return { ok: false, error: String(parsed.error?.message || parsed.error).slice(0, 240) };
+        }
+        if (hasProviderErrorStatus(parsed)) {
+          return { ok: false, error: `Provider returned error status: ${String(parsed.status).slice(0, 60)}` };
+        }
+        const hasJsonAudio = isNonEmptyString(parsed.audio)
+          || isNonEmptyString(parsed.audio_url)
+          || isNonEmptyString(parsed.url)
+          || isNonEmptyString(parsed.b64_json);
+        if (!hasJsonAudio) {
+          const detail = parsed.message || parsed.msg;
+          return {
+            ok: false,
+            error: detail
+              ? `Provider returned JSON instead of audio: ${String(detail).slice(0, 200)}`
+              : "Provider returned JSON with no audio data for this model",
+          };
+        }
+        return { ok: true };
+      }
+      if (bytes <= 0) {
         return { ok: false, error: "Provider returned no audio data for this model" };
+      }
+      if (/text\/plain/i.test(String(contentType || ""))) {
+        return { ok: false, error: "Provider returned plain text instead of audio data" };
       }
       return { ok: true };
     },
@@ -466,13 +539,31 @@ export const KIND_PROBES = {
       form.append("response_format", "json");
       return { path: "/api/v1/audio/transcriptions", method: "POST", form };
     },
-    // A 2xx means the provider accepted real audio and answered. An empty
-    // transcript is a valid answer for a tone and is not a failure.
-    validate({ parsed }) {
-      if (parsed?.error) {
-        return { ok: false, error: String(parsed.error?.message || parsed.error).slice(0, 240) };
+    // A 2xx means the provider accepted real audio and answered with a
+    // transcript shape. An empty transcript string is valid for a tone.
+    validate({ parsed, rawText = "", contentType = "" }) {
+      if (looksLikeHtml(rawText, contentType)) {
+        return { ok: false, error: "Provider returned HTML instead of a transcription payload" };
       }
-      return { ok: true };
+      if (parsed && typeof parsed === "object") {
+        if (parsed.error) {
+          return { ok: false, error: String(parsed.error?.message || parsed.error).slice(0, 240) };
+        }
+        if (hasProviderErrorStatus(parsed)) {
+          return { ok: false, error: `Provider returned error status: ${String(parsed.status).slice(0, 60)}` };
+        }
+        if (typeof parsed.text === "string" || typeof parsed.transcript === "string") {
+          return { ok: true };
+        }
+        if (Array.isArray(parsed.segments)) {
+          return { ok: true };
+        }
+        return { ok: false, error: "Provider returned no transcription text field for this model" };
+      }
+      if (/text\/plain/i.test(String(contentType || ""))) {
+        return { ok: true };
+      }
+      return { ok: false, error: "Provider returned an invalid transcription response" };
     },
   },
 
@@ -489,7 +580,16 @@ export const KIND_PROBES = {
     },
     // A video job is accepted once the provider hands back a job id or URL;
     // we deliberately do not poll for completion.
-    validate({ parsed }) {
+    validate({ parsed, rawText = "", contentType = "" }) {
+      if (looksLikeHtml(rawText, contentType)) {
+        return { ok: false, error: "Provider returned HTML instead of a video payload" };
+      }
+      if (parsed?.error) {
+        return { ok: false, error: String(parsed.error?.message || parsed.error).slice(0, 240) };
+      }
+      if (hasProviderErrorStatus(parsed)) {
+        return { ok: false, error: `Provider returned failed video status: ${String(parsed.status).slice(0, 60)}` };
+      }
       if (!hasVideoHandle(parsed)) {
         return { ok: false, error: "Provider returned no video job id or URL" };
       }
@@ -509,7 +609,16 @@ export const KIND_PROBES = {
         body: { model: providerAlias, query: "test", max_results: 3 },
       };
     },
-    validate({ parsed }) {
+    validate({ parsed, rawText = "", contentType = "" }) {
+      if (looksLikeHtml(rawText, contentType)) {
+        return { ok: false, error: "Provider returned HTML instead of search results" };
+      }
+      if (parsed?.error) {
+        return { ok: false, error: String(parsed.error?.message || parsed.error).slice(0, 240) };
+      }
+      if (hasProviderErrorStatus(parsed)) {
+        return { ok: false, error: `Provider returned error status: ${String(parsed.status).slice(0, 60)}` };
+      }
       // Some providers answer in prose instead of a results array.
       if (Array.isArray(parsed?.results)) return { ok: true };
       if (typeof parsed?.answer === "string" && parsed.answer.trim()) return { ok: true, verdictNote: "Answered with an answer text" };
