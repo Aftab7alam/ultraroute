@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none">
+  <defs>
+    <linearGradient id="bg-sambanova" x1="0" y1="0" x2="24" y2="24" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#DC2626"/>
+      <stop offset="100%" stop-color="#F97316"/>
+    </linearGradient>
+  </defs>
+  <rect width="24" height="24" rx="5.2" fill="url(#bg-sambanova)"/>
+  <path d="M16.2 8.2c-1-1-2.5-1.5-4.1-1.5-2.6 0-4.3 1.2-4.3 2.9 0 1.8 1.6 2.4 4.1 2.8 2.6.4 4.4 1.1 4.4 3 0 1.9-1.8 3.1-4.5 3.1-1.8 0-3.4-.5-4.6-1.6" stroke="#FFFFFF" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

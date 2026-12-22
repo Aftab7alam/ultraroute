@@ -123,6 +123,8 @@ export default function ProvidersPage() {
   const [healthByProvider, setHealthByProvider] = useState({});
   const [loading, setLoading] = useState(true);
   const [showAllApikey, setShowAllApikey] = useState(false);
+  const [statusFilter, setStatusFilter] = useState("all"); // "all" | "connected" | "unconnected"
+  const [categoryFilter, setCategoryFilter] = useState("all"); // "all" | "free" | "paid" | "oauth" | "cookie" | "custom"
   const [showAddCompatibleModal, setShowAddCompatibleModal] = useState(false);
   const [showAddAnthropicCompatibleModal, setShowAddAnthropicCompatibleModal] =
     useState(false);
@@ -342,55 +344,121 @@ export default function ProvidersPage() {
     }
   };
 
+  const matchesStatus = (providerId, authType) => {
+    if (statusFilter === "all") return true;
+    const stats = getProviderStats(providerId, authType);
+    if (statusFilter === "connected") return stats.connected > 0;
+    return stats.connected === 0;
+  };
+
+  const isCategoryVisible = (category) =>
+    categoryFilter === "all" || categoryFilter === category;
+
+  const hasActiveFilter = statusFilter !== "all" || categoryFilter !== "all";
+  const isSearching = !!searchQuery.trim();
+
+  // Compute distinct connected providers across all rendered sections for badge counts.
+  const allCustomIds = providerNodes
+    .filter((node) => node.type === "openai-compatible" || node.type === "anthropic-compatible")
+    .map((node) => node.id);
+  const allOauthEntries = Object.entries(OAUTH_PROVIDERS).filter(([, info]) => !info.hidden);
+  const allFreeEntries = Object.entries(FREE_PROVIDERS).filter(([, info]) => !info.hidden);
+  const allFreeTierEntries = Object.entries(FREE_TIER_PROVIDERS).filter(([, info]) => !info.hidden);
+  const allApikeyEntries = Object.entries(APIKEY_PROVIDERS).filter(
+    ([, info]) => !info.hidden && (info.serviceKinds ?? ["llm"]).includes("llm"),
+  );
+  const allWebCookieEntries = Object.entries(WEB_COOKIE_PROVIDERS).filter(([, info]) => !info.hidden);
+
+  const connectedProviderIds = new Set();
+  allCustomIds.forEach((id) => {
+    if (getProviderStats(id, "apikey").connected > 0) connectedProviderIds.add(id);
+  });
+  allOauthEntries.forEach(([key]) => {
+    if (getProviderStats(key, "oauth").connected > 0) connectedProviderIds.add(key);
+  });
+  allFreeEntries.forEach(([key]) => {
+    if (getProviderStats(key, "oauth").connected > 0) connectedProviderIds.add(key);
+  });
+  allFreeTierEntries.forEach(([key]) => {
+    if (getProviderStats(key, "apikey").connected > 0) connectedProviderIds.add(key);
+  });
+  allApikeyEntries.forEach(([key]) => {
+    if (getProviderStats(key, "apikey").connected > 0) connectedProviderIds.add(key);
+  });
+  allWebCookieEntries.forEach(([key]) => {
+    if (getProviderStats(key, "apikey").connected > 0) connectedProviderIds.add(key);
+  });
+  const totalConnectedCount = connectedProviderIds.size;
+
   // Custom providers are node-backed and dynamic, so their display name comes
   // from the node record (e.g. "Xkiro"), never from the generic type label or
   // the opaque `openai-compatible-chat-<uuid>` id. getProviderDisplayName owns
   // that resolution for the whole app.
-  const compatibleProviders = providerNodes
-    .filter((node) => node.type === "openai-compatible")
-    .map((node) => ({
-      id: node.id,
-      name: getProviderDisplayName(node.id, { node }),
-      color: "#10A37F",
-      textIcon: "OC",
-      apiType: node.apiType,
-    }))
-    .filter((p) => matchSearch(p.name));
+  const compatibleProviders = isCategoryVisible("custom")
+    ? providerNodes
+        .filter((node) => node.type === "openai-compatible")
+        .map((node) => ({
+          id: node.id,
+          name: getProviderDisplayName(node.id, { node }),
+          color: "#10A37F",
+          textIcon: "OC",
+          apiType: node.apiType,
+        }))
+        .filter((p) => matchSearch(p.name) && matchesStatus(p.id, "apikey"))
+    : [];
 
-  const anthropicCompatibleProviders = providerNodes
-    .filter((node) => node.type === "anthropic-compatible")
-    .map((node) => ({
-      id: node.id,
-      name: getProviderDisplayName(node.id, { node }),
-      color: "#D97757",
-      textIcon: "AC",
-    }))
-    .filter((p) => matchSearch(p.name));
+  const anthropicCompatibleProviders = isCategoryVisible("custom")
+    ? providerNodes
+        .filter((node) => node.type === "anthropic-compatible")
+        .map((node) => ({
+          id: node.id,
+          name: getProviderDisplayName(node.id, { node }),
+          color: "#D97757",
+          textIcon: "AC",
+        }))
+        .filter((p) => matchSearch(p.name) && matchesStatus(p.id, "apikey"))
+    : [];
 
-  const oauthEntries = Object.entries(OAUTH_PROVIDERS).filter(
-    ([, info]) => !info.hidden && matchSearch(info.name),
-  );
-  const freeEntries = Object.entries(FREE_PROVIDERS).filter(
-    ([, info]) => !info.hidden && matchSearch(info.name),
-  );
-  const freeTierEntries = Object.entries(FREE_TIER_PROVIDERS).filter(
-    ([, info]) => !info.hidden && matchSearch(info.name),
-  );
-  const apikeyEntries = sortByPriority(
-    Object.entries(APIKEY_PROVIDERS).filter(
-      ([, info]) =>
-        !info.hidden &&
-        (info.serviceKinds ?? ["llm"]).includes("llm") &&
-        matchSearch(info.name),
-    ),
-    "apikey",
-  );
-  const isApikeySearching = !!searchQuery.trim();
-  const visibleApikeyEntries =
-    isApikeySearching || showAllApikey
-      ? apikeyEntries
-      : apikeyEntries.slice(0, APIKEY_INITIAL_VISIBLE);
+  const oauthEntries = isCategoryVisible("oauth")
+    ? allOauthEntries.filter(
+        ([key, info]) => matchSearch(info.name) && matchesStatus(key, "oauth"),
+      )
+    : [];
+  const freeEntries = isCategoryVisible("free")
+    ? allFreeEntries.filter(
+        ([key, info]) => matchSearch(info.name) && matchesStatus(key, "oauth"),
+      )
+    : [];
+  const freeTierEntries = isCategoryVisible("free")
+    ? allFreeTierEntries.filter(
+        ([key, info]) => matchSearch(info.name) && matchesStatus(key, "apikey"),
+      )
+    : [];
+  const apikeyEntries = isCategoryVisible("paid")
+    ? sortByPriority(
+        allApikeyEntries.filter(
+          ([key, info]) => matchSearch(info.name) && matchesStatus(key, "apikey"),
+        ),
+        "apikey",
+      )
+    : [];
+  const webCookieEntries = isCategoryVisible("cookie")
+    ? allWebCookieEntries.filter(
+        ([key, info]) => matchSearch(info.name) && matchesStatus(key, "apikey"),
+      )
+    : [];
+
+  const shouldExpandApikey = isSearching || hasActiveFilter || showAllApikey;
+  const visibleApikeyEntries = shouldExpandApikey
+    ? apikeyEntries
+    : apikeyEntries.slice(0, APIKEY_INITIAL_VISIBLE);
   const hiddenApikeyCount = apikeyEntries.length - APIKEY_INITIAL_VISIBLE;
+
+  const showCustomSection =
+    isCategoryVisible("custom") &&
+    (compatibleProviders.length > 0 ||
+      anthropicCompatibleProviders.length > 0 ||
+      (!isSearching && statusFilter === "all"));
 
   // The provider grid is built from static config, so a slow or failing
   // /api/providers read must not hold the page hostage. Show the skeleton
@@ -410,30 +478,126 @@ export default function ProvidersPage() {
     freeEntries.length > 0 ||
     freeTierEntries.length > 0 ||
     apikeyEntries.length > 0 ||
+    webCookieEntries.length > 0 ||
     compatibleProviders.length > 0 ||
     anthropicCompatibleProviders.length > 0;
 
+  const statusOptions = [
+    { id: "all", label: "All" },
+    { id: "connected", label: `Connected (${totalConnectedCount})` },
+    { id: "unconnected", label: "Not Connected" },
+  ];
+
+  const categoryOptions = [
+    { id: "all", label: "All Categories" },
+    { id: "free", label: "Free" },
+    { id: "paid", label: "Paid" },
+    { id: "oauth", label: "OAuth" },
+    { id: "cookie", label: "Cookies" },
+    { id: "custom", label: "Custom" },
+  ];
+
   return (
     <div className="flex min-w-0 flex-col gap-6 px-1 sm:px-0">
-      <div className="flex justify-end">
-        <Link
-          to="/dashboard/providers/health"
-          className="inline-flex items-center gap-1 text-xs font-semibold text-text-muted transition-colors hover:text-primary"
-        >
-          <span className="material-symbols-outlined text-[15px]">monitor_heart</span>
-          Provider Health
-        </Link>
+      <div className="flex flex-col gap-3 rounded-xl border border-border bg-surface/60 p-3 sm:flex-row sm:items-center sm:justify-between">
+        <div className="flex flex-wrap items-center gap-2">
+          <div
+            className="inline-flex rounded-lg border border-border bg-bg p-0.5"
+            role="group"
+            aria-label="Filter by connection status"
+          >
+            {statusOptions.map((opt) => {
+              const active = statusFilter === opt.id;
+              return (
+                <button
+                  key={opt.id}
+                  type="button"
+                  onClick={() => setStatusFilter(opt.id)}
+                  className={`rounded-md px-2.5 py-1 text-xs font-medium transition-colors ${
+                    active
+                      ? "bg-primary text-white shadow-sm"
+                      : "text-text-muted hover:text-text-main"
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              );
+            })}
+          </div>
+          <div
+            className="flex flex-wrap items-center gap-1.5"
+            role="group"
+            aria-label="Filter by provider category"
+          >
+            {categoryOptions.map((opt) => {
+              const active = categoryFilter === opt.id;
+              return (
+                <button
+                  key={opt.id}
+                  type="button"
+                  onClick={() => setCategoryFilter(opt.id)}
+                  className={`rounded-md border px-2.5 py-1 text-xs font-medium transition-colors ${
+                    active
+                      ? "border-primary/60 bg-primary/10 text-primary"
+                      : "border-border bg-bg text-text-muted hover:border-primary/30 hover:text-text-main"
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+        <div className="flex items-center justify-between gap-3 sm:justify-end">
+          {hasActiveFilter && (
+            <button
+              type="button"
+              onClick={() => {
+                setStatusFilter("all");
+                setCategoryFilter("all");
+              }}
+              className="text-xs font-medium text-text-muted underline-offset-2 transition-colors hover:text-text-main hover:underline"
+            >
+              Reset filters
+            </button>
+          )}
+          <Link
+            to="/dashboard/providers/health"
+            className="inline-flex shrink-0 items-center gap-1 text-xs font-semibold text-text-muted transition-colors hover:text-primary"
+          >
+            <span className="material-symbols-outlined text-[15px]">monitor_heart</span>
+            Provider Health
+          </Link>
+        </div>
       </div>
+
       {!hasAnyResult && (
-        <div className="text-center py-8 border border-dashed border-border rounded-xl">
-          <span className="material-symbols-outlined text-[32px] text-text-muted mb-2">
+        <div className="flex flex-col items-center gap-2 text-center py-8 border border-dashed border-border rounded-xl">
+          <span className="material-symbols-outlined text-[32px] text-text-muted">
             search_off
           </span>
-          <p className="text-text-muted text-sm">No providers match your search</p>
+          <p className="text-text-muted text-sm">
+            {statusFilter === "connected"
+              ? "No connected providers match your current filters."
+              : "No providers match your current search or filters."}
+          </p>
+          {hasActiveFilter && (
+            <button
+              type="button"
+              onClick={() => {
+                setStatusFilter("all");
+                setCategoryFilter("all");
+              }}
+              className="mt-1 rounded-lg border border-border bg-bg px-3 py-1.5 text-xs font-medium text-text-main transition-colors hover:border-primary/50"
+            >
+              Clear filters
+            </button>
+          )}
         </div>
       )}
 
       {/* Custom Providers (OpenAI/Anthropic Compatible) — dynamic */}
+      {showCustomSection && (
       <div className="flex flex-col gap-4">
         <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
           <h2 className="text-lg sm:text-xl font-semibold flex items-center gap-2 leading-tight">
@@ -485,6 +649,7 @@ export default function ProvidersPage() {
           </div>
         )}
       </div>
+      )}
 
       {/* OAuth Providers */}
       {oauthEntries.length > 0 && (
@@ -623,7 +788,7 @@ export default function ProvidersPage() {
             />
           ))}
         </div>
-        {!isApikeySearching && !showAllApikey && hiddenApikeyCount > 0 && (
+        {!shouldExpandApikey && hiddenApikeyCount > 0 && (
           <button
             onClick={() => setShowAllApikey(true)}
             className="flex w-full items-center justify-center gap-1.5 rounded-lg border border-dashed border-primary/40 px-3 py-2.5 text-sm font-medium text-primary transition-colors hover:border-primary hover:bg-primary/5"
@@ -636,6 +801,7 @@ export default function ProvidersPage() {
       )}
 
       {/* Web Cookie Providers — use browser subscription cookie instead of API key */}
+      {webCookieEntries.length > 0 && (
       <div className="flex flex-col gap-4">
         <div className="flex items-center justify-between">
           <h2 className="text-xl font-semibold flex items-center gap-2">
@@ -643,7 +809,7 @@ export default function ProvidersPage() {
           </h2>
         </div>
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-4">
-          {Object.entries(WEB_COOKIE_PROVIDERS).map(([key, info]) => (
+          {webCookieEntries.map(([key, info]) => (
             <ApiKeyProviderCard
               key={key}
               providerId={key}
@@ -656,6 +822,7 @@ export default function ProvidersPage() {
           ))}
         </div>
       </div>
+      )}
 
       <AddOpenAICompatibleModal
         isOpen={showAddCompatibleModal}

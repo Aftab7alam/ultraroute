@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none">
+  <defs>
+    <linearGradient id="bg-scaleway" x1="0" y1="0" x2="24" y2="24" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#7C3AED"/>
+      <stop offset="100%" stop-color="#4F0599"/>
+    </linearGradient>
+  </defs>
+  <rect width="24" height="24" rx="5.2" fill="url(#bg-scaleway)"/>
+  <path d="M7.5 14.2a2.6 2.6 0 0 1 2.4-2.6h4.2a2.6 2.6 0 0 0 0-5.2H9.6" stroke="#FFFFFF" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M16.5 9.8a2.6 2.6 0 0 1-2.4 2.6H9.9a2.6 2.6 0 0 0 0 5.2h4.5" stroke="#DDD6FE" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

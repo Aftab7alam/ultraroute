@@ -1,5 +1,4 @@
-
-import { useState } from "react";
+import { useState, useEffect } from "react";
 import PropTypes from "prop-types";
 import { AI_PROVIDERS } from "@/shared/constants/providers";
 
@@ -11,17 +10,28 @@ export default function ProviderIcon({
   fallbackText = "?",
   fallbackColor,
 }) {
-  const [errored, setErrored] = useState(false);
+  const [stage, setStage] = useState(0); // 0 = primary, 1 = .svg fallback, 2 = text fallback
 
-  let resolvedSrc = src;
+  useEffect(() => {
+    setStage(0);
+  }, [src]);
+
+  let primarySrc = src;
   if (src && src.startsWith("/providers/") && src.endsWith(".png")) {
     const providerId = src.substring(11, src.length - 4);
     if (AI_PROVIDERS[providerId]?.logo) {
-      resolvedSrc = AI_PROVIDERS[providerId].logo;
+      primarySrc = AI_PROVIDERS[providerId].logo;
     }
   }
 
-  if (!resolvedSrc || errored) {
+  const svgFallbackSrc =
+    primarySrc && primarySrc.startsWith("/providers/") && primarySrc.endsWith(".png")
+      ? `${primarySrc.slice(0, -4)}.svg`
+      : null;
+
+  const activeSrc = stage === 0 ? primarySrc : stage === 1 ? svgFallbackSrc : null;
+
+  if (!activeSrc || stage >= 2) {
     return (
       <span
         className={`inline-flex items-center justify-center font-bold rounded-lg ${className}`.trim()}
@@ -39,12 +49,18 @@ export default function ProviderIcon({
 
   return (
     <img
-      src={resolvedSrc}
+      src={activeSrc}
       alt={alt}
       width={size}
       height={size}
       className={className}
-      onError={() => setErrored(true)}
+      onError={() => {
+        if (stage === 0 && svgFallbackSrc) {
+          setStage(1);
+        } else {
+          setStage(2);
+        }
+      }}
     />
   );
 }

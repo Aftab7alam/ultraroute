@@ -3,13 +3,13 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>9Router — Image & Video Generation API Docs</title>
-  <meta name="description" content="Complete API reference for 9Router image and video generation endpoints. Covers all providers, models, parameters, and usage examples." />
+  <title>Ultraroute — Image & Video Generation API Docs</title>
+  <meta name="description" content="Complete API reference for Ultraroute image and video generation endpoints. Covers all providers, models, parameters, and usage examples." />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet" />
   <style>
-    /* ── 9Router theme tokens (mirrors globals.css) ── */
+    /* ── Ultraroute theme tokens (mirrors globals.css) ── */
     :root {
       --brand:        #E56A4A;
       --brand-hover:  #cc5236;
@@ -439,8 +439,8 @@
   <aside class="sidebar" id="sidebar">
     <div class="sidebar-logo">
       <div class="logo-mark">
-        <div class="logo-icon">9R</div>
-        <span class="logo-title">9Router</span>
+        <div class="logo-icon">UR</div>
+        <span class="logo-title">Ultraroute</span>
       </div>
       <div class="logo-sub">Image &amp; Video API Reference</div>
     </div>
@@ -488,7 +488,7 @@
     <!-- HERO -->
     <div class="hero" id="overview">
       <div class="hero-badge">Image &amp; Video Generation</div>
-      <h1>9Router API Reference</h1>
+      <h1>Ultraroute API Reference</h1>
       <p class="hero-sub">
         OpenAI-compatible image and video generation API with access to 170+ models across 18 providers.
         Single endpoint, unified request format.
@@ -638,13 +638,13 @@ GET /v1/models/info?id=<span class="str">leonardo/leo-sora-2</span></div>
 
         <div class="alert note">
           <span class="alert-icon">ℹ️</span>
-          <span>9Router uses a <strong>provider connection</strong> system. The API key or Bearer token you pass is the 9Router connection credential — not the upstream provider key directly. Credentials are mapped to provider accounts internally.</span>
+          <span>Ultraroute uses a <strong>provider connection</strong> system. The API key or Bearer token you pass is the Ultraroute connection credential — not the upstream provider key directly. Credentials are mapped to provider accounts internally.</span>
         </div>
 
         <div class="code-block" id="auth-example">
           <button class="copy-btn" onclick="copyCode('auth-example', this)">Copy</button>
-<span class="kw">curl</span> -X POST https://your-9router-host/v1/images/generations \
-  -H <span class="str">"Authorization: Bearer YOUR_9ROUTER_KEY"</span> \
+<span class="kw">curl</span> -X POST https://your-ultraroute-host/v1/images/generations \
+  -H <span class="str">"Authorization: Bearer YOUR_ULTRAROUTE_KEY"</span> \
   -H <span class="str">"Content-Type: application/json"</span> \
   -d <span class="str">'{
     "model": "weavy-kling",
@@ -877,7 +877,7 @@ GET /v1/models/info?id=<span class="str">leonardo/leo-sora-2</span></div>
           <div><h2>SD WebUI</h2><p class="section-desc">Local Stable Diffusion WebUI (AUTOMATIC1111) integration</p></div>
         </div>
         <div class="alert warn"><span class="alert-icon">⚠️</span>
-          <span>Requires a locally running SD WebUI instance. Configure the endpoint URL in 9Router settings.</span>
+          <span>Requires a locally running SD WebUI instance. Configure the endpoint URL in Ultraroute settings.</span>
         </div>
         <div class="model-list" id="models-sdwebui"></div>
       </section>
@@ -982,7 +982,7 @@ GET /v1/models/info?id=<span class="str">leonardo/leo-sora-2</span></div>
         <div class="grid-2" style="margin-bottom:20px">
           <div class="feature-card">
             <h4>How Weavy Works</h4>
-            <p>Weavy executes AI workflows via a recipe/flow system. 9Router duplicates a template recipe, configures parameters, then polls for completion via a Python subprocess (<code>weavy_generate.py</code>).</p>
+            <p>Weavy executes AI workflows via a recipe/flow system. Ultraroute duplicates a template recipe, configures parameters, then polls for completion via a Python subprocess (<code>weavy_generate.py</code>).</p>
           </div>
           <div class="feature-card">
             <h4>Image Architecture</h4>
@@ -1026,7 +1026,7 @@ GET /v1/models/info?id=<span class="str">leonardo/leo-sora-2</span></div>
 
         <div class="code-block" id="c-info"><button class="copy-btn" onclick="copyCode('c-info',this)">Copy</button>
 <span class="comment"># Get full param schema for weavy-kling</span>
-<span class="kw">curl</span> https://your-9router-host/v1/models/info?id=<span class="str">weavy/weavy-kling</span>
+<span class="kw">curl</span> https://your-ultraroute-host/v1/models/info?id=<span class="str">weavy/weavy-kling</span>
 
 <span class="comment"># Response</span>
 {
@@ -1087,8 +1087,8 @@ GET /v1/models/info?id=<span class="str">leonardo/leo-sora-2</span></div>
 <span class="kw">from</span> openai <span class="kw">import</span> OpenAI
 
 client = OpenAI(
-    api_key=<span class="str">"your-9router-key"</span>,
-    base_url=<span class="str">"https://your-9router-host/v1"</span>
+    api_key=<span class="str">"your-ultraroute-key"</span>,
+    base_url=<span class="str">"https://your-ultraroute-host/v1"</span>
 )
 
 <span class="comment"># Generate an image</span>
@@ -1115,8 +1115,8 @@ vid = client.images.generate(
 <span class="kw">import</span> OpenAI <span class="kw">from</span> <span class="str">'openai'</span>;
 
 <span class="kw">const</span> client = <span class="kw">new</span> OpenAI({
-  apiKey: <span class="str">'your-9router-key'</span>,
-  baseURL: <span class="str">'https://your-9router-host/v1'</span>,
+  apiKey: <span class="str">'your-ultraroute-key'</span>,
+  baseURL: <span class="str">'https://your-ultraroute-host/v1'</span>,
 });
 
 <span class="comment">// Generate an image</span>
@@ -1129,10 +1129,10 @@ vid = client.images.generate(
 console.log(img.data[<span class="num">0</span>].url);
 
 <span class="comment">// Generate a video (Weavy Veo 3.1 — fixed 8s)</span>
-<span class="kw">const</span> vid = <span class="kw">await</span> fetch(<span class="str">'https://your-9router-host/v1/images/generations'</span>, {
+<span class="kw">const</span> vid = <span class="kw">await</span> fetch(<span class="str">'https://your-ultraroute-host/v1/images/generations'</span>, {
   method: <span class="str">'POST'</span>,
   headers: {
-    <span class="str">'Authorization'</span>: <span class="str">'Bearer your-9router-key'</span>,
+    <span class="str">'Authorization'</span>: <span class="str">'Bearer your-ultraroute-key'</span>,
     <span class="str">'Content-Type'</span>: <span class="str">'application/json'</span>,
   },
   body: JSON.stringify({
@@ -1150,7 +1150,7 @@ console.log(data.data[<span class="num">0</span>].url);</div>
         <div id="ex-curl" class="tab-content">
           <div class="code-block" id="cc"><button class="copy-btn" onclick="copyCode('cc',this)">Copy</button>
 <span class="comment"># Image generation (DALL-E 3, landscape)</span>
-<span class="kw">curl</span> -X POST https://your-9router-host/v1/images/generations \
+<span class="kw">curl</span> -X POST https://your-ultraroute-host/v1/images/generations \
   -H <span class="str">"Authorization: Bearer YOUR_KEY"</span> \
   -H <span class="str">"Content-Type: application/json"</span> \
   -d <span class="str">'{
@@ -1161,7 +1161,7 @@ console.log(data.data[<span class="num">0</span>].url);</div>
   }'</span>
 
 <span class="comment"># Weavy image generation (portrait 9:16)</span>
-<span class="kw">curl</span> -X POST https://your-9router-host/v1/images/generations \
+<span class="kw">curl</span> -X POST https://your-ultraroute-host/v1/images/generations \
   -H <span class="str">"Authorization: Bearer YOUR_KEY"</span> \
   -H <span class="str">"Content-Type: application/json"</span> \
   -d <span class="str">'{
@@ -1171,7 +1171,7 @@ console.log(data.data[<span class="num">0</span>].url);</div>
   }'</span>
 
 <span class="comment"># Video generation (Weavy Kling 3.0)</span>
-<span class="kw">curl</span> -X POST https://your-9router-host/v1/images/generations \
+<span class="kw">curl</span> -X POST https://your-ultraroute-host/v1/images/generations \
   -H <span class="str">"Authorization: Bearer YOUR_KEY"</span> \
   -H <span class="str">"Content-Type: application/json"</span> \
   -d <span class="str">'{
