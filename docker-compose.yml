@@ -1,28 +1,40 @@
 name: 9router-v3
 
+# Default production deployment for Ultraroute: Rust/Axum backend serving the
+# built React dashboard (`frontend/dist`) with no Node runtime or Node fallback.
+# Preserves project name (`9router-v3`) and persistent data volume
+# (`9router-v3_9router-data`) so upgrades from Node keep existing `/data`.
+#
+# Start / upgrade (Rust default):
+#   docker compose up -d --build
+#
+# Roll back to Node/Express (after backing up `/data/db/data.sqlite`):
+#   docker compose down
+#   docker compose -f docker-compose.node.yml up -d --build
+
 services:
   app:
     build:
       context: .
       dockerfile: Dockerfile
-    image: 9router-v3:latest
+    image: ultraroute:latest
     ports:
       - "${HOST_PORT:-3000}:${PORT:-3000}"
     env_file:
       - .env
     environment:
-      NODE_ENV: "production"
       PORT: "${PORT:-3000}"
       DATA_DIR: "/data"
+      FRONTEND_DIST: "/app/frontend/dist"
     volumes:
       - 9router-data:/data
     restart: unless-stopped
     healthcheck:
-      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:'+(process.env.PORT||3000)+'/api/health').then(r=>{if(!r.ok)process.exit(1)}).catch(()=>process.exit(1))"]
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:${PORT:-3000}/api/health || exit 1"]
       interval: 30s
       timeout: 5s
       retries: 3
-      start_period: 60s
+      start_period: 30s
 
   # Optional external PostgreSQL. Enable with:
   #   docker compose --profile postgres up -d

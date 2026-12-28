@@ -1,23 +1,25 @@
 name: ultraroute-rust
 
-# Strangler-Fig deployment for Ultraroute Rust backend.
-# Existing `docker-compose.yml` (Node-only) remains untouched as a rollback path.
+# Optional Strangler-Fig Rust + Node fallback Compose file.
+# NOTE: Standard Rust production deployment now lives in `docker-compose.yml`
+# (project `9router-v3`, volume `9router-v3_9router-data`).
 #
-# Run Rust + Node fallback together:
+# VOLUME WARNING: Because this file declares `name: ultraroute-rust`, Docker
+# Compose uses `ultraroute-rust_9router-data` instead of `9router-v3_9router-data`.
+# See `DEPLOYMENT.md` for volume migration steps if switching between them.
+#
+# Run Rust + optional Node sidecar (only when NODE_FALLBACK_URL=http://app-node:3001 is set):
 #   docker compose -f docker-compose.rust.yml --profile fallback up -d --build
 #
-# Run Rust standalone (migrated endpoints only):
-#   docker compose -f docker-compose.rust.yml up -d --build
-#
-# Roll back to Node:
-#   docker compose -f docker-compose.yml up -d
+# Roll back to Node on default project volume (`9router-v3_9router-data`):
+#   docker compose -f docker-compose.node.yml up -d --build
 
 services:
   app-rust:
     build:
       context: .
-      dockerfile: Dockerfile.rust
-    image: ultraroute-rust:latest
+      dockerfile: Dockerfile
+    image: ultraroute:latest
     ports:
       - "${HOST_PORT:-3000}:${PORT:-3000}"
     env_file:
@@ -36,14 +38,13 @@ services:
       retries: 3
       start_period: 30s
 
-  # Optional Node sidecar for unmigrated routes (OAuth flows, CLI tools, MITM,
-  # Python automation, tunnels, MCP, batch model-test jobs, auto-test scheduler).
-  # Set NODE_FALLBACK_URL=http://app-node:3001 when enabling this profile.
+  # Optional Node sidecar for explicit hybrid debugging only.
+  # Disabled by default; requires `--profile fallback` and NODE_FALLBACK_URL=http://app-node:3001.
   app-node:
     profiles: ["fallback"]
     build:
       context: .
-      dockerfile: Dockerfile
+      dockerfile: Dockerfile.node
     image: ultraroute-node-fallback:latest
     expose:
       - "3001"

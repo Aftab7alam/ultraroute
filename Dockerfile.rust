@@ -1,31 +1,27 @@
 # syntax=docker/dockerfile:1
 
-# ─── Production Dockerfile for Ultraroute (Rust/Axum backend) ───────────────
-# Multi-stage build:
-#   1) Build existing React dashboard unchanged (`frontend/dist`)
-#   2) Compile Rust backend binary (`backend-rust/target/release/ultraroute-backend`)
-#   3) Minimal Debian Bookworm slim runner with non-root user
-#
-# Existing `Dockerfile` (Node/Express) is intentionally kept untouched as rollback.
-# Build:  docker build -f Dockerfile.rust -t ultraroute-rust .
-# Run:    docker run --env-file .env -p 3000:3000 -v 9router-data:/data ultraroute-rust
+# ─── Rust Production Dockerfile Alias ────────────────────────────────────────
+# Identical to the default `Dockerfile` (kept for existing `-f Dockerfile.rust` commands).
+# Rollback: `Dockerfile.node` retains the previous Node/Express build.
 
 FROM node:22-alpine AS frontend-builder
 WORKDIR /app
-COPY package.json package-lock.json ./
+COPY package.json package-lock.json* ./
 COPY frontend/package.json frontend/package.json
 COPY backend/package.json backend/package.json
 COPY backend/open-sse/package.json backend/open-sse/package.json
 COPY backend/open-sse ./backend/open-sse
-RUN npm ci
+RUN if [ -f package-lock.json ]; then npm ci; else npm install --no-audit --no-fund; fi
 COPY frontend ./frontend
 RUN npm run build --workspace=9router-frontend
 
 FROM rust:1-slim-bookworm AS rust-builder
 WORKDIR /build
 RUN apt-get update && apt-get install -y --no-install-recommends pkg-config libssl-dev ca-certificates && rm -rf /var/lib/apt/lists/*
-COPY backend-rust ./backend-rust
-RUN cargo build --release --manifest-path backend-rust/Cargo.toml
+COPY backend-rust/Cargo.toml backend-rust/Cargo.lock ./backend-rust/
+COPY backend-rust/config ./backend-rust/config
+COPY backend-rust/src ./backend-rust/src
+RUN cargo build --release --locked --manifest-path backend-rust/Cargo.toml
 
 FROM debian:bookworm-slim AS runner
 WORKDIR /app

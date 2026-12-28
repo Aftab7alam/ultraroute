@@ -1,48 +1,46 @@
 # Ultraroute Linux Deployment
 
-This guide covers a manual production deployment on Debian, Ubuntu, or Armbian using systemd and Nginx. Railway users should follow the deployment steps in the main README instead.
+This guide covers a manual production deployment on Debian, Ubuntu, or Armbian using systemd and Nginx running the default **Rust backend** (`ultraroute-backend`) serving the built React UI (`frontend/dist`). For Docker, Railway, or Render deployments, see [`DEPLOYMENT.md`](../DEPLOYMENT.md).
 
 ## Requirements
 
-- Node.js 20 or newer
-- npm
+- Rust toolchain (`rustup` / `cargo` / `rustc`) + `pkg-config`, `libssl-dev` (build time)
+- Node.js 20+ and `npm` (build-time only for `frontend/dist`, or for Node rollback)
 - Git
-- Python 3.10 or newer for automation
 - Nginx
-- Optional: Cloudflared for public tunnel access
+- Optional: `cloudflared` or `tailscale` binaries on `PATH` for tunnel features
+- Optional (Node rollback / Python automation only): Node 22 + Python 3.10+ for Playwright browser automation routes
 
 ## Recommended Layout
 
 ```text
 /mnt/hdd/
-├── 9router-v3/       # Application source
-└── .9router-v3/      # Database, logs, and runtime data
+├── ultraroute/       # Application source
+└── .9router-v3/      # Database, secrets, logs, and runtime data (DATA_DIR)
 ```
-
-Using a dedicated disk keeps browser automation data and the SQLite database away from limited system storage.
 
 ## Clone and Install
 
 ```bash
 cd /mnt/hdd
-git clone https://github.com/codestorm-official/9router-v2.git 9router-v3
-cd 9router-v3
-npm install
+git clone <your-repo-url> ultraroute
+cd ultraroute
+npm install --no-audit --no-fund
 ```
 
 ## Configure the Environment
 
 ```bash
-cp backend/.env.example backend/.env
-nano backend/.env
+cp .env.example .env
+nano .env
 ```
 
-Replace Railway-only expressions such as `${{secret(32)}}` with real random values. For a manual deployment, set:
+Set:
 
 ```env
-NODE_ENV=production
 PORT=20128
 DATA_DIR=/mnt/hdd/.9router-v3
+FRONTEND_DIST=/mnt/hdd/ultraroute/frontend/dist
 JWT_SECRET=replace-with-a-long-random-secret
 INITIAL_PASSWORD=replace-with-a-secure-password
 API_KEY_SECRET=replace-with-a-long-random-secret
@@ -54,40 +52,35 @@ Create the data directory:
 mkdir -p /mnt/hdd/.9router-v3
 ```
 
-## Build
+## Build (Frontend + Rust Release Binary)
 
 ```bash
 npm run build
+# Runs: npm run build --workspace=9router-frontend && cargo build --release --manifest-path backend-rust/Cargo.toml
 ```
 
-## Optional Python Automation
-
-Create a virtual environment inside the backend directory:
+On low-RAM boards (2–4 GiB RAM without swap), use the non-LTO `release-fast` profile instead:
 
 ```bash
-python3 -m venv /mnt/hdd/9router-v3/backend/.venv
-/mnt/hdd/9router-v3/backend/.venv/bin/pip install --upgrade pip
-/mnt/hdd/9router-v3/backend/.venv/bin/pip install 'camoufox[geoip]' playwright requests
-/mnt/hdd/9router-v3/backend/.venv/bin/python -m camoufox fetch
+npm run build:frontend
+CARGO_BUILD_JOBS=2 cargo build --profile release-fast --manifest-path backend-rust/Cargo.toml
 ```
 
-The backend resolves its automation interpreter from `<backend working directory>/.venv/bin/python`.
+## systemd Service (Rust default)
 
-## systemd Service
-
-Create `/etc/systemd/system/9router-v3.service`:
+Create `/etc/systemd/system/ultraroute.service`:
 
 ```ini
 [Unit]
-Description=Ultraroute Backend
+Description=Ultraroute Rust Backend
 After=network.target
 
 [Service]
 Type=simple
 User=root
-WorkingDirectory=/mnt/hdd/9router-v3/backend
-EnvironmentFile=/mnt/hdd/9router-v3/backend/.env
-ExecStart=/usr/bin/npm start
+WorkingDirectory=/mnt/hdd/ultraroute
+EnvironmentFile=/mnt/hdd/ultraroute/.env
+ExecStart=/bin/sh /mnt/hdd/ultraroute/scripts/start-rust.sh
 Restart=always
 RestartSec=5
 
@@ -99,19 +92,25 @@ Enable and start the service:
 
 ```bash
 systemctl daemon-reload
-systemctl enable --now 9router-v3
-systemctl status 9router-v3
+systemctl enable --now ultraroute
+systemctl status ultraroute
 ```
 
-Follow logs with:
+Verify:
 
 ```bash
-journalctl -u 9router-v3 -f
+curl -s http://127.0.0.1:20128/api/health   # expect "runtime":"rust"
 ```
+
+## Node.js Rollback Service (if needed)
+
+1. Stop `ultraroute` and back up `/mnt/hdd/.9router-v3/db/data.sqlite` (or run `pg_dump` if using PostgreSQL).
+2. Build the Node backend: `npm run build:node`.
+3. Update `ExecStart` to `/usr/bin/npm run start:node` (or invoke `node --loader ./bin/alias-loader.mjs dist/server.js` from `/mnt/hdd/ultraroute/backend`) and restart systemd.
 
 ## Nginx Reverse Proxy
 
-Create `/etc/nginx/sites-available/9router-v3`:
+Create `/etc/nginx/sites-available/ultraroute`:
 
 ```nginx
 server {
@@ -127,6 +126,8 @@ server {
         proxy_set_header X-Forwarded-Proto $scheme;
         proxy_set_header Upgrade $http_upgrade;
         proxy_set_header Connection "upgrade";
+        proxy_buffering off;
+        proxy_cache off;
         proxy_read_timeout 300s;
     }
 }
@@ -135,94 +136,29 @@ server {
 Enable the site:
 
 ```bash
-ln -s /etc/nginx/sites-available/9router-v3 /etc/nginx/sites-enabled/9router-v3
+ln -s /etc/nginx/sites-available/ultraroute /etc/nginx/sites-enabled/ultraroute
 nginx -t
 systemctl reload nginx
 ```
 
-The Express service already serves the production frontend, so Nginx only needs to proxy requests to the backend port.
-
-## Optional Cloudflare Tunnel
-
-Install and authenticate Cloudflared, then point the tunnel to Nginx:
-
-```yaml
-tunnel: YOUR_TUNNEL_ID
-credentials-file: /root/.cloudflared/YOUR_TUNNEL_ID.json
-
-ingress:
-  - hostname: router.example.com
-    service: http://127.0.0.1:80
-  - service: http_status:404
-```
-
-Restart the tunnel after changing its configuration.
+The Rust server serves `frontend/dist` directly, so Nginx proxies all traffic to the backend port.
 
 ## Database Backup and Migration
 
-The SQLite database is stored below `DATA_DIR`. Back it up before updates:
+The SQLite database lives at `${DATA_DIR}/db/data.sqlite`. Back it up before updates or rollbacks:
 
 ```bash
-systemctl stop 9router-v3
-cp /mnt/hdd/.9router-v3/db/data.sqlite /mnt/hdd/.9router-v3/db/data.sqlite.backup
-systemctl start 9router-v3
-```
-
-To migrate from the old V2 default directory:
-
-```bash
-systemctl stop 9router-v3
-mkdir -p /mnt/hdd/.9router-v3
-cp -a /root/.9router-v2/. /mnt/hdd/.9router-v3/
-systemctl start 9router-v3
+systemctl stop ultraroute
+cp -a /mnt/hdd/.9router-v3/db "/mnt/hdd/ultraroute-db-backup-$(date +%F)"
+systemctl start ultraroute
 ```
 
 ## Updating
 
 ```bash
-cd /mnt/hdd/9router-v3
+cd /mnt/hdd/ultraroute
 git pull --ff-only
-npm install
+npm install --no-audit --no-fund
 npm run build
-systemctl restart 9router-v3
-```
-
-## Troubleshooting
-
-### Backend does not start
-
-```bash
-systemctl status 9router-v3
-journalctl -u 9router-v3 --lines 100
-```
-
-Check that `WorkingDirectory`, `EnvironmentFile`, Node.js, and npm paths are correct.
-
-### Public domain returns an error
-
-Verify each layer:
-
-```bash
-curl http://127.0.0.1:20128/api/health
-curl http://127.0.0.1/api/health
-nginx -t
-systemctl status nginx cloudflared
-```
-
-### Automation cannot find Python
-
-```bash
-ls -la /mnt/hdd/9router-v3/backend/.venv/bin/python
-/mnt/hdd/9router-v3/backend/.venv/bin/python -c 'import camoufox; print("OK")'
-```
-
-Ensure the systemd `WorkingDirectory` points to `/mnt/hdd/9router-v3/backend`.
-
-### Database changes do not appear
-
-Confirm that the process and your inspection tool use the same path:
-
-```bash
-grep DATA_DIR /mnt/hdd/9router-v3/backend/.env
-ls -lh /mnt/hdd/.9router-v3/db/data.sqlite
+systemctl restart ultraroute
 ```

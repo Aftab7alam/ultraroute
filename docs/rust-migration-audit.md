@@ -103,13 +103,15 @@ Measured on `2026-12-27T14:22:10.841Z` (`linux x64`, 4 CPUs, Node `v22.24.0`, Ru
 - `statement_cache_capacity(0)` + `.persistent(false)` + parameterized `$1..$N` queries are configured across `backend-rust/src/db.rs` (including `ammailOtps` CRUD).
 - **Not yet verified:** Staging PostgreSQL **write** tests and concurrent load tests remain unverified because this container has no local Postgres/Docker runtime (`which psql pg_isready postgres docker` → none installed) and `.env`'s `DATABASE_URL` targets the live pooler on port `6543` (never write-tested destructively).
 
-### Rollback Procedure
-- Node rollback artifacts remain completely untouched (`backend/`, `frontend/`, `Dockerfile`, `docker-compose.yml`, root `package.json`). Roll back at any time via `docker compose -f docker-compose.yml up -d` or `npm run start`.
-- Hybrid opt-in: `docker compose -f docker-compose.rust.yml --profile fallback up -d --build` (set `NODE_FALLBACK_URL=http://app-node:3001`).
+### Default Deployment & Rollback Procedure
+- **Default Production Cutover (Active):** `Dockerfile`, `docker-compose.yml`, `railway.toml`, `Procfile`, `scripts/start-rust.sh`, and `package.json` (`"start"`) launch the Rust/Axum backend serving `frontend/dist` directly, with `NODE_FALLBACK_URL` unset and no Node/Express or Python runtime required.
+- **Volume Continuity (`9router-v3_9router-data`):** `docker-compose.yml` preserves `name: 9router-v3` and `volumes: 9router-data:` (`9router-v3_9router-data`) so existing Node Compose deployments keep their `/data` volume seamlessly. `docker-compose.rust.yml` keeps `name: ultraroute-rust` (`ultraroute-rust_9router-data`) with explicit volume migration instructions in `DEPLOYMENT.md`.
+- **Node Rollback Preserved:** `backend/`, `Dockerfile.node`, `docker-compose.node.yml` (sharing `9router-v3_9router-data`), and `npm run start:node` remain intact for immediate rollback (`docker compose down && docker compose -f docker-compose.node.yml up -d --build`).
+- **Hybrid Opt-In:** `docker compose -f docker-compose.rust.yml --profile fallback up -d --build` (requires explicitly setting `NODE_FALLBACK_URL=http://app-node:3001`).
 
 ---
 
-## 7. Remaining Honest `501` / `403` Items & Cutover Blockers
+## 7. Remaining Honest `501` / `403` Items & Verification Caveats
 
 1. **External runtimes / executables (`501`):**
    - `codebuddy` (`/api/automation/codebuddy*`) and `cloudflare-ai` (`/api/automation/cloudflare-ai`) automation (`501`): require external Playwright/Chromium/noVNC runtime.
@@ -119,6 +121,7 @@ Measured on `2026-12-27T14:22:10.841Z` (`linux x64`, 4 CPUs, Node `v22.24.0`, Ru
    - `POST /api/cli-tools/cowork-settings` (`403 "Cowork is disabled"`, matching Node RCE safeguard).
    - `POST/PATCH/DELETE /api/cli-tools/antigravity-mitm` (`403`, privileged `/etc/hosts`, root CA, `:443` operations).
    - `PUT /api/cli-tools/antigravity-mitm/alias` (`403` when MITM DNS is disabled).
-3. **Cutover criteria still pending before switching production default:**
-   - **Live-provider verification:** Qoder COSY, Cursor Connect-RPC, Kiro OIDC/social, Ammail live API, OIDC IdP browser login, Cloudflare/Deno/Vercel deployers, TTS voices, and web search/fetch were verified against **local mocks** (no live provider credentials used).
-   - **Staging PostgreSQL write/load verification:** Execute write + load tests against a disposable staging Postgres instance (including `ammailOtps` and pooler behavior).
+3. **Unverified external targets in this environment:**
+   - **Live-provider credentials:** Qoder COSY, Cursor Connect-RPC, Kiro OIDC/social, Ammail live API, OIDC IdP browser login, Cloudflare/Deno/Vercel deployers, TTS voices, and web search/fetch were verified against **local mocks** (live provider credentials not exercised).
+   - **Disposable staging PostgreSQL writes:** SQLite schema parity and backup/restore/rollback passed (`23/23` standalone, `33/33` parity). Staging PostgreSQL write/load tests were skipped because no local Postgres/Docker daemon exists in this container and `.env` targets a remote pooler (`port 6543`).
+   - **Container runtime build (`docker build`):** `docker` CLI is not installed in this container, so `Dockerfile` / `Dockerfile.node` / `docker-compose*.yml` syntax and volume continuity were verified by inspection while `scripts/start-rust.sh` (`Procfile` / `npm start`) + Rust binary + `npm run start:node` rollback were verified directly on host Linux.

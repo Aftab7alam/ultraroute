@@ -1,18 +1,18 @@
 # Ultraroute — Production Deployment Guide
 
-Single-service deployment: one Node process serves **both** the API (`/api`, `/v1`, `/v1beta`)
-and the built dashboard SPA from `frontend/dist`. No separate frontend server in production.
+Single-service deployment: one **Rust (Axum)** binary serves **both** the API (`/api`, `/v1`, `/v1beta`) and the built React dashboard SPA from `frontend/dist`. Production runtime does not run Node.js, Express, `NODE_FALLBACK_URL`, or Python.
 
-- **Stack:** Node 22 · Express 5 backend (`backend/`, TS compiled to `backend/dist`) · Vite + React dashboard (`frontend/`, built to `frontend/dist`)
-- **Container port:** `3000` by default, overridable via `PORT` (PaaS platforms inject it)
-- **Health endpoint (no auth):** `GET /api/health` → `{"status":"ok",...}`
-- **Database:** SQLite by default (`${DATA_DIR}/db/data.sqlite`), PostgreSQL when `DATABASE_URL` is set. Migrations run automatically at startup (`runMigrationOnce`) — never destructive.
+- **Default Stack:** Rust/Axum backend (`backend-rust/`, compiled to `ultraroute-backend`) · Vite + React dashboard (`frontend/`, built to `frontend/dist` at build time)
+- **Rollback Stack:** Preserved Node 22 + Express 5 backend (`Dockerfile.node`, `docker-compose.node.yml`, `npm run start:node`)
+- **Container port:** `3000` by default, overridable via `PORT` (Railway/Render inject it automatically)
+- **Health endpoint (no auth):** `GET /api/health` → `{"status":"ok","version":"3.0.0","runtime":"rust",...}`
+- **Database:** SQLite by default (`${DATA_DIR}/db/data.sqlite`), PostgreSQL when `DATABASE_URL` is set. Migrations run automatically and additively on boot (`schemaVersion: 2`).
 
 ## 1. Requirements
 
-- Docker 24+ (or Docker Desktop) for container runs; any OCI runtime works
-- Node.js 20+ only if building/running without Docker
-- 1 GB RAM minimum, 2 GB recommended
+- Docker 24+ (or any OCI runtime) for container runs (handles Rust + frontend builds inside multi-stage `Dockerfile`)
+- Building/running locally without Docker: Rust toolchain (`cargo` / `rustc`) + Node.js 20+ (build-time only for `frontend/dist` and development tests)
+- 512 MB RAM minimum (Rust RSS ~25–50 MiB), 1+ GB recommended for image builds
 
 ## 2. Environment variables
 
@@ -21,33 +21,32 @@ Copy `.env.example` to `.env` and set secrets. Never commit `.env`.
 | Variable | Required | Purpose |
 |---|---|---|
 | `INITIAL_PASSWORD` | **Yes (first boot)** | Dashboard password until changed in-app |
-| `PORT` | No (default `3000`) | Container listen port; Railway/Render inject automatically |
-| `NODE_ENV` | No (`production` set in image) | `production` outside dev |
-| `DATA_DIR` | No (default `/data`) | SQLite dir, logs, runtime files |
-| `JWT_SECRET` / `API_KEY_SECRET` | Recommended | Auto-generated + persisted under `DATA_DIR` if unset; set explicitly for multi-instance |
+| `PORT` | No (default `3000`) | Listen port; Railway/Render inject automatically |
+| `DATA_DIR` | No (default `/data` in Docker, `~/.9router-v3` locally) | SQLite dir, generated secrets, logs |
+| `FRONTEND_DIST` | Docker `/app/frontend/dist` | Built React SPA directory served by Rust |
+| `JWT_SECRET` / `API_KEY_SECRET` | Recommended | Auto-generated into `DATA_DIR` if unset; set explicitly for multi-instance |
 | `DATABASE_URL` | No | `postgresql://USER:PASS@HOST:5432/9router` → uses PostgreSQL instead of SQLite |
 | `AUTH_COOKIE_SECURE` | No | `true` only when serving HTTPS directly (keep `false` behind a TLS proxy) |
-| `REQUIRE_API_KEY` | No | `true` = require API key for `/v1` traffic |
+| `REQUIRE_API_KEY` | No | `true` = require an API key (`sk-...`) for `/v1` traffic |
 | `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` / `NO_PROXY` | No | Outbound proxy for upstream providers |
-| `ENABLE_REQUEST_LOGS`, `OBSERVABILITY_ENABLED` | No | Logging toggles |
-| Provider keys | Mostly no | Providers are connected in the dashboard UI (stored in DB); only special cases (`OPENAI_API_KEY`, Azure vars) use env |
+| `ENABLE_REQUEST_LOGS` | No | Verbose API request logging toggle |
 
-## 3. Local Docker build & run
+## 3. Local Docker build & run (Rust default)
 
 ```bash
-# Build
-docker build -t 9router-v3 .
+# Build default Rust image
+docker build -t ultraroute .
 
 # Run (SQLite, persistent volume)
-docker run -d --name 9router \
+docker run -d --name ultraroute \
   --env-file .env \
   -p 3000:3000 \
   -v 9router-data:/data \
   --restart unless-stopped \
-  9router-v3
+  ultraroute
 ```
 
-With Compose (same thing, declarative):
+With Docker Compose (preserves project `9router-v3` and volume `9router-v3_9router-data`):
 
 ```bash
 docker compose up -d --build
@@ -56,75 +55,95 @@ docker compose up -d --build
 Verify:
 
 ```bash
-docker ps                          # STATUS should become healthy (~60s)
-curl http://localhost:3000/api/health
-curl -s http://localhost:3000/ | head -c 200   # dashboard HTML
-docker logs 9router | grep -iE "error|secret|key|token"  # no secrets expected
+docker ps                                     # STATUS should become healthy (~30s)
+curl -s http://localhost:3000/api/health      # expect "runtime":"rust" and "status":"ok"
+curl -s http://localhost:3000/ | head -c 200  # built React dashboard HTML
 ```
 
-Then open `http://localhost:3000`, log in with `INITIAL_PASSWORD`, connect a provider,
-and confirm **Playground** (`/dashboard/playground`) and **Models → Test** work.
+## 4. Database setup, Volume Continuity & Backups
 
-## 4. Database setup
+Migrations run additively at startup on both SQLite and PostgreSQL (`schemaVersion: 2`, 14 tables). Never share one active SQLite file between two running instances simultaneously.
 
-No migration command is needed — the server migrates automatically on boot
-(versioned migrations + `syncSchemaFromTables` for additive changes).
+### Backup before upgrading or rolling back
 
-- **SQLite (default):** file at `${DATA_DIR}/db/data.sqlite`. You MUST mount a volume
-  at `/data` (`-v 9router-data:/data`), otherwise data is lost on container replace.
-  Back up with `docker cp 9router:/data/db/data.sqlite ./backup.sqlite` (stop writes first).
-- **PostgreSQL:** start the optional service (`docker compose --profile postgres up -d`),
-  set `DATABASE_URL=postgresql://nine:nine@postgres:5432/9router` (compose) or your
-  provider's connection string, and recreate the app. To migrate existing SQLite data,
-  export from the dashboard (Models/settings) before switching, then import after —
-  the two stores don't sync automatically.
+- **SQLite (Docker volume):**
+  ```bash
+  docker compose stop app
+  docker run --rm -v 9router-v3_9router-data:/data -v "$PWD":/backup alpine \
+    tar czf "/backup/ultraroute-data-$(date +%F-%H%M).tar.gz" -C /data .
+  docker compose start app
+  ```
+- **SQLite (direct `docker cp`, stop writes first):**
+  ```bash
+  docker compose stop app
+  docker cp "$(docker compose ps -q app)":/data/db/data.sqlite "./backup-$(date +%F).sqlite"
+  docker compose start app
+  ```
+- **PostgreSQL:**
+  ```bash
+  pg_dump "$DATABASE_URL" -Fc -f "ultraroute-pg-$(date +%F-%H%M).dump"
+  ```
+
+### Migrating between `ultraroute-rust` and `9router-v3` Docker volumes
+
+- `docker-compose.yml` (Rust default) and `docker-compose.node.yml` (Node rollback) both use project **`9router-v3`** and named volume **`9router-v3_9router-data`**. Existing Node Compose deployments keep their `/data` volume automatically on upgrade.
+- If you previously ran the experimental `docker-compose.rust.yml` (`name: ultraroute-rust`), its data lives in **`ultraroute-rust_9router-data`**. Copy that volume into `9router-v3_9router-data` before switching to `docker-compose.yml`:
+  ```bash
+  docker compose -f docker-compose.rust.yml down
+  docker volume create 9router-v3_9router-data
+  docker run --rm -v ultraroute-rust_9router-data:/from -v 9router-v3_9router-data:/to alpine \
+    sh -c 'cp -a /from/. /to/'
+  docker compose up -d --build
+  ```
+
+- **PostgreSQL:** start the optional Compose DB (`docker compose --profile postgres up -d`), set `DATABASE_URL=postgresql://nine:nine@postgres:5432/9router` in `.env`, and recreate `app`.
 
 ## 5. Railway
 
-1. New service → deploy from GitHub repo (detects `Dockerfile` via `railway.toml`).
-2. **Variables** tab: copy from `.env.example` (`NODE_ENV=production`,
-   `INITIAL_PASSWORD`, `JWT_SECRET`, `API_KEY_SECRET`). `PORT` is injected automatically.
-3. Persistence — pick one:
-   - Railway **Volume** mounted at `/data` (keeps SQLite), or
-   - Railway **PostgreSQL** plugin → set its `DATABASE_URL` on this service.
-4. **Settings → Networking → Generate Domain** for the public URL.
-5. Logs under **Deployments → View Logs**; redeploy via **Redeploy** or `git push`.
-   Health check path is preconfigured (`/api/health`, `railway.toml`).
+1. Create a service from the repository — `railway.toml` forces `builder = "DOCKERFILE"` (`Dockerfile`) so Railway builds the Rust image instead of running Node via Nixpacks/npm.
+2. In **Variables**, add settings from `.env.example` (`INITIAL_PASSWORD`, `JWT_SECRET`, `API_KEY_SECRET`, and optionally `DATABASE_URL`). Do **not** override `PORT` — Railway injects it and the Rust server binds `0.0.0.0:$PORT`.
+3. Persistence: attach a Railway **Volume** mounted at `/data` (SQLite) or attach Railway **PostgreSQL** (`DATABASE_URL`).
+4. Health check is preconfigured in `railway.toml` at `/api/health` (`60s` timeout).
+5. To roll back on Railway without losing data: keep the `/data` volume or `DATABASE_URL` intact, point a service override or rollback commit to `Dockerfile.node` (or restore the pre-upgrade volume/DB backup first).
 
 ## 6. Render
 
-1. New **Web Service** → existing repository → runtime **Docker**.
-2. Environment: add the variables from `.env.example`. Leave Render's injected `PORT`
-   untouched — the server reads it automatically.
-3. Health check path: `/api/health`.
-4. Storage: Render disks are persistent only on paid instances — mount a disk at
-   `/data` for SQLite, or attach Render **PostgreSQL** and set `DATABASE_URL`
-   (recommended on Render).
-5. Logs in the dashboard **Logs** tab; **Manual Deploy → Redeploy** or push to redeploy.
-   Render restarts crashed services automatically.
+1. Create a **Web Service** from the repository with Runtime **Docker** (defaults to `Dockerfile`, running `/app/ultraroute-backend`).
+2. Add environment variables from `.env.example`. Leave Render's injected `PORT` unset/untouched.
+3. Set **Health Check Path** to `/api/health`.
+4. Persistence: attach a persistent **Disk** at `/data` (for SQLite) or attach Render **PostgreSQL** and set `DATABASE_URL` (recommended).
+5. Never set `NODE_FALLBACK_URL` in production.
 
-## 7. VPS (any Docker host)
+## 7. VPS & Local Production
+
+### Docker on a VPS
 
 ```bash
-# Install Docker (Debian/Ubuntu)
-curl -fsSL https://get.docker.com | sh
-sudo usermod -aG docker $USER && newgrp docker
-
-git clone <your-repo-url> 9router-v3 && cd 9router-v3
+git clone <your-repo-url> ultraroute && cd ultraroute
 cp .env.example .env && nano .env   # set INITIAL_PASSWORD + secrets
 docker compose up -d --build
-curl http://localhost:3000/api/health
+curl -s http://localhost:3000/api/health
 ```
 
-Reverse proxy (Nginx example, dashboard + streaming API):
+### Local non-Docker build & run (Rust backend)
+
+```bash
+npm install --no-audit --no-fund
+npm run build                        # builds frontend/dist + release Rust binary
+cp .env.example .env && nano .env    # set INITIAL_PASSWORD
+npm start                            # runs sh ./scripts/start-rust.sh (execs Rust directly)
+```
+
+For systemd + Nginx manual Linux installs (no Docker), see [`docs/deployment-linux.md`](./docs/deployment-linux.md).
+
+Reverse proxy (Nginx example, dashboard + SSE streaming):
 
 ```nginx
 server {
-  listen 80; server_name 9router.example.com;
+  listen 80; server_name router.example.com;
   location / {
     proxy_pass http://127.0.0.1:3000;
     proxy_set_header Host $host;
-    # SSE streaming needs buffering off + long timeouts
     proxy_buffering off; proxy_cache off; proxy_read_timeout 300s;
     proxy_http_version 1.1;
     proxy_set_header Upgrade $http_upgrade;
@@ -133,39 +152,34 @@ server {
 }
 ```
 
-HTTPS: terminate TLS at the proxy (certbot/Caddy/Cloudflare). Keep
-`AUTH_COOKIE_SECURE=false` when the proxy talks plain HTTP to the container.
+Keep `AUTH_COOKIE_SECURE=false` when TLS terminates at the reverse proxy.
 
-## 8. Logs & troubleshooting
+## 8. Node.js Rollback Procedure
 
-```bash
-docker logs -f 9router                 # app logs
-docker compose ps                      # health status
-docker inspect 9router | grep -A5 Health
-```
+The Node/Express backend (`backend/`) remains preserved for rollback:
 
-| Symptom | Cause / fix |
-|---|---|
-| `EADDRINUSE` / won't start | Host port taken — change `-p HOST:3000` or `HOST_PORT` |
-| Login loops / can't log in | `INITIAL_PASSWORD` unset and no password stored — set it and restart |
-| Data gone after recreate | `/data` not mounted — add the volume (SQLite is file-based) |
-| `/api/health` fails, models 5xx | Upstream/provider issue — check provider connections in dashboard, not fatal to boot |
-| `better-sqlite3` install errors in custom builds | Needs musl prebuilds (present for Node 22) — don't strip `package-lock.json` |
-| Playground/Test fail with 401/403 | Provider credentials invalid or expired — reconnect in dashboard; app itself is fine |
+1. **Back up persistent data first** (see Section 4 — tar `9router-v3_9router-data` / copy `data.sqlite` or run `pg_dump`).
+2. **Docker Compose rollback** (uses the same `9router-v3_9router-data` volume):
+   ```bash
+   docker compose down
+   docker compose -f docker-compose.node.yml up -d --build
+   curl -s http://localhost:3000/api/health   # Node health JSON (no "runtime":"rust")
+   ```
+3. **Standalone Docker image rollback:**
+   ```bash
+   docker build -f Dockerfile.node -t ultraroute-node .
+   docker rm -f ultraroute
+   docker run -d --name ultraroute --env-file .env -p 3000:3000 \
+     -v 9router-v3_9router-data:/data --restart unless-stopped ultraroute-node
+   ```
+4. **Local non-Docker rollback:**
+   ```bash
+   npm run build:fast && npm run start:node
+   ```
+5. **Restore data if needed before starting:** unpack the pre-upgrade `.tar.gz` / `.sqlite` backup into `/data` (or `pg_restore` into a clean database) while the container is stopped.
 
-Logs never print API keys/tokens (error sanitizer redacts `sk-…`, `Bearer …`, key/token fields).
+## 9. Feature Notes & External Dependencies
 
-## 9. Backups
-
-- **SQLite:** periodic `docker cp` of `/data/db/data.sqlite` (or volume backup). Keep 7+ daily copies.
-- **PostgreSQL:** use the provider's automated backups + occasional `pg_dump`.
-- Always back up before version upgrades.
-
-## 10. Updating
-
-```bash
-git pull
-docker compose up -d --build    # or: docker build -t 9router-v3 . && docker recreate
-```
-
-Migrations are additive and automatic; downgrades aren't supported — restore the volume backup if you roll back.
+- Browser automation endpoints (`/api/automation/codebuddy*`, `/api/automation/cloudflare-ai`) return `501` in standalone Rust (they require external Playwright/Chromium/noVNC tooling).
+- `POST /api/automation/ammail` (`action: "auto-deploy"`) returns `501` (requires external `npx wrangler`).
+- Tunnel endpoints (`/api/tunnel/*`) require standalone `cloudflared` or `tailscale` binaries on `PATH` (returning `501` when absent).

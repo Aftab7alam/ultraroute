@@ -1,0 +1,58 @@
+name: 9router-v3
+
+# Node/Express rollback deployment for Ultraroute.
+# Shares the same project name (`9router-v3`) and persistent data volume
+# (`9router-v3_9router-data`) as `docker-compose.yml` so rollbacks keep `/data`.
+# Back up `/data/db/data.sqlite` (or PostgreSQL) before rolling back.
+#
+# Roll back to Node:
+#   docker compose down
+#   docker compose -f docker-compose.node.yml up -d --build
+#
+# Return to Rust default:
+#   docker compose -f docker-compose.node.yml down
+#   docker compose up -d --build
+
+services:
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile.node
+    image: 9router-v3:latest
+    ports:
+      - "${HOST_PORT:-3000}:${PORT:-3000}"
+    env_file:
+      - .env
+    environment:
+      NODE_ENV: "production"
+      PORT: "${PORT:-3000}"
+      DATA_DIR: "/data"
+    volumes:
+      - 9router-data:/data
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:'+(process.env.PORT||3000)+'/api/health').then(r=>{if(!r.ok)process.exit(1)}).catch(()=>process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 60s
+
+  postgres:
+    profiles: ["postgres"]
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: "nine"
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:-change-me-in-env}"
+      POSTGRES_DB: "9router"
+    volumes:
+      - 9router-pgdata:/var/lib/postgresql/data
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U nine -d 9router"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+volumes:
+  9router-data:
+  9router-pgdata:
