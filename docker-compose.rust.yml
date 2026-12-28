@@ -1,0 +1,61 @@
+name: ultraroute-rust
+
+# Strangler-Fig deployment for Ultraroute Rust backend.
+# Existing `docker-compose.yml` (Node-only) remains untouched as a rollback path.
+#
+# Run Rust + Node fallback together:
+#   docker compose -f docker-compose.rust.yml --profile fallback up -d --build
+#
+# Run Rust standalone (migrated endpoints only):
+#   docker compose -f docker-compose.rust.yml up -d --build
+#
+# Roll back to Node:
+#   docker compose -f docker-compose.yml up -d
+
+services:
+  app-rust:
+    build:
+      context: .
+      dockerfile: Dockerfile.rust
+    image: ultraroute-rust:latest
+    ports:
+      - "${HOST_PORT:-3000}:${PORT:-3000}"
+    env_file:
+      - .env
+    environment:
+      PORT: "${PORT:-3000}"
+      DATA_DIR: "/data"
+      FRONTEND_DIST: "/app/frontend/dist"
+    volumes:
+      - 9router-data:/data
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:${PORT:-3000}/api/health || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+
+  # Optional Node sidecar for unmigrated routes (OAuth flows, CLI tools, MITM,
+  # Python automation, tunnels, MCP, batch model-test jobs, auto-test scheduler).
+  # Set NODE_FALLBACK_URL=http://app-node:3001 when enabling this profile.
+  app-node:
+    profiles: ["fallback"]
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: ultraroute-node-fallback:latest
+    expose:
+      - "3001"
+    env_file:
+      - .env
+    environment:
+      NODE_ENV: "production"
+      PORT: "3001"
+      DATA_DIR: "/data"
+    volumes:
+      - 9router-data:/data
+    restart: unless-stopped
+
+volumes:
+  9router-data:

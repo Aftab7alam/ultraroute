@@ -1,0 +1,2173 @@
+{
+  "generatedAt": "2026-12-24T16:36:04.857Z",
+  "aliasToId": {
+    "kr": "kiro",
+    "gc": "gemini-cli",
+    "gl": "gitlab",
+    "cb": "codebuddy",
+    "qd": "qoder",
+    "if": "iflow",
+    "oc": "opencode",
+    "openrouter": "openrouter",
+    "nvidia": "nvidia",
+    "ollama": "ollama",
+    "vx": "vertex",
+    "gemini": "gemini",
+    "cf": "cloudflare-ai",
+    "bpm": "byteplus",
+    "cc": "claude",
+    "ag": "antigravity",
+    "cx": "codex",
+    "gh": "github",
+    "cu": "cursor",
+    "xai": "xai",
+    "kmc": "kimi-coding",
+    "kc": "kilocode",
+    "cl": "cline",
+    "glm": "glm",
+    "glm-cn": "glm-cn",
+    "kimi": "kimi",
+    "minimax": "minimax",
+    "minimax-cn": "minimax-cn",
+    "alicode": "alicode",
+    "alicode-intl": "alicode-intl",
+    "mimo": "xiaomi-mimo",
+    "xmtp": "xiaomi-tokenplan",
+    "ark": "volcengine-ark",
+    "openai": "openai",
+    "vercel": "vercel-ai-gateway",
+    "anthropic": "anthropic",
+    "ocg": "opencode-go",
+    "azure": "azure",
+    "ds": "deepseek",
+    "cmc": "commandcode",
+    "groq": "groq",
+    "mistral": "mistral",
+    "pplx": "perplexity",
+    "together": "together",
+    "fireworks": "fireworks",
+    "cerebras": "cerebras",
+    "cohere": "cohere",
+    "nebius": "nebius",
+    "siliconflow": "siliconflow",
+    "hyp": "hyperbolic",
+    "dg": "deepgram",
+    "aai": "assemblyai",
+    "nb": "nanobanana",
+    "el": "elevenlabs",
+    "cartesia": "cartesia",
+    "playht": "playht",
+    "local-device": "local-device",
+    "google-tts": "google-tts",
+    "edge-tts": "edge-tts",
+    "coqui": "coqui",
+    "tortoise": "tortoise",
+    "inworld": "inworld",
+    "voyage": "voyage-ai",
+    "sdwebui": "sdwebui",
+    "comfyui": "comfyui",
+    "hf": "huggingface",
+    "bb": "blackbox",
+    "ch": "chutes",
+    "agnes": "agnes",
+    "af": "api-airforce",
+    "bai": "bai",
+    "kenari": "kenari",
+    "fmd": "freemodel-dev",
+    "orcarouter": "orcarouter",
+    "anyapi": "anyapi",
+    "plugsky": "plugsky",
+    "electronhub": "electronhub",
+    "llmkiwi": "llm-kiwi",
+    "deepinfra": "deepinfra",
+    "samba": "sambanova",
+    "novita": "novita",
+    "scw": "scaleway",
+    "ollama-local": "ollama-local",
+    "vxp": "vertex-partner",
+    "tavily": "tavily",
+    "brave": "brave-search",
+    "serper": "serper",
+    "exa": "exa",
+    "searxng": "searxng",
+    "gpse": "google-pse",
+    "linkup": "linkup",
+    "searchapi": "searchapi",
+    "youcom": "youcom",
+    "firecrawl": "firecrawl",
+    "fal": "fal-ai",
+    "stability": "stability-ai",
+    "bfl": "black-forest-labs",
+    "recraft": "recraft",
+    "topaz": "topaz",
+    "runway": "runwayml",
+    "polly": "aws-polly",
+    "jina": "jina-reader",
+    "gw": "grok-web",
+    "pw": "perplexity-web",
+    "leo": "leonardo"
+  },
+  "idToAlias": {
+    "kiro": "kr",
+    "gemini-cli": "gc",
+    "gitlab": "gl",
+    "codebuddy": "cb",
+    "qoder": "qd",
+    "iflow": "if",
+    "opencode": "oc",
+    "openrouter": "openrouter",
+    "nvidia": "nvidia",
+    "ollama": "ollama",
+    "vertex": "vx",
+    "gemini": "gemini",
+    "cloudflare-ai": "cf",
+    "byteplus": "bpm",
+    "claude": "cc",
+    "antigravity": "ag",
+    "codex": "cx",
+    "github": "gh",
+    "cursor": "cu",
+    "xai": "xai",
+    "kimi-coding": "kmc",
+    "kilocode": "kc",
+    "cline": "cl",
+    "glm": "glm",
+    "glm-cn": "glm-cn",
+    "kimi": "kimi",
+    "minimax": "minimax",
+    "minimax-cn": "minimax-cn",
+    "alicode": "alicode",
+    "alicode-intl": "alicode-intl",
+    "xiaomi-mimo": "mimo",
+    "xiaomi-tokenplan": "xmtp",
+    "volcengine-ark": "ark",
+    "openai": "openai",
+    "vercel-ai-gateway": "vercel",
+    "anthropic": "anthropic",
+    "opencode-go": "ocg",
+    "azure": "azure",
+    "deepseek": "ds",
+    "commandcode": "cmc",
+    "groq": "groq",
+    "mistral": "mistral",
+    "perplexity": "pplx",
+    "together": "together",
+    "fireworks": "fireworks",
+    "cerebras": "cerebras",
+    "cohere": "cohere",
+    "nebius": "nebius",
+    "siliconflow": "siliconflow",
+    "hyperbolic": "hyp",
+    "deepgram": "dg",
+    "assemblyai": "aai",
+    "nanobanana": "nb",
+    "elevenlabs": "el",
+    "cartesia": "cartesia",
+    "playht": "playht",
+    "local-device": "local-device",
+    "google-tts": "google-tts",
+    "edge-tts": "edge-tts",
+    "coqui": "coqui",
+    "tortoise": "tortoise",
+    "inworld": "inworld",
+    "voyage-ai": "voyage",
+    "sdwebui": "sdwebui",
+    "comfyui": "comfyui",
+    "huggingface": "hf",
+    "blackbox": "bb",
+    "chutes": "ch",
+    "agnes": "agnes",
+    "api-airforce": "af",
+    "bai": "bai",
+    "kenari": "kenari",
+    "freemodel-dev": "fmd",
+    "orcarouter": "orcarouter",
+    "anyapi": "anyapi",
+    "plugsky": "plugsky",
+    "electronhub": "electronhub",
+    "llm-kiwi": "llmkiwi",
+    "deepinfra": "deepinfra",
+    "sambanova": "samba",
+    "novita": "novita",
+    "scaleway": "scw",
+    "ollama-local": "ollama-local",
+    "vertex-partner": "vxp",
+    "tavily": "tavily",
+    "brave-search": "brave",
+    "serper": "serper",
+    "exa": "exa",
+    "searxng": "searxng",
+    "google-pse": "gpse",
+    "linkup": "linkup",
+    "searchapi": "searchapi",
+    "youcom": "youcom",
+    "firecrawl": "firecrawl",
+    "fal-ai": "fal",
+    "stability-ai": "stability",
+    "black-forest-labs": "bfl",
+    "recraft": "recraft",
+    "topaz": "topaz",
+    "runwayml": "runway",
+    "aws-polly": "polly",
+    "jina-ai": "jina",
+    "jina-reader": "jina",
+    "grok-web": "gw",
+    "perplexity-web": "pw",
+    "leonardo": "leo"
+  },
+  "providers": {
+    "kiro": {
+      "id": "kiro",
+      "name": "Kiro AI",
+      "alias": "kr",
+      "hidden": false,
+      "authModes": [
+        "oauth"
+      ],
+      "noAuth": false,
+      "serviceKinds": [
+        "llm"
+      ],
+      "format": "kiro",
+      "baseUrl": "https://codewhisperer.us-east-1.amazonaws.com/generateAssistantResponse",
+      "modelsUrl": null,
+      "headers": {
+        "Content-Type": "application/json",
+        "Accept": "application/vnd.amazon.eventstream",
+        "X-Amz-Target": "AmazonCodeWhispererStreamingService.GenerateAssistantResponse",
+        "User-Agent": "AWS-SDK-JS/3.0.0 kiro-ide/1.0.0",
+        "X-Amz-User-Agent": "aws-sdk-js/3.0.0 kiro-ide/1.0.0"
+      },
+      "authType": null,
+      "authHeader": null
+    },
+    "gemini-cli": {
+      "id": "gemini-cli",
+      "name": "Gemini CLI",
+      "alias": "gc",
+      "hidden": false,
+      "authModes": null,
+      "noAuth": false,
+      "serviceKinds": [
+        "llm"
+      ],
+      "format": "gemini-cli",
+      "baseUrl": "https://cloudcode-pa.googleapis.com/v1internal",
+      "modelsUrl": null,
+      "headers": null,
+      "authType": null,
+      "authHeader": null
+    },
+    "gitlab": {
+      "id": "gitlab",
+      "name": "GitLab Duo",
+      "alias": "gl",
+      "hidden": false,
+      "authModes": [
+        "oauth",
+        "apikey"
+      ],
+      "noAuth": false,
+      "serviceKinds": [
+        "llm"
+      ],
+      "format": "openai",
+      "baseUrl": "https://gitlab.com/api/v4/chat/completions",
+      "modelsUrl": null,
+      "headers": null,
+      "authType": null,
+      "authHeader": null
+    },
+    "codebuddy": {
+      "id": "codebuddy",
+      "name": "CodeBuddy",
+      "alias": "cb",
+      "hidden": false,
+      "authModes": [
+        "oauth",
+        "apikey"
+      ],
+      "noAuth": false,
+      "serviceKinds": [
+        "llm"
+      ],
+      "format": "openai",
+      "baseUrl": "https://www.codebuddy.ai/v2/chat/completions",
+      "modelsUrl": null,
+      "headers": null,
+      "authType": null,
+      "authHeader": null
+    },
+    "qoder": {
+      "id": "qoder",
+      "name": "Qoder",
+      "alias": "qd",
+      "hidden": false,
+      "authModes": [
+        "oauth",
+        "apikey"
+      ],
+      "noAuth": false,
+      "serviceKinds": [
+        "llm"
+      ],
+      "format": "openai",
+      "baseUrl": "https://api3.qoder.sh/algo/api/v2/service/pro/sse/agent_chat_generation",
+      "modelsUrl": null,
+      "headers": {},
+      "authType": null,
+      "authHeader": null
+    },
+    "iflow": {
+      "id": "iflow",
+      "name": "iFlow AI",
+      "alias": "if",
+      "hidden": false,
+      "authModes": [
+        "oauth",
+        "cookie"
+      ],
+      "noAuth": false,
+      "serviceKinds": [
+        "llm"
+      ],
+      "format": "openai",
+      "baseUrl": "https://apis.iflow.cn/v1/chat/completions",
+      "modelsUrl": null,
+      "headers": {
+        "User-Agent": "iFlow-Cli"
+      },
+      "authType": null,
+      "authHeader": null
+    },
+    "opencode": {
+      "id": "opencode",
+      "name": "OpenCode Free",
+      "alias": "oc",
+      "hidden": false,
+      "authModes": null,
+      "noAuth": true,
+      "serviceKinds": [
+        "llm"
+      ],
+      "format": "openai",
+      "baseUrl": "https://opencode.ai",
+      "modelsUrl": null,
+      "headers": {
+        "x-opencode-client": "desktop"
+      },
+      "authType": null,
+      "authHeader": null
+    },
+    "openrouter": {
+      "id": "openrouter",
+      "name": "OpenRouter",
+      "alias": "openrouter",
+      "hidden": false,
+      "authModes": null,
+      "noAuth": false,
+      "serviceKinds": [
+        "llm",
+        "embedding",
+        "tts",
+        "imageToText"
+      ],
+      "format": "openai",
+      "baseUrl": "https://openrouter.ai/api/v1/chat/completions",
+      "modelsUrl": null,
+      "headers": {
+        "HTTP-Referer": "https://endpoint-proxy.local",
+        "X-Title": "Endpoint Proxy"
+      },
+      "authType": null,
+      "authHeader": null
+    },
+    "nvidia": {
+      "id": "nvidia",
+      "name": "NVIDIA NIM",
+      "alias": "nvidia",
+      "hidden": false,
+      "authModes": null,
+      "noAuth": false,
+      "serviceKinds": [
+        "llm",
+        "tts",
+        "embedding"
+      ],
+      "format": "openai",
+      "baseUrl": "https://integrate.api.nvidia.com/v1/chat/completions",
+      "modelsUrl": null,
+      "headers": null,
+      "authType": null,
+      "authHeader": null
+    },
+    "ollama": {
+      "id": "ollama",
+      "name": "Ollama Cloud",
+      "alias": "ollama",
+      "hidden": false,
+      "authModes": null,
+      "noAuth": false,
+      "serviceKinds": [
+        "llm"
+      ],
+      "format": "ollama",
+      "baseUrl": "https://ollama.com/api/chat",
+      "modelsUrl": null,
+      "headers": null,
+      "authType": null,
+      "authHeader": null
+    },
+    "vertex": {
+      "id": "vertex",
+      "name": "Vertex AI",
+      "alias": "vx",
+      "hidden": false,
+      "authModes": null,
+      "noAuth": false,
+      "serviceKinds": [
+        "llm"
+      ],
+      "format": "vertex",
+      "baseUrl": "https://aiplatform.googleapis.com",
+      "modelsUrl": null,
+      "headers": null,
+      "authType": null,
+      "authHeader": null
+    },
+    "gemini": {
+      "id": "gemini",
+      "name": "Gemini",
+      "alias": "gemini",
+      "hidden": false,
+      "authModes": null,
+      "noAuth": false,
+      "serviceKinds": [
+        "llm",
+        "embedding",
+        "image",
+        "imageToText",
+        "webSearch",
+        "tts",
+        "stt"
+      ],
+      "format": "gemini",
+      "baseUrl": "https://generativelanguage.googleapis.com/v1beta/models",
+      "modelsUrl": null,
+      "headers": null,
+      "authType": null,
+      "authHeader": null
+    },
+    "cloudflare-ai": {
+      "id": "cloudflare-ai",
+      "name": "Cloudflare",
+      "alias": "cf",
+      "hidden": false,
+      "authModes": null,
+      "noAuth": false,
+      "serviceKinds": [
+        "llm",
+        "image"
+      ],
+      "format": "openai",
+      "baseUrl": "https://api.cloudflare.com/client/v4/accounts/{accountId}/ai/v1/chat/completions",
+      "modelsUrl": null,
+      "headers": null,
+      "authType": null,
+      "authHeader": null
+    },
+    "byteplus": {
+      "id": "byteplus",
+      "name": "BytePlus ModelArk",
+      "alias": "bpm",
+      "hidden": false,
+      "authModes": null,
+      "noAuth": false,
+      "serviceKinds": [
+        "llm"
+      ],
+      "format": "openai",
+      "baseUrl": "https://ark.ap-southeast.bytepluses.com/api/coding/v3/chat/completions",
+      "modelsUrl": null,
+      "headers": {},
+      "authType": null,
+      "authHeader": null
+    },
+    "claude": {
+      "id": "claude",
+      "name": "Claude Code",
+      "alias": "cc",
+      "hidden": false,
+      "authModes": null,
+      "noAuth": false,
+      "serviceKinds": [
+        "llm"
+      ],
+      "format": "claude",
+      "baseUrl": "https://api.anthropic.com/v1/messages",
+      "modelsUrl": null,
+      "headers": {
+        "Anthropic-Version": "2023-06-01",
+        "Anthropic-Beta": "claude-code-20250219,oauth-2025-04-20,interleaved-thinking-2025-05-14,context-management-2025-06-27,prompt-caching-scope-2026-01-05,advanced-tool-use-2025-11-20,effort-2025-11-24,structured-outputs-2025-12-15,fast-mode-2026-02-01,redact-thinking-2026-02-12,token-efficient-tools-2026-03-28",
+        "Anthropic-Dangerous-Direct-Browser-Access": "true",
+        "User-Agent": "claude-cli/2.1.92 (external, sdk-cli)",
+        "X-App": "cli",
+        "X-Stainless-Helper-Method": "stream",
+        "X-Stainless-Retry-Count": "0",
+        "X-Stainless-Runtime-Version": "v24.14.0",
+        "X-Stainless-Package-Version": "0.80.0",
+        "X-Stainless-Runtime": "node",
+        "X-Stainless-Lang": "js",
+        "X-Stainless-Arch": "x64",
+        "X-Stainless-Os": "Linux",
+        "X-Stainless-Timeout": "600"
+      },
+      "authType": null,
+      "authHeader": null
+    },
+    "antigravity": {
+      "id": "antigravity",
+      "name": "Antigravity",
+      "alias": "ag",
+      "hidden": false,
+      "authModes": null,
+      "noAuth": false,
+      "serviceKinds": [
+        "llm"
+      ],
+      "format": "antigravity",
+      "baseUrl": null,
+      "modelsUrl": null,
+      "headers": {
+        "User-Agent": "antigravity/1.107.0 linux/x64"
+      },
+      "authType": null,
+      "authHeader": null
+    },
+    "codex": {
+      "id": "codex",
+      "name": "OpenAI Codex",
+      "alias": "cx",
+      "hidden": false,
+      "authModes": null,
+      "noAuth": false,
+      "serviceKinds": [
+        "llm",
+        "image"
+      ],
+      "format": "openai-responses",
+      "baseUrl": "https://chatgpt.com/backend-api/codex/responses",
+      "modelsUrl": null,
+      "headers": {
+        "originator": "codex_cli_rs",
+        "User-Agent": "codex_cli_rs/0.136.0"
+      },
+      "authType": null,
+      "authHeader": null
+    },
+    "github": {
+      "id": "github",
+      "name": "GitHub Copilot",
+      "alias": "gh",
+      "hidden": false,
+      "authModes": null,
+      "noAuth": false,
+      "serviceKinds": [
+        "llm",
+        "embedding"
+      ],
+      "format": "openai",
+      "baseUrl": "https://api.githubcopilot.com/chat/completions",
+      "modelsUrl": null,
+      "headers": {
+        "copilot-integration-id": "vscode-chat",
+        "editor-version": "vscode/1.110.0",
+        "editor-plugin-version": "copilot-chat/0.38.0",
+        "user-agent": "GitHubCopilotChat/0.38.0",
+        "openai-intent": "conversation-panel",
+        "x-github-api-version": "2025-04-01",
+        "x-vscode-user-agent-library-version": "electron-fetch",
+        "X-Initiator": "user",
+        "Accept": "application/json",
+        "Content-Type": "application/json"
+      },
+      "authType": null,
+      "authHeader": null
+    },
+    "cursor": {
+      "id": "cursor",
+      "name": "Cursor IDE",
+      "alias": "cu",
+      "hidden": false,
+      "authModes": null,
+      "noAuth": false,
+      "serviceKinds": [
+        "llm"
+      ],
+      "format": "cursor",
+      "baseUrl": "https://api2.cursor.sh",
+      "modelsUrl": null,
+      "headers": {
+        "connect-accept-encoding": "gzip",
+        "connect-protocol-version": "1",
+        "Content-Type": "application/connect+proto",
+        "User-Agent": "connect-es/1.6.1"
+      },
+      "authType": null,
+      "authHeader": null
+    },
+    "xai": {
+      "id": "xai",
+      "name": "xAI (Grok)",
+      "alias": "xai",
+      "hidden": false,
+      "authModes": [
+        "oauth",
+        "apikey"
+      ],
+      "noAuth": false,
+      "serviceKinds": [
+        "llm",
+        "imageToText",
+        "webSearch",
+        "image"
+      ],
+      "format": "openai",
+      "baseUrl": "https://api.x.ai/v1/chat/completions",
+      "modelsUrl": null,
+      "headers": null,
+      "authType": null,
+      "authHeader": null
+    },
+    "kimi-coding": {
+      "id": "kimi-coding",
+      "name": "Kimi Coding",
+      "alias": "kmc",
+      "hidden": false,
+      "authModes": null,
+      "noAuth": false,
+      "serviceKinds": [
+        "llm"
+      ],
+      "format": "claude",
+      "baseUrl": "https://api.kimi.com/coding/v1/messages",
+      "modelsUrl": null,
+      "headers": {
+        "Anthropic-Version": "2023-06-01",
+        "Anthropic-Beta": "claude-code-20250219,interleaved-thinking-2025-05-14"
+      },
+      "authType": null,
+      "authHeader": null
+    },
+    "kilocode": {
+      "id": "kilocode",
+      "name": "Kilo Code",
+      "alias": "kc",
+      "hidden": false,
+      "authModes": null,
+      "noAuth": false,
+      "serviceKinds": [
+        "llm"
+      ],
+      "format": "openai",
+      "baseUrl": "https://api.kilo.ai/api/openrouter/chat/completions",
+      "modelsUrl": null,
+      "headers": {},
+      "authType": null,
+      "authHeader": null
+    },
+    "cline": {
+      "id": "cline",
+      "name": "Cline",
+      "alias": "cl",
+      "hidden": false,
+      "authModes": null,
+      "noAuth": false,
+      "serviceKinds": [
+        "llm"
+      ],
+      "format": "openai",
+      "baseUrl": "https://api.cline.bot/api/v1/chat/completions",
+      "modelsUrl": null,
+      "headers": {
+        "HTTP-Referer": "https://cline.bot",
+        "X-Title": "Cline"
+      },
+      "authType": null,
+      "authHeader": null
+    },
+    "glm": {
+      "id": "glm",
+      "name": "GLM Coding",
+      "alias": "glm",
+      "hidden": false,
+      "authModes": null,
+      "noAuth": false,
+      "serviceKinds": [
+        "llm"
+      ],
+      "format": "claude",
+      "baseUrl": "https://api.z.ai/api/anthropic/v1/messages",
+      "modelsUrl": null,
+      "headers": {
+        "Anthropic-Version": "2023-06-01",
+        "Anthropic-Beta": "claude-code-20250219,interleaved-thinking-2025-05-14"
+      },
+      "authType": null,
+      "authHeader": null
+    },
+    "glm-cn": {
+      "id": "glm-cn",
+      "name": "GLM (China)",
+      "alias": "glm-cn",
+      "hidden": false,
+      "authModes": null,
+      "noAuth": false,
+      "serviceKinds": [
+        "llm"
+      ],
+      "format": "openai",
+      "baseUrl": "https://open.bigmodel.cn/api/coding/paas/v4/chat/completions",
+      "modelsUrl": null,
+      "headers": {},
+      "authType": null,
+      "authHeader": null
+    },
+    "kimi": {
+      "id": "kimi",
+      "name": "Kimi",
+      "alias": "kimi",
+      "hidden": false,
+      "authModes": null,
+      "noAuth": false,
+      "serviceKinds": [
+        "llm",
+        "webSearch"
+      ],
+      "format": "claude",
+      "baseUrl": "https://api.kimi.com/coding/v1/messages",
+      "modelsUrl": null,
+      "headers": {
+        "Anthropic-Version": "2023-06-01",
+        "Anthropic-Beta": "claude-code-20250219,interleaved-thinking-2025-05-14"
+      },
+      "authType": null,
+      "authHeader": null
+    },
+    "minimax": {
+      "id": "minimax",
+      "name": "Minimax Coding",
+      "alias": "minimax",
+      "hidden": false,
+      "authModes": null,
+      "noAuth": false,
+      "serviceKinds": [
+        "llm",
+        "image",
+        "imageToText",
+        "webSearch",
+        "tts"
+      ],
+      "format": "claude",
+      "baseUrl": "https://api.minimax.io/anthropic/v1/messages",
+      "modelsUrl": null,
+      "headers": {
+        "Anthropic-Version": "2023-06-01",
+        "Anthropic-Beta": "claude-code-20250219,interleaved-thinking-2025-05-14"
+      },
+      "authType": null,
+      "authHeader": null
+    },
+    "minimax-cn": {
+      "id": "minimax-cn",
+      "name": "Minimax (China)",
+      "alias": "minimax-cn",
+      "hidden": false,
+      "authModes": null,
+      "noAuth": false,
+      "serviceKinds": [
+        "llm",
+        "tts"
+      ],
+      "format": "claude",
+      "baseUrl": "https://api.minimaxi.com/anthropic/v1/messages",
+      "modelsUrl": null,
+      "headers": {
+        "Anthropic-Version": "2023-06-01",
+        "Anthropic-Beta": "claude-code-20250219,interleaved-thinking-2025-05-14"
+      },
+      "authType": null,
+      "authHeader": null
+    },
+    "alicode": {
+      "id": "alicode",
+      "name": "Alibaba",
+      "alias": "alicode",
+      "hidden": false,
+      "authModes": null,
+      "noAuth": false,
+      "serviceKinds": [
+        "llm"
+      ],
+      "format": "openai",
+      "baseUrl": "https://coding.dashscope.aliyuncs.com/v1/chat/completions",
+      "modelsUrl": null,
+      "headers": {},
+      "authType": null,
+      "authHeader": null
+    },
+    "alicode-intl": {
+      "id": "alicode-intl",
+      "name": "Alibaba Intl",
+      "alias": "alicode-intl",
+      "hidden": false,
+      "authModes": null,
+      "noAuth": false,
+      "serviceKinds": [
+        "llm"
+      ],
+      "format": "openai",
+      "baseUrl": "https://coding-intl.dashscope.aliyuncs.com/v1/chat/completions",
+      "modelsUrl": null,
+      "headers": {},
+      "authType": null,
+      "authHeader": null
+    },
+    "xiaomi-mimo": {
+      "id": "xiaomi-mimo",
+      "name": "Xiaomi MiMo",
+      "alias": "mimo",
+      "hidden": false,
+      "authModes": null,
+      "noAuth": false,
+      "serviceKinds": [
+        "llm"
+      ],
+      "format": "openai",
+      "baseUrl": "https://api.xiaomimimo.com/v1/chat/completions",
+      "modelsUrl": null,
+      "headers": null,
+      "authType": null,
+      "authHeader": null
+    },
+    "xiaomi-tokenplan": {
+      "id": "xiaomi-tokenplan",
+      "name": "Xiaomi MiMo (Token Plan)",
+      "alias": "xmtp",
+      "hidden": false,
+      "authModes": null,
+      "noAuth": false,
+      "serviceKinds": [
+        "llm"
+      ],
+      "format": "openai",
+      "baseUrl": "https://token-plan-sgp.xiaomimimo.com/v1/chat/completions",
+      "modelsUrl": null,
+      "headers": null,
+      "authType": null,
+      "authHeader": null
+    },
+    "volcengine-ark": {
+      "id": "volcengine-ark",
+      "name": "Volcengine Ark",
+      "alias": "ark",
+      "hidden": false,
+      "authModes": null,
+      "noAuth": false,
+      "serviceKinds": [
+        "llm"
+      ],
+      "format": "openai",
+      "baseUrl": "https://ark.cn-beijing.volces.com/api/coding/v3/chat/completions",
+      "modelsUrl": null,
+      "headers": {},
+      "authType": null,
+      "authHeader": null
+    },
+    "openai": {
+      "id": "openai",
+      "name": "OpenAI",
+      "alias": "openai",
+      "hidden": false,
+      "authModes": null,
+      "noAuth": false,
+      "serviceKinds": [
+        "llm",
+        "embedding",
+        "tts",
+        "stt",
+        "image",
+        "imageToText",
+        "webSearch"
+      ],
+      "format": "openai",
+      "baseUrl": "https://api.openai.com/v1/chat/completions",
+      "modelsUrl": null,
+      "headers": null,
+      "authType": null,
+      "authHeader": null
+    },
+    "vercel-ai-gateway": {
+      "id": "vercel-ai-gateway",
+      "name": "Vercel AI Gateway",
+      "alias": "vercel",
+      "hidden": false,
+      "authModes": null,
+      "noAuth": false,
+      "serviceKinds": [
+        "llm"
+      ],
+      "format": "openai",
+      "baseUrl": "https://ai-gateway.vercel.sh/v1/chat/completions",
+      "modelsUrl": null,
+      "headers": null,
+      "authType": null,
+      "authHeader": null
+    },
+    "anthropic": {
+      "id": "anthropic",
+      "name": "Anthropic",
+      "alias": "anthropic",
+      "hidden": false,
+      "authModes": null,
+      "noAuth": false,
+      "serviceKinds": [
+        "llm",
+        "imageToText"
+      ],
+      "format": "claude",
+      "baseUrl": "https://api.anthropic.com/v1/messages",
+      "modelsUrl": null,
+      "headers": {
+        "Anthropic-Version": "2023-06-01",
+        "Anthropic-Beta": "claude-code-20250219,interleaved-thinking-2025-05-14"
+      },
+      "authType": null,
+      "authHeader": null
+    },
+    "opencode-go": {
+      "id": "opencode-go",
+      "name": "OpenCode Go",
+      "alias": "ocg",
+      "hidden": false,
+      "authModes": null,
+      "noAuth": false,
+      "serviceKinds": [
+        "llm"
+      ],
+      "format": "openai",
+      "baseUrl": "https://opencode.ai/zen/go/v1/chat/completions",
+      "modelsUrl": null,
+      "headers": {},
+      "authType": null,
+      "authHeader": null
+    },
+    "azure": {
+      "id": "azure",
+      "name": "Azure OpenAI",
+      "alias": "azure",
+      "hidden": false,
+      "authModes": null,
+      "noAuth": false,
+      "serviceKinds": [
+        "llm"
+      ],
+      "format": "openai",
+      "baseUrl": null,
+      "modelsUrl": null,
+      "headers": {},
+      "authType": null,
+      "authHeader": null
+    },
+    "deepseek": {
+      "id": "deepseek",
+      "name": "DeepSeek",
+      "alias": "ds",
+      "hidden": false,
+      "authModes": null,
+      "noAuth": false,
+      "serviceKinds": [
+        "llm"
+      ],
+      "format": "openai",
+      "baseUrl": "https://api.deepseek.com/chat/completions",
+      "modelsUrl": null,
+      "headers": null,
+      "authType": null,
+      "authHeader": null
+    },
+    "commandcode": {
+      "id": "commandcode",
+      "name": "Command Code",
+      "alias": "cmc",
+      "hidden": false,
+      "authModes": null,
+      "noAuth": false,
+      "serviceKinds": [
+        "llm"
+      ],
+      "format": "commandcode",
+      "baseUrl": "https://api.commandcode.ai/alpha/generate",
+      "modelsUrl": null,
+      "headers": {
+        "x-command-code-version": "0.25.7",
+        "x-cli-environment": "cli"
+      },
+      "authType": null,
+      "authHeader": null
+    },
+    "groq": {
+      "id": "groq",
+      "name": "Groq",
+      "alias": "groq",
+      "hidden": false,
+      "authModes": null,
+      "noAuth": false,
+      "serviceKinds": [
+        "llm",
+        "imageToText",
+        "stt"
+      ],
+      "format": "openai",
+      "baseUrl": "https://api.groq.com/openai/v1/chat/completions",
+      "modelsUrl": null,
+      "headers": null,
+      "authType": null,
+      "authHeader": null
+    },
+    "mistral": {
+      "id": "mistral",
+      "name": "Mistral",
+      "alias": "mistral",
+      "hidden": false,
+      "authModes": null,
+      "noAuth": false,
+      "serviceKinds": [
+        "llm",
+        "imageToText",
+        "embedding"
+      ],
+      "format": "openai",
+      "baseUrl": "https://api.mistral.ai/v1/chat/completions",
+      "modelsUrl": null,
+      "headers": null,
+      "authType": null,
+      "authHeader": null
+    },
+    "perplexity": {
+      "id": "perplexity",
+      "name": "Perplexity",
+      "alias": "pplx",
+      "hidden": false,
+      "authModes": null,
+      "noAuth": false,
+      "serviceKinds": [
+        "llm",
+        "webSearch"
+      ],
+      "format": "openai",
+      "baseUrl": "https://api.perplexity.ai/chat/completions",
+      "modelsUrl": null,
+      "headers": null,
+      "authType": null,
+      "authHeader": null
+    },
+    "together": {
+      "id": "together",
+      "name": "Together AI",
+      "alias": "together",
+      "hidden": false,
+      "authModes": null,
+      "noAuth": false,
+      "serviceKinds": [
+        "llm",
+        "embedding"
+      ],
+      "format": "openai",
+      "baseUrl": "https://api.together.xyz/v1/chat/completions",
+      "modelsUrl": null,
+      "headers": null,
+      "authType": null,
+      "authHeader": null
+    },
+    "fireworks": {
+      "id": "fireworks",
+      "name": "Fireworks AI",
+      "alias": "fireworks",
+      "hidden": false,
+      "authModes": null,
+      "noAuth": false,
+      "serviceKinds": [
+        "llm",
+        "embedding"
+      ],
+      "format": "openai",
+      "baseUrl": "https://api.fireworks.ai/inference/v1/chat/completions",
+      "modelsUrl": null,
+      "headers": null,
+      "authType": null,
+      "authHeader": null
+    },
+    "cerebras": {
+      "id": "cerebras",
+      "name": "Cerebras",
+      "alias": "cerebras",
+      "hidden": false,
+      "authModes": null,
+      "noAuth": false,
+      "serviceKinds": [
+        "llm"
+      ],
+      "format": "openai",
+      "baseUrl": "https://api.cerebras.ai/v1/chat/completions",
+      "modelsUrl": null,
+      "headers": null,
+      "authType": null,
+      "authHeader": null
+    },
+    "cohere": {
+      "id": "cohere",
+      "name": "Cohere",
+      "alias": "cohere",
+      "hidden": false,
+      "authModes": null,
+      "noAuth": false,
+      "serviceKinds": [
+        "llm"
+      ],
+      "format": "openai",
+      "baseUrl": "https://api.cohere.ai/v1/chat/completions",
+      "modelsUrl": null,
+      "headers": null,
+      "authType": null,
+      "authHeader": null
+    },
+    "nebius": {
+      "id": "nebius",
+      "name": "Nebius AI",
+      "alias": "nebius",
+      "hidden": false,
+      "authModes": null,
+      "noAuth": false,
+      "serviceKinds": [
+        "llm",
+        "embedding"
+      ],
+      "format": "openai",
+      "baseUrl": "https://api.studio.nebius.ai/v1/chat/completions",
+      "modelsUrl": null,
+      "headers": null,
+      "authType": null,
+      "authHeader": null
+    },
+    "siliconflow": {
+      "id": "siliconflow",
+      "name": "SiliconFlow",
+      "alias": "siliconflow",
+      "hidden": false,
+      "authModes": null,
+      "noAuth": false,
+      "serviceKinds": [
+        "llm"
+      ],
+      "format": "openai",
+      "baseUrl": "https://api.siliconflow.cn/v1/chat/completions",
+      "modelsUrl": null,
+      "headers": null,
+      "authType": null,
+      "authHeader": null
+    },
+    "hyperbolic": {
+      "id": "hyperbolic",
+      "name": "Hyperbolic",
+      "alias": "hyp",
+      "hidden": false,
+      "authModes": null,
+      "noAuth": false,
+      "serviceKinds": [
+        "llm",
+        "tts"
+      ],
+      "format": "openai",
+      "baseUrl": "https://api.hyperbolic.xyz/v1/chat/completions",
+      "modelsUrl": null,
+      "headers": null,
+      "authType": null,
+      "authHeader": null
+    },
+    "deepgram": {
+      "id": "deepgram",
+      "name": "Deepgram",
+      "alias": "dg",
+      "hidden": false,
+      "authModes": null,
+      "noAuth": false,
+      "serviceKinds": [
+        "stt",
+        "imageToText",
+        "tts"
+      ],
+      "format": "openai",
+      "baseUrl": "https://api.deepgram.com/v1/listen",
+      "modelsUrl": null,
+      "headers": null,
+      "authType": null,
+      "authHeader": null
+    },
+    "assemblyai": {
+      "id": "assemblyai",
+      "name": "AssemblyAI",
+      "alias": "aai",
+      "hidden": false,
+      "authModes": null,
+      "noAuth": false,
+      "serviceKinds": [
+        "stt"
+      ],
+      "format": "openai",
+      "baseUrl": "https://api.assemblyai.com/v1/audio/transcriptions",
+      "modelsUrl": null,
+      "headers": null,
+      "authType": null,
+      "authHeader": null
+    },
+    "nanobanana": {
+      "id": "nanobanana",
+      "name": "NanoBanana API",
+      "alias": "nb",
+      "hidden": false,
+      "authModes": null,
+      "noAuth": false,
+      "serviceKinds": [
+        "image"
+      ],
+      "format": "openai",
+      "baseUrl": "https://api.nanobananaapi.ai/v1/chat/completions",
+      "modelsUrl": null,
+      "headers": null,
+      "authType": null,
+      "authHeader": null
+    },
+    "elevenlabs": {
+      "id": "elevenlabs",
+      "name": "ElevenLabs",
+      "alias": "el",
+      "hidden": false,
+      "authModes": null,
+      "noAuth": false,
+      "serviceKinds": [
+        "tts"
+      ],
+      "format": null,
+      "baseUrl": null,
+      "modelsUrl": null,
+      "headers": null,
+      "authType": null,
+      "authHeader": null
+    },
+    "cartesia": {
+      "id": "cartesia",
+      "name": "Cartesia",
+      "alias": "cartesia",
+      "hidden": true,
+      "authModes": null,
+      "noAuth": false,
+      "serviceKinds": [
+        "tts"
+      ],
+      "format": null,
+      "baseUrl": null,
+      "modelsUrl": null,
+      "headers": null,
+      "authType": null,
+      "authHeader": null
+    },
+    "playht": {
+      "id": "playht",
+      "name": "PlayHT",
+      "alias": "playht",
+      "hidden": true,
+      "authModes": null,
+      "noAuth": false,
+      "serviceKinds": [
+        "tts"
+      ],
+      "format": null,
+      "baseUrl": null,
+      "modelsUrl": null,
+      "headers": null,
+      "authType": null,
+      "authHeader": null
+    },
+    "local-device": {
+      "id": "local-device",
+      "name": "Local Device",
+      "alias": "local-device",
+      "hidden": false,
+      "authModes": null,
+      "noAuth": true,
+      "serviceKinds": [
+        "tts"
+      ],
+      "format": null,
+      "baseUrl": null,
+      "modelsUrl": null,
+      "headers": null,
+      "authType": null,
+      "authHeader": null
+    },
+    "google-tts": {
+      "id": "google-tts",
+      "name": "Google TTS",
+      "alias": "google-tts",
+      "hidden": false,
+      "authModes": null,
+      "noAuth": true,
+      "serviceKinds": [
+        "tts"
+      ],
+      "format": null,
+      "baseUrl": null,
+      "modelsUrl": null,
+      "headers": null,
+      "authType": null,
+      "authHeader": null
+    },
+    "edge-tts": {
+      "id": "edge-tts",
+      "name": "Edge TTS",
+      "alias": "edge-tts",
+      "hidden": false,
+      "authModes": null,
+      "noAuth": true,
+      "serviceKinds": [
+        "tts"
+      ],
+      "format": null,
+      "baseUrl": null,
+      "modelsUrl": null,
+      "headers": null,
+      "authType": null,
+      "authHeader": null
+    },
+    "coqui": {
+      "id": "coqui",
+      "name": "Coqui TTS",
+      "alias": "coqui",
+      "hidden": true,
+      "authModes": null,
+      "noAuth": true,
+      "serviceKinds": [
+        "tts"
+      ],
+      "format": null,
+      "baseUrl": null,
+      "modelsUrl": null,
+      "headers": null,
+      "authType": null,
+      "authHeader": null
+    },
+    "tortoise": {
+      "id": "tortoise",
+      "name": "Tortoise TTS",
+      "alias": "tortoise",
+      "hidden": true,
+      "authModes": null,
+      "noAuth": true,
+      "serviceKinds": [
+        "tts"
+      ],
+      "format": null,
+      "baseUrl": null,
+      "modelsUrl": null,
+      "headers": null,
+      "authType": null,
+      "authHeader": null
+    },
+    "inworld": {
+      "id": "inworld",
+      "name": "Inworld TTS",
+      "alias": "inworld",
+      "hidden": false,
+      "authModes": null,
+      "noAuth": false,
+      "serviceKinds": [
+        "tts"
+      ],
+      "format": null,
+      "baseUrl": null,
+      "modelsUrl": null,
+      "headers": null,
+      "authType": null,
+      "authHeader": null
+    },
+    "voyage-ai": {
+      "id": "voyage-ai",
+      "name": "Voyage AI",
+      "alias": "voyage",
+      "hidden": false,
+      "authModes": null,
+      "noAuth": false,
+      "serviceKinds": [
+        "embedding"
+      ],
+      "format": null,
+      "baseUrl": null,
+      "modelsUrl": null,
+      "headers": null,
+      "authType": null,
+      "authHeader": null
+    },
+    "sdwebui": {
+      "id": "sdwebui",
+      "name": "SD WebUI",
+      "alias": "sdwebui",
+      "hidden": false,
+      "authModes": null,
+      "noAuth": false,
+      "serviceKinds": [
+        "image"
+      ],
+      "format": null,
+      "baseUrl": null,
+      "modelsUrl": null,
+      "headers": null,
+      "authType": null,
+      "authHeader": null
+    },
+    "comfyui": {
+      "id": "comfyui",
+      "name": "ComfyUI",
+      "alias": "comfyui",
+      "hidden": false,
+      "authModes": null,
+      "noAuth": false,
+      "serviceKinds": [
+        "image"
+      ],
+      "format": null,
+      "baseUrl": null,
+      "modelsUrl": null,
+      "headers": null,
+      "authType": null,
+      "authHeader": null
+    },
+    "huggingface": {
+      "id": "huggingface",
+      "name": "HuggingFace",
+      "alias": "hf",
+      "hidden": false,
+      "authModes": null,
+      "noAuth": false,
+      "serviceKinds": [
+        "image",
+        "imageToText",
+        "tts",
+        "stt"
+      ],
+      "format": null,
+      "baseUrl": null,
+      "modelsUrl": null,
+      "headers": null,
+      "authType": null,
+      "authHeader": null
+    },
+    "blackbox": {
+      "id": "blackbox",
+      "name": "Blackbox AI",
+      "alias": "bb",
+      "hidden": false,
+      "authModes": null,
+      "noAuth": false,
+      "serviceKinds": [
+        "llm"
+      ],
+      "format": "openai",
+      "baseUrl": "https://api.blackbox.ai/chat/completions",
+      "modelsUrl": null,
+      "headers": null,
+      "authType": null,
+      "authHeader": null
+    },
+    "chutes": {
+      "id": "chutes",
+      "name": "Chutes AI",
+      "alias": "ch",
+      "hidden": false,
+      "authModes": null,
+      "noAuth": false,
+      "serviceKinds": [
+        "llm"
+      ],
+      "format": "openai",
+      "baseUrl": "https://llm.chutes.ai/v1/chat/completions",
+      "modelsUrl": null,
+      "headers": null,
+      "authType": null,
+      "authHeader": null
+    },
+    "agnes": {
+      "id": "agnes",
+      "name": "Agnes AI",
+      "alias": "agnes",
+      "hidden": false,
+      "authModes": null,
+      "noAuth": false,
+      "serviceKinds": [
+        "llm"
+      ],
+      "format": "openai",
+      "baseUrl": "https://apihub.agnes-ai.com/v1/chat/completions",
+      "modelsUrl": "https://apihub.agnes-ai.com/v1/models",
+      "headers": null,
+      "authType": null,
+      "authHeader": "bearer"
+    },
+    "api-airforce": {
+      "id": "api-airforce",
+      "name": "API Airforce",
+      "alias": "af",
+      "hidden": false,
+      "authModes": null,
+      "noAuth": false,
+      "serviceKinds": [
+        "llm",
+        "embedding",
+        "image",
+        "stt",
+        "tts"
+      ],
+      "format": "openai",
+      "baseUrl": "https://api.airforce/v1/chat/completions",
+      "modelsUrl": "https://api.airforce/v1/models",
+      "headers": null,
+      "authType": null,
+      "authHeader": "bearer"
+    },
+    "bai": {
+      "id": "bai",
+      "name": "B.AI",
+      "alias": "bai",
+      "hidden": false,
+      "authModes": null,
+      "noAuth": false,
+      "serviceKinds": [
+        "llm"
+      ],
+      "format": "openai",
+      "baseUrl": "https://api.b.ai/v1/chat/completions",
+      "modelsUrl": "https://api.b.ai/v1/models",
+      "headers": null,
+      "authType": null,
+      "authHeader": "bearer"
+    },
+    "kenari": {
+      "id": "kenari",
+      "name": "Kenari",
+      "alias": "kenari",
+      "hidden": false,
+      "authModes": null,
+      "noAuth": false,
+      "serviceKinds": [
+        "llm"
+      ],
+      "format": "openai",
+      "baseUrl": "https://kenari.id/v1/chat/completions",
+      "modelsUrl": "https://kenari.id/v1/models",
+      "headers": null,
+      "authType": null,
+      "authHeader": "bearer"
+    },
+    "freemodel-dev": {
+      "id": "freemodel-dev",
+      "name": "FreeModel",
+      "alias": "fmd",
+      "hidden": false,
+      "authModes": null,
+      "noAuth": false,
+      "serviceKinds": [
+        "llm"
+      ],
+      "format": "openai",
+      "baseUrl": "https://api.freemodel.dev/v1/chat/completions",
+      "modelsUrl": "https://api.freemodel.dev/v1/models",
+      "headers": null,
+      "authType": null,
+      "authHeader": "bearer"
+    },
+    "orcarouter": {
+      "id": "orcarouter",
+      "name": "OrcaRouter",
+      "alias": "orcarouter",
+      "hidden": false,
+      "authModes": null,
+      "noAuth": false,
+      "serviceKinds": [
+        "llm"
+      ],
+      "format": "openai",
+      "baseUrl": "https://api.orcarouter.ai/v1/chat/completions",
+      "modelsUrl": "https://api.orcarouter.ai/v1/models",
+      "headers": null,
+      "authType": null,
+      "authHeader": "bearer"
+    },
+    "anyapi": {
+      "id": "anyapi",
+      "name": "AnyAPI",
+      "alias": "anyapi",
+      "hidden": false,
+      "authModes": null,
+      "noAuth": false,
+      "serviceKinds": [
+        "llm"
+      ],
+      "format": "openai",
+      "baseUrl": "https://api.anyapi.ai/v1/chat/completions",
+      "modelsUrl": "https://api.anyapi.ai/v1/models",
+      "headers": null,
+      "authType": null,
+      "authHeader": "bearer"
+    },
+    "plugsky": {
+      "id": "plugsky",
+      "name": "Plugsky",
+      "alias": "plugsky",
+      "hidden": false,
+      "authModes": null,
+      "noAuth": false,
+      "serviceKinds": [
+        "llm",
+        "embedding"
+      ],
+      "format": "openai",
+      "baseUrl": "https://api.plugsky.com/v1/chat/completions",
+      "modelsUrl": "https://api.plugsky.com/v1/models",
+      "headers": null,
+      "authType": null,
+      "authHeader": "bearer"
+    },
+    "electronhub": {
+      "id": "electronhub",
+      "name": "ElectronHub",
+      "alias": "electronhub",
+      "hidden": false,
+      "authModes": null,
+      "noAuth": false,
+      "serviceKinds": [
+        "llm",
+        "embedding",
+        "image",
+        "stt",
+        "tts"
+      ],
+      "format": "openai",
+      "baseUrl": "https://api.electronhub.ai/v1/chat/completions",
+      "modelsUrl": "https://api.electronhub.ai/v1/models",
+      "headers": null,
+      "authType": null,
+      "authHeader": "bearer"
+    },
+    "llm-kiwi": {
+      "id": "llm-kiwi",
+      "name": "LLM.kiwi",
+      "alias": "llmkiwi",
+      "hidden": false,
+      "authModes": null,
+      "noAuth": false,
+      "serviceKinds": [
+        "llm"
+      ],
+      "format": "openai",
+      "baseUrl": "https://api.llm.kiwi/v1/chat/completions",
+      "modelsUrl": "https://api.llm.kiwi/v1/models",
+      "headers": null,
+      "authType": null,
+      "authHeader": "bearer"
+    },
+    "deepinfra": {
+      "id": "deepinfra",
+      "name": "DeepInfra",
+      "alias": "deepinfra",
+      "hidden": false,
+      "authModes": null,
+      "noAuth": false,
+      "serviceKinds": [
+        "llm",
+        "embedding"
+      ],
+      "format": "openai",
+      "baseUrl": "https://api.deepinfra.com/v1/openai/chat/completions",
+      "modelsUrl": "https://api.deepinfra.com/v1/openai/models",
+      "headers": null,
+      "authType": null,
+      "authHeader": "bearer"
+    },
+    "sambanova": {
+      "id": "sambanova",
+      "name": "SambaNova",
+      "alias": "samba",
+      "hidden": false,
+      "authModes": null,
+      "noAuth": false,
+      "serviceKinds": [
+        "llm",
+        "embedding"
+      ],
+      "format": "openai",
+      "baseUrl": "https://api.sambanova.ai/v1/chat/completions",
+      "modelsUrl": "https://api.sambanova.ai/v1/models",
+      "headers": null,
+      "authType": null,
+      "authHeader": "bearer"
+    },
+    "novita": {
+      "id": "novita",
+      "name": "Novita AI",
+      "alias": "novita",
+      "hidden": false,
+      "authModes": null,
+      "noAuth": false,
+      "serviceKinds": [
+        "llm",
+        "embedding"
+      ],
+      "format": "openai",
+      "baseUrl": "https://api.novita.ai/openai/v1/chat/completions",
+      "modelsUrl": "https://api.novita.ai/openai/v1/models",
+      "headers": null,
+      "authType": null,
+      "authHeader": "bearer"
+    },
+    "scaleway": {
+      "id": "scaleway",
+      "name": "Scaleway AI",
+      "alias": "scw",
+      "hidden": false,
+      "authModes": null,
+      "noAuth": false,
+      "serviceKinds": [
+        "llm",
+        "embedding"
+      ],
+      "format": "openai",
+      "baseUrl": "https://api.scaleway.ai/v1/chat/completions",
+      "modelsUrl": "https://api.scaleway.ai/v1/models",
+      "headers": null,
+      "authType": null,
+      "authHeader": "bearer"
+    },
+    "ollama-local": {
+      "id": "ollama-local",
+      "name": "Ollama Local",
+      "alias": "ollama-local",
+      "hidden": false,
+      "authModes": null,
+      "noAuth": false,
+      "serviceKinds": [
+        "llm"
+      ],
+      "format": "ollama",
+      "baseUrl": "http://localhost:11434/api/chat",
+      "modelsUrl": null,
+      "headers": null,
+      "authType": null,
+      "authHeader": null
+    },
+    "vertex-partner": {
+      "id": "vertex-partner",
+      "name": "Vertex Partner",
+      "alias": "vxp",
+      "hidden": false,
+      "authModes": null,
+      "noAuth": false,
+      "serviceKinds": [
+        "llm"
+      ],
+      "format": "openai",
+      "baseUrl": "https://aiplatform.googleapis.com",
+      "modelsUrl": null,
+      "headers": null,
+      "authType": null,
+      "authHeader": null
+    },
+    "tavily": {
+      "id": "tavily",
+      "name": "Tavily",
+      "alias": "tavily",
+      "hidden": false,
+      "authModes": null,
+      "noAuth": false,
+      "serviceKinds": [
+        "webSearch",
+        "webFetch"
+      ],
+      "format": null,
+      "baseUrl": null,
+      "modelsUrl": null,
+      "headers": null,
+      "authType": null,
+      "authHeader": null
+    },
+    "brave-search": {
+      "id": "brave-search",
+      "name": "Brave Search",
+      "alias": "brave",
+      "hidden": false,
+      "authModes": null,
+      "noAuth": false,
+      "serviceKinds": [
+        "webSearch"
+      ],
+      "format": null,
+      "baseUrl": null,
+      "modelsUrl": null,
+      "headers": null,
+      "authType": null,
+      "authHeader": null
+    },
+    "serper": {
+      "id": "serper",
+      "name": "Serper",
+      "alias": "serper",
+      "hidden": false,
+      "authModes": null,
+      "noAuth": false,
+      "serviceKinds": [
+        "webSearch"
+      ],
+      "format": null,
+      "baseUrl": null,
+      "modelsUrl": null,
+      "headers": null,
+      "authType": null,
+      "authHeader": null
+    },
+    "exa": {
+      "id": "exa",
+      "name": "Exa",
+      "alias": "exa",
+      "hidden": false,
+      "authModes": null,
+      "noAuth": false,
+      "serviceKinds": [
+        "webSearch",
+        "webFetch"
+      ],
+      "format": null,
+      "baseUrl": null,
+      "modelsUrl": null,
+      "headers": null,
+      "authType": null,
+      "authHeader": null
+    },
+    "searxng": {
+      "id": "searxng",
+      "name": "SearXNG",
+      "alias": "searxng",
+      "hidden": false,
+      "authModes": null,
+      "noAuth": true,
+      "serviceKinds": [
+        "webSearch"
+      ],
+      "format": null,
+      "baseUrl": null,
+      "modelsUrl": null,
+      "headers": null,
+      "authType": null,
+      "authHeader": null
+    },
+    "google-pse": {
+      "id": "google-pse",
+      "name": "Google PSE",
+      "alias": "gpse",
+      "hidden": false,
+      "authModes": null,
+      "noAuth": false,
+      "serviceKinds": [
+        "webSearch"
+      ],
+      "format": null,
+      "baseUrl": null,
+      "modelsUrl": null,
+      "headers": null,
+      "authType": null,
+      "authHeader": null
+    },
+    "linkup": {
+      "id": "linkup",
+      "name": "Linkup",
+      "alias": "linkup",
+      "hidden": false,
+      "authModes": null,
+      "noAuth": false,
+      "serviceKinds": [
+        "webSearch"
+      ],
+      "format": null,
+      "baseUrl": null,
+      "modelsUrl": null,
+      "headers": null,
+      "authType": null,
+      "authHeader": null
+    },
+    "searchapi": {
+      "id": "searchapi",
+      "name": "SearchAPI",
+      "alias": "searchapi",
+      "hidden": false,
+      "authModes": null,
+      "noAuth": false,
+      "serviceKinds": [
+        "webSearch"
+      ],
+      "format": null,
+      "baseUrl": null,
+      "modelsUrl": null,
+      "headers": null,
+      "authType": null,
+      "authHeader": null
+    },
+    "youcom": {
+      "id": "youcom",
+      "name": "You.com Search",
+      "alias": "youcom",
+      "hidden": false,
+      "authModes": null,
+      "noAuth": false,
+      "serviceKinds": [
+        "webSearch"
+      ],
+      "format": null,
+      "baseUrl": null,
+      "modelsUrl": null,
+      "headers": null,
+      "authType": null,
+      "authHeader": null
+    },
+    "firecrawl": {
+      "id": "firecrawl",
+      "name": "Firecrawl",
+      "alias": "firecrawl",
+      "hidden": false,
+      "authModes": null,
+      "noAuth": false,
+      "serviceKinds": [
+        "webFetch"
+      ],
+      "format": null,
+      "baseUrl": null,
+      "modelsUrl": null,
+      "headers": null,
+      "authType": null,
+      "authHeader": null
+    },
+    "fal-ai": {
+      "id": "fal-ai",
+      "name": "Fal.ai",
+      "alias": "fal",
+      "hidden": false,
+      "authModes": null,
+      "noAuth": false,
+      "serviceKinds": [
+        "image"
+      ],
+      "format": null,
+      "baseUrl": null,
+      "modelsUrl": null,
+      "headers": null,
+      "authType": null,
+      "authHeader": null
+    },
+    "stability-ai": {
+      "id": "stability-ai",
+      "name": "Stability AI",
+      "alias": "stability",
+      "hidden": false,
+      "authModes": null,
+      "noAuth": false,
+      "serviceKinds": [
+        "image"
+      ],
+      "format": null,
+      "baseUrl": null,
+      "modelsUrl": null,
+      "headers": null,
+      "authType": null,
+      "authHeader": null
+    },
+    "black-forest-labs": {
+      "id": "black-forest-labs",
+      "name": "Black Forest Labs",
+      "alias": "bfl",
+      "hidden": false,
+      "authModes": null,
+      "noAuth": false,
+      "serviceKinds": [
+        "image"
+      ],
+      "format": null,
+      "baseUrl": null,
+      "modelsUrl": null,
+      "headers": null,
+      "authType": null,
+      "authHeader": null
+    },
+    "recraft": {
+      "id": "recraft",
+      "name": "Recraft",
+      "alias": "recraft",
+      "hidden": false,
+      "authModes": null,
+      "noAuth": false,
+      "serviceKinds": [
+        "image"
+      ],
+      "format": null,
+      "baseUrl": null,
+      "modelsUrl": null,
+      "headers": null,
+      "authType": null,
+      "authHeader": null
+    },
+    "topaz": {
+      "id": "topaz",
+      "name": "Topaz",
+      "alias": "topaz",
+      "hidden": false,
+      "authModes": null,
+      "noAuth": false,
+      "serviceKinds": [
+        "image"
+      ],
+      "format": null,
+      "baseUrl": null,
+      "modelsUrl": null,
+      "headers": null,
+      "authType": null,
+      "authHeader": null
+    },
+    "runwayml": {
+      "id": "runwayml",
+      "name": "Runway ML",
+      "alias": "runway",
+      "hidden": false,
+      "authModes": null,
+      "noAuth": false,
+      "serviceKinds": [
+        "image",
+        "video"
+      ],
+      "format": null,
+      "baseUrl": null,
+      "modelsUrl": null,
+      "headers": null,
+      "authType": null,
+      "authHeader": null
+    },
+    "aws-polly": {
+      "id": "aws-polly",
+      "name": "AWS Polly",
+      "alias": "polly",
+      "hidden": false,
+      "authModes": null,
+      "noAuth": false,
+      "serviceKinds": [
+        "tts"
+      ],
+      "format": null,
+      "baseUrl": null,
+      "modelsUrl": null,
+      "headers": null,
+      "authType": null,
+      "authHeader": null
+    },
+    "jina-ai": {
+      "id": "jina-ai",
+      "name": "Jina AI",
+      "alias": "jina",
+      "hidden": false,
+      "authModes": null,
+      "noAuth": false,
+      "serviceKinds": [
+        "embedding"
+      ],
+      "format": null,
+      "baseUrl": null,
+      "modelsUrl": null,
+      "headers": null,
+      "authType": null,
+      "authHeader": null
+    },
+    "jina-reader": {
+      "id": "jina-reader",
+      "name": "Jina Reader",
+      "alias": "jina",
+      "hidden": false,
+      "authModes": null,
+      "noAuth": false,
+      "serviceKinds": [
+        "webFetch"
+      ],
+      "format": null,
+      "baseUrl": null,
+      "modelsUrl": null,
+      "headers": null,
+      "authType": null,
+      "authHeader": null
+    },
+    "grok-web": {
+      "id": "grok-web",
+      "name": "Grok Web (Subscription)",
+      "alias": "gw",
+      "hidden": false,
+      "authModes": null,
+      "noAuth": false,
+      "serviceKinds": [
+        "llm"
+      ],
+      "format": "grok-web",
+      "baseUrl": "https://grok.com/rest/app-chat/conversations/new",
+      "modelsUrl": null,
+      "headers": null,
+      "authType": "cookie",
+      "authHeader": null
+    },
+    "perplexity-web": {
+      "id": "perplexity-web",
+      "name": "Perplexity Web (Pro/Max)",
+      "alias": "pw",
+      "hidden": false,
+      "authModes": null,
+      "noAuth": false,
+      "serviceKinds": [
+        "llm"
+      ],
+      "format": "perplexity-web",
+      "baseUrl": "https://www.perplexity.ai/rest/sse/perplexity_ask",
+      "modelsUrl": null,
+      "headers": null,
+      "authType": "cookie",
+      "authHeader": null
+    },
+    "leonardo": {
+      "id": "leonardo",
+      "name": "Leonardo AI",
+      "alias": "leo",
+      "hidden": false,
+      "authModes": null,
+      "noAuth": false,
+      "serviceKinds": [
+        "image",
+        "video"
+      ],
+      "format": null,
+      "baseUrl": null,
+      "modelsUrl": null,
+      "headers": null,
+      "authType": null,
+      "authHeader": null
+    }
+  }
+}

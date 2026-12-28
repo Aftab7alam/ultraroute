@@ -1,0 +1,1480 @@
+use crate::config::AppConfig;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use sqlx::postgres::{PgPool, PgPoolOptions, PgRow};
+use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePoolOptions, SqliteRow};
+use sqlx::Row;
+use std::str::FromStr;
+use std::time::Duration;
+
+pub const LATEST_SCHEMA_VERSION: i64 = 2;
+
+pub const EXPECTED_TABLES: &[&str] = &[
+    "_meta",
+    "settings",
+    "providerConnections",
+    "providerNodes",
+    "proxyPools",
+    "apiKeys",
+    "combos",
+    "kv",
+    "usageHistory",
+    "usageDaily",
+    "requestDetails",
+    "codebuddyAccounts",
+    "codebuddyJobs",
+    "ammailOtps",
+];
+
+#[derive(Clone)]
+pub enum Db {
+    Sqlite(SqlitePool),
+    Postgres(PgPool),
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DbDiagnostics {
+    pub driver: String,
+    pub connected: bool,
+    pub schema_version: i64,
+    pub migrations: MigrationsInfo,
+    pub tables: TablesInfo,
+    pub init: InitInfo,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct MigrationsInfo {
+    pub latest: i64,
+    pub pending: i64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TablesInfo {
+    pub expected: usize,
+    pub present: usize,
+    pub missing: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct InitInfo {
+    pub ok: bool,
+}
+
+impl Db {
+    pub fn driver_name(&self) -> &'static str {
+        match self {
+            Db::Sqlite(_) => "sqlx-sqlite",
+            Db::Postgres(_) => "postgresql",
+        }
+    }
+
+    pub async fn connect(cfg: &AppConfig) -> Result<Self, String> {
+        if let Some(ref db_url) = cfg.database_url {
+            let pg_opts = sqlx::postgres::PgConnectOptions::from_str(db_url)
+                .map_err(|_| "Invalid PostgreSQL connection URL".to_string())?
+                .statement_cache_capacity(0);
+            let pool = PgPoolOptions::new()
+                .max_connections(16)
+                .acquire_timeout(Duration::from_secs(5))
+                .connect_with(pg_opts)
+                .await
+                .map_err(|_| "Failed to connect to PostgreSQL database".to_string())?;
+            let db = Db::Postgres(pool);
+            db.ensure_schema().await?;
+            tracing::info!("DB dialect: PostgreSQL (statement cache disabled for pooler compatibility)");
+            Ok(db)
+        } else {
+            if let Some(parent) = cfg.sqlite_path.parent() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("Failed to create SQLite directory: {e}"))?;
+            }
+            let opts = SqliteConnectOptions::from_str(&format!(
+                "sqlite://{}",
+                cfg.sqlite_path.display()
+            ))
+            .map_err(|e| format!("Invalid SQLite path: {e}"))?
+            .create_if_missing(true)
+            .journal_mode(SqliteJournalMode::Wal)
+            .busy_timeout(Duration::from_secs(5));
+            let pool = SqlitePoolOptions::new()
+                .max_connections(8)
+                .acquire_timeout(Duration::from_secs(5))
+                .connect_with(opts)
+                .await
+                .map_err(|e| format!("Failed to open SQLite database: {e}"))?;
+            let db = Db::Sqlite(pool);
+            db.ensure_schema().await?;
+            tracing::info!(path = %cfg.sqlite_path.display(), "DB dialect: SQLite");
+            Ok(db)
+        }
+    }
+
+    /// Additive, non-destructive schema bootstrap matching Node's 14-table layout.
+    /// Never drops or alters existing rows.
+    pub async fn ensure_schema(&self) -> Result<(), String> {
+        let is_pg = matches!(self, Db::Postgres(_));
+        let auto_inc = if is_pg {
+            "SERIAL PRIMARY KEY"
+        } else {
+            "INTEGER PRIMARY KEY AUTOINCREMENT"
+        };
+        let real_type = if is_pg { "DOUBLE PRECISION" } else { "REAL" };
+
+        let ddl: Vec<String> = vec![
+            "CREATE TABLE IF NOT EXISTS _meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)".into(),
+            "CREATE TABLE IF NOT EXISTS settings (id INTEGER PRIMARY KEY CHECK (id = 1), data TEXT NOT NULL)".into(),
+            "CREATE TABLE IF NOT EXISTS providerConnections (id TEXT PRIMARY KEY, provider TEXT NOT NULL, authType TEXT NOT NULL, name TEXT, email TEXT, priority INTEGER, isActive INTEGER DEFAULT 1, data TEXT NOT NULL, createdAt TEXT NOT NULL, updatedAt TEXT NOT NULL)".into(),
+            "CREATE INDEX IF NOT EXISTS idx_pc_provider ON providerConnections(provider)".into(),
+            "CREATE INDEX IF NOT EXISTS idx_pc_provider_active ON providerConnections(provider, isActive)".into(),
+            "CREATE INDEX IF NOT EXISTS idx_pc_priority ON providerConnections(provider, priority)".into(),
+            "CREATE TABLE IF NOT EXISTS providerNodes (id TEXT PRIMARY KEY, type TEXT, name TEXT, data TEXT NOT NULL, createdAt TEXT NOT NULL, updatedAt TEXT NOT NULL)".into(),
+            "CREATE INDEX IF NOT EXISTS idx_pn_type ON providerNodes(type)".into(),
+            "CREATE TABLE IF NOT EXISTS proxyPools (id TEXT PRIMARY KEY, isActive INTEGER DEFAULT 1, testStatus TEXT, data TEXT NOT NULL, createdAt TEXT NOT NULL, updatedAt TEXT NOT NULL)".into(),
+            "CREATE INDEX IF NOT EXISTS idx_pp_active ON proxyPools(isActive)".into(),
+            "CREATE INDEX IF NOT EXISTS idx_pp_status ON proxyPools(testStatus)".into(),
+            "CREATE TABLE IF NOT EXISTS apiKeys (id TEXT PRIMARY KEY, key TEXT UNIQUE NOT NULL, name TEXT, machineId TEXT, isActive INTEGER DEFAULT 1, createdAt TEXT NOT NULL)".into(),
+            "CREATE INDEX IF NOT EXISTS idx_ak_key ON apiKeys(key)".into(),
+            "CREATE TABLE IF NOT EXISTS combos (id TEXT PRIMARY KEY, name TEXT UNIQUE NOT NULL, kind TEXT, models TEXT NOT NULL, strategy TEXT NOT NULL DEFAULT 'priority', stepCount INTEGER NOT NULL DEFAULT 1, createdAt TEXT NOT NULL, updatedAt TEXT NOT NULL)".into(),
+            "CREATE INDEX IF NOT EXISTS idx_combo_name ON combos(name)".into(),
+            "CREATE TABLE IF NOT EXISTS kv (scope TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY (scope, key))".into(),
+            "CREATE INDEX IF NOT EXISTS idx_kv_scope ON kv(scope)".into(),
+            format!("CREATE TABLE IF NOT EXISTS usageHistory (id {auto_inc}, timestamp TEXT NOT NULL, provider TEXT, model TEXT, connectionId TEXT, apiKey TEXT, endpoint TEXT, promptTokens INTEGER DEFAULT 0, completionTokens INTEGER DEFAULT 0, cost {real_type} DEFAULT 0, status TEXT, tokens TEXT, meta TEXT)"),
+            "CREATE INDEX IF NOT EXISTS idx_uh_ts ON usageHistory(timestamp DESC)".into(),
+            "CREATE INDEX IF NOT EXISTS idx_uh_provider ON usageHistory(provider)".into(),
+            "CREATE INDEX IF NOT EXISTS idx_uh_model ON usageHistory(model)".into(),
+            "CREATE INDEX IF NOT EXISTS idx_uh_conn ON usageHistory(connectionId)".into(),
+            "CREATE TABLE IF NOT EXISTS usageDaily (dateKey TEXT PRIMARY KEY, data TEXT NOT NULL)".into(),
+            "CREATE TABLE IF NOT EXISTS requestDetails (id TEXT PRIMARY KEY, timestamp TEXT NOT NULL, provider TEXT, model TEXT, connectionId TEXT, status TEXT, data TEXT NOT NULL)".into(),
+            "CREATE INDEX IF NOT EXISTS idx_rd_ts ON requestDetails(timestamp DESC)".into(),
+            "CREATE INDEX IF NOT EXISTS idx_rd_provider ON requestDetails(provider)".into(),
+            "CREATE INDEX IF NOT EXISTS idx_rd_model ON requestDetails(model)".into(),
+            "CREATE INDEX IF NOT EXISTS idx_rd_conn ON requestDetails(connectionId)".into(),
+            format!("CREATE TABLE IF NOT EXISTS codebuddyAccounts (id {auto_inc}, email TEXT NOT NULL, password TEXT NOT NULL, profileDir TEXT, ammailAlias TEXT, signupMethod TEXT DEFAULT 'google', apiKey TEXT, apiKeyStatus TEXT DEFAULT 'pending', lastError TEXT, lastRunAt INTEGER, createdAt TEXT NOT NULL, provider TEXT DEFAULT 'codebuddy', canvaEnrolled INTEGER DEFAULT 0, UNIQUE(email, provider))"),
+            "CREATE INDEX IF NOT EXISTS idx_cba_email ON codebuddyAccounts(email)".into(),
+            "CREATE TABLE IF NOT EXISTS codebuddyJobs (id TEXT PRIMARY KEY, type TEXT NOT NULL, status TEXT DEFAULT 'queued', count INTEGER DEFAULT 0, completed INTEGER DEFAULT 0, success INTEGER DEFAULT 0, failed INTEGER DEFAULT 0, progress INTEGER DEFAULT 0, resultsJson TEXT NOT NULL DEFAULT '[]', createdAt TEXT NOT NULL, startedAt INTEGER, finishedAt INTEGER)".into(),
+            format!("CREATE TABLE IF NOT EXISTS ammailOtps (id {auto_inc}, address TEXT NOT NULL, alias TEXT NOT NULL, domain TEXT, sender TEXT, subject TEXT, otpCode TEXT, verifyUrl TEXT, bodyText TEXT, bodyHtml TEXT, messageShortId TEXT, rawEventJson TEXT, receivedAt INTEGER NOT NULL, usedAt INTEGER DEFAULT 0)"),
+            "CREATE INDEX IF NOT EXISTS idx_ammail_otps_address_received ON ammailOtps(address, receivedAt DESC)".into(),
+            "CREATE INDEX IF NOT EXISTS idx_ammail_otps_used ON ammailOtps(usedAt, receivedAt DESC)".into(),
+        ];
+
+        match self {
+            Db::Sqlite(pool) => {
+                for stmt in &ddl {
+                    sqlx::query(stmt)
+                        .execute(pool)
+                        .await
+                        .map_err(|e| format!("SQLite schema error: {e}"))?;
+                }
+                let ver: Option<(String,)> =
+                    sqlx::query_as("SELECT value FROM _meta WHERE key = 'schemaVersion'")
+                        .fetch_optional(pool)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                if ver.is_none() {
+                    sqlx::query(
+                        "INSERT INTO _meta(key, value) VALUES('schemaVersion', ?1) ON CONFLICT(key) DO NOTHING",
+                    )
+                    .bind(LATEST_SCHEMA_VERSION.to_string())
+                    .execute(pool)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                }
+            }
+            Db::Postgres(pool) => {
+                for (idx, stmt) in ddl.iter().enumerate() {
+                    sqlx::raw_sql(stmt)
+                        .execute(pool)
+                        .await
+                        .map_err(|e| {
+                            let code = e
+                                .as_database_error()
+                                .and_then(|d| d.code())
+                                .map(|c| c.into_owned())
+                                .unwrap_or_else(|| "unknown".to_string());
+                            let head: String = stmt.chars().take(64).collect();
+                            format!("PostgreSQL schema initialization error at stmt[{idx}] (code={code}, stmt={head}...)")
+                        })?;
+                }
+                let ver_rows: Vec<PgRow> =
+                    sqlx::raw_sql("SELECT value FROM _meta WHERE key = 'schemaVersion'")
+                        .fetch_all(pool)
+                        .await
+                        .map_err(|e| {
+                            let code = e
+                                .as_database_error()
+                                .and_then(|d| d.code())
+                                .map(|c| c.into_owned())
+                                .unwrap_or_else(|| "unknown".to_string());
+                            let msg = e
+                                .as_database_error()
+                                .map(|d| d.message().to_string())
+                                .unwrap_or_else(|| "db_error".to_string());
+                            format!("PostgreSQL meta read error (code={code}, msg={msg})")
+                        })?;
+                let ver: Option<String> = ver_rows
+                    .into_iter()
+                    .next()
+                    .and_then(|row| row.try_get::<String, _>(0).ok());
+                if ver.is_none() {
+                    sqlx::query(
+                        "INSERT INTO _meta(key, value) VALUES('schemaVersion', $1) ON CONFLICT(key) DO NOTHING",
+                    )
+                    .bind(LATEST_SCHEMA_VERSION.to_string())
+                    .persistent(false).execute(pool)
+                    .await
+                    .map_err(|e| {
+                        let code = e
+                            .as_database_error()
+                            .and_then(|d| d.code())
+                            .map(|c| c.into_owned())
+                            .unwrap_or_else(|| "unknown".to_string());
+                        format!("PostgreSQL meta write error (code={code})")
+                    })?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub async fn diagnostics(&self) -> DbDiagnostics {
+        let mut diag = DbDiagnostics {
+            driver: self.driver_name().to_string(),
+            connected: false,
+            schema_version: 0,
+            migrations: MigrationsInfo {
+                latest: LATEST_SCHEMA_VERSION,
+                pending: 0,
+            },
+            tables: TablesInfo {
+                expected: EXPECTED_TABLES.len(),
+                present: 0,
+                missing: vec![],
+            },
+            init: InitInfo { ok: false },
+            error: None,
+        };
+
+        let result: Result<(i64, Vec<String>), String> = async {
+            match self {
+                Db::Sqlite(pool) => {
+                    let ver: i64 = sqlx::query_scalar::<_, String>(
+                        "SELECT value FROM _meta WHERE key = 'schemaVersion'",
+                    )
+                    .fetch_optional(pool)
+                    .await
+                    .map_err(|e| e.to_string())?
+                    .and_then(|s| s.parse::<i64>().ok())
+                    .unwrap_or(0);
+                    let rows: Vec<String> =
+                        sqlx::query_scalar("SELECT name FROM sqlite_master WHERE type = 'table'")
+                            .fetch_all(pool)
+                            .await
+                            .map_err(|e| e.to_string())?;
+                    Ok((ver, rows))
+                }
+                Db::Postgres(pool) => {
+                    let ver_rows: Vec<PgRow> = sqlx::raw_sql(
+                        "SELECT value FROM _meta WHERE key = 'schemaVersion'",
+                    )
+                    .fetch_all(pool)
+                    .await
+                    .map_err(|_| "db error".to_string())?;
+                    let ver: i64 = ver_rows
+                        .into_iter()
+                        .next()
+                        .and_then(|row| row.try_get::<String, _>(0).ok())
+                        .and_then(|s| s.parse::<i64>().ok())
+                        .unwrap_or(0);
+                    let rows: Vec<String> = sqlx::raw_sql(
+                        "SELECT table_name::text FROM information_schema.tables WHERE table_schema = current_schema()",
+                    )
+                    .fetch_all(pool)
+                    .await
+                    .map_err(|_| "db error".to_string())?
+                    .into_iter()
+                    .filter_map(|row| row.try_get::<String, _>(0).ok())
+                    .collect();
+                    Ok((ver, rows))
+                }
+            }
+        }
+        .await;
+
+        match result {
+            Ok((ver, names)) => {
+                diag.connected = true;
+                diag.schema_version = ver;
+                diag.migrations.pending = if ver < LATEST_SCHEMA_VERSION {
+                    LATEST_SCHEMA_VERSION - ver
+                } else {
+                    0
+                };
+                let set: std::collections::HashSet<String> =
+                    names.into_iter().map(|n| n.to_lowercase()).collect();
+                let missing: Vec<String> = EXPECTED_TABLES
+                    .iter()
+                    .filter(|t| !set.contains(&t.to_lowercase()))
+                    .map(|t| t.to_string())
+                    .collect();
+                diag.tables.present = EXPECTED_TABLES.len() - missing.len();
+                diag.init.ok = missing.is_empty() && diag.migrations.pending == 0;
+                diag.tables.missing = missing;
+            }
+            Err(_) => {
+                diag.connected = false;
+                diag.init.ok = false;
+                diag.error =
+                    Some("Database initialization failed. Check server logs.".to_string());
+            }
+        }
+        diag
+    }
+
+    // ─── Settings ──────────────────────────────────────────────────────────
+
+    pub async fn get_settings(&self) -> Result<Value, String> {
+        let raw: Option<String> = match self {
+            Db::Sqlite(pool) => sqlx::query_scalar("SELECT data FROM settings WHERE id = 1")
+                .fetch_optional(pool)
+                .await
+                .map_err(|e| e.to_string())?,
+            Db::Postgres(pool) => sqlx::query_scalar("SELECT data FROM settings WHERE id = 1")
+                .persistent(false).fetch_optional(pool)
+                .await
+                .map_err(|_| "Database read error".to_string())?,
+        };
+        Ok(raw
+            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+            .filter(|v| v.is_object())
+            .unwrap_or_else(|| json!({})))
+    }
+
+    pub async fn save_settings(&self, data: &Value) -> Result<(), String> {
+        let serialized = serde_json::to_string(data).map_err(|e| e.to_string())?;
+        match self {
+            Db::Sqlite(pool) => {
+                sqlx::query(
+                    "INSERT INTO settings(id, data) VALUES(1, ?1) ON CONFLICT(id) DO UPDATE SET data = excluded.data",
+                )
+                .bind(&serialized)
+                .execute(pool)
+                .await
+                .map_err(|e| e.to_string())?;
+            }
+            Db::Postgres(pool) => {
+                sqlx::query(
+                    "INSERT INTO settings(id, data) VALUES(1, $1) ON CONFLICT(id) DO UPDATE SET data = excluded.data",
+                )
+                .bind(&serialized)
+                .persistent(false).execute(pool)
+                .await
+                .map_err(|_| "Database write error".to_string())?;
+            }
+        }
+        Ok(())
+    }
+
+    // ─── KV Store ──────────────────────────────────────────────────────────
+
+    pub async fn kv_get_all(&self, scope: &str) -> Result<Vec<(String, Value)>, String> {
+        let rows: Vec<(String, String)> = match self {
+            Db::Sqlite(pool) => sqlx::query_as("SELECT key, value FROM kv WHERE scope = ?1")
+                .bind(scope)
+                .fetch_all(pool)
+                .await
+                .map_err(|e| e.to_string())?,
+            Db::Postgres(pool) => sqlx::query_as("SELECT key, value FROM kv WHERE scope = $1")
+                .bind(scope)
+                .persistent(false).fetch_all(pool)
+                .await
+                .map_err(|_| "Database read error".to_string())?,
+        };
+        Ok(rows
+            .into_iter()
+            .map(|(k, v)| (k, serde_json::from_str(&v).unwrap_or(Value::String(v))))
+            .collect())
+    }
+
+    pub async fn kv_get(&self, scope: &str, key: &str) -> Result<Option<Value>, String> {
+        let raw: Option<String> = match self {
+            Db::Sqlite(pool) => {
+                sqlx::query_scalar("SELECT value FROM kv WHERE scope = ?1 AND key = ?2")
+                    .bind(scope)
+                    .bind(key)
+                    .fetch_optional(pool)
+                    .await
+                    .map_err(|e| e.to_string())?
+            }
+            Db::Postgres(pool) => {
+                sqlx::query_scalar("SELECT value FROM kv WHERE scope = $1 AND key = $2")
+                    .bind(scope)
+                    .bind(key)
+                    .persistent(false).fetch_optional(pool)
+                    .await
+                    .map_err(|_| "Database read error".to_string())?
+            }
+        };
+        Ok(raw.map(|v| serde_json::from_str(&v).unwrap_or(Value::String(v))))
+    }
+
+    pub async fn kv_set(&self, scope: &str, key: &str, value: &Value) -> Result<(), String> {
+        let serialized = serde_json::to_string(value).map_err(|e| e.to_string())?;
+        match self {
+            Db::Sqlite(pool) => {
+                sqlx::query(
+                    "INSERT INTO kv(scope, key, value) VALUES(?1, ?2, ?3) ON CONFLICT(scope, key) DO UPDATE SET value = excluded.value",
+                )
+                .bind(scope)
+                .bind(key)
+                .bind(&serialized)
+                .execute(pool)
+                .await
+                .map_err(|e| e.to_string())?;
+            }
+            Db::Postgres(pool) => {
+                sqlx::query(
+                    "INSERT INTO kv(scope, key, value) VALUES($1, $2, $3) ON CONFLICT(scope, key) DO UPDATE SET value = excluded.value",
+                )
+                .bind(scope)
+                .bind(key)
+                .bind(&serialized)
+                .persistent(false).execute(pool)
+                .await
+                .map_err(|_| "Database write error".to_string())?;
+            }
+        }
+        Ok(())
+    }
+
+    pub async fn kv_delete(&self, scope: &str, key: &str) -> Result<bool, String> {
+        let affected = match self {
+            Db::Sqlite(pool) => sqlx::query("DELETE FROM kv WHERE scope = ?1 AND key = ?2")
+                .bind(scope)
+                .bind(key)
+                .execute(pool)
+                .await
+                .map_err(|e| e.to_string())?
+                .rows_affected(),
+            Db::Postgres(pool) => sqlx::query("DELETE FROM kv WHERE scope = $1 AND key = $2")
+                .bind(scope)
+                .bind(key)
+                .persistent(false).execute(pool)
+                .await
+                .map_err(|_| "Database delete error".to_string())?
+                .rows_affected(),
+        };
+        Ok(affected > 0)
+    }
+
+    // ─── API Keys ──────────────────────────────────────────────────────────
+
+    pub async fn list_api_keys(&self) -> Result<Vec<Value>, String> {
+        let sql = "SELECT id, key, name, machineId AS machine_id, isActive AS is_active, createdAt AS created_at FROM apiKeys ORDER BY createdAt ASC";
+        match self {
+            Db::Sqlite(pool) => {
+                let rows = sqlx::query(sql).fetch_all(pool).await.map_err(|e| e.to_string())?;
+                Ok(rows.into_iter().map(sqlite_row_to_api_key).collect())
+            }
+            Db::Postgres(pool) => {
+                let rows = sqlx::query(sql).persistent(false).fetch_all(pool).await.map_err(|_| "Database read error".to_string())?;
+                Ok(rows.into_iter().map(pg_row_to_api_key).collect())
+            }
+        }
+    }
+
+    pub async fn get_api_key_by_id(&self, id: &str) -> Result<Option<Value>, String> {
+        match self {
+            Db::Sqlite(pool) => {
+                let row = sqlx::query("SELECT id, key, name, machineId AS machine_id, isActive AS is_active, createdAt AS created_at FROM apiKeys WHERE id = ?1")
+                    .bind(id)
+                    .fetch_optional(pool)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                Ok(row.map(sqlite_row_to_api_key))
+            }
+            Db::Postgres(pool) => {
+                let row = sqlx::query("SELECT id, key, name, machineId AS machine_id, isActive AS is_active, createdAt AS created_at FROM apiKeys WHERE id = $1")
+                    .bind(id)
+                    .persistent(false).fetch_optional(pool)
+                    .await
+                    .map_err(|_| "Database read error".to_string())?;
+                Ok(row.map(pg_row_to_api_key))
+            }
+        }
+    }
+
+    pub async fn insert_api_key(&self, id: &str, key: &str, name: &str, machine_id: &str, created_at: &str) -> Result<(), String> {
+        match self {
+            Db::Sqlite(pool) => {
+                sqlx::query("INSERT INTO apiKeys(id, key, name, machineId, isActive, createdAt) VALUES(?1, ?2, ?3, ?4, 1, ?5)")
+                    .bind(id).bind(key).bind(name).bind(machine_id).bind(created_at)
+                    .execute(pool).await.map_err(|e| e.to_string())?;
+            }
+            Db::Postgres(pool) => {
+                sqlx::query("INSERT INTO apiKeys(id, key, name, machineId, isActive, createdAt) VALUES($1, $2, $3, $4, 1, $5)")
+                    .bind(id).bind(key).bind(name).bind(machine_id).bind(created_at)
+                    .persistent(false).execute(pool).await.map_err(|_| "Database write error".to_string())?;
+            }
+        }
+        Ok(())
+    }
+
+    pub async fn update_api_key(&self, id: &str, name: &str, is_active: bool) -> Result<bool, String> {
+        let active: i64 = if is_active { 1 } else { 0 };
+        let affected = match self {
+            Db::Sqlite(pool) => sqlx::query("UPDATE apiKeys SET name = ?1, isActive = ?2 WHERE id = ?3")
+                .bind(name).bind(active).bind(id).execute(pool).await.map_err(|e| e.to_string())?.rows_affected(),
+            Db::Postgres(pool) => sqlx::query("UPDATE apiKeys SET name = $1, isActive = $2 WHERE id = $3")
+                .bind(name).bind(active as i32).bind(id).persistent(false).execute(pool).await.map_err(|_| "Database write error".to_string())?.rows_affected(),
+        };
+        Ok(affected > 0)
+    }
+
+    pub async fn delete_api_key(&self, id: &str) -> Result<bool, String> {
+        let affected = match self {
+            Db::Sqlite(pool) => sqlx::query("DELETE FROM apiKeys WHERE id = ?1").bind(id).execute(pool).await.map_err(|e| e.to_string())?.rows_affected(),
+            Db::Postgres(pool) => sqlx::query("DELETE FROM apiKeys WHERE id = $1").bind(id).persistent(false).execute(pool).await.map_err(|_| "Database delete error".to_string())?.rows_affected(),
+        };
+        Ok(affected > 0)
+    }
+
+    pub async fn validate_api_key(&self, key: &str) -> Result<bool, String> {
+        let row: Option<i64> = match self {
+            Db::Sqlite(pool) => sqlx::query_scalar("SELECT isActive FROM apiKeys WHERE key = ?1")
+                .bind(key).fetch_optional(pool).await.map_err(|e| e.to_string())?,
+            Db::Postgres(pool) => sqlx::query_scalar::<_, i32>("SELECT isActive FROM apiKeys WHERE key = $1")
+                .bind(key).persistent(false).fetch_optional(pool).await.map_err(|_| "Database read error".to_string())?.map(|v| v as i64),
+        };
+        Ok(row == Some(1))
+    }
+
+    // ─── Provider Connections ──────────────────────────────────────────────
+
+    pub async fn list_connections(&self) -> Result<Vec<Value>, String> {
+        let sql = "SELECT id, provider, authType AS auth_type, name, email, priority, isActive AS is_active, data, createdAt AS created_at, updatedAt AS updated_at FROM providerConnections ORDER BY COALESCE(priority, 999999) ASC, createdAt ASC";
+        match self {
+            Db::Sqlite(pool) => {
+                let rows = sqlx::query(sql).fetch_all(pool).await.map_err(|e| e.to_string())?;
+                Ok(rows.into_iter().map(sqlite_row_to_connection).collect())
+            }
+            Db::Postgres(pool) => {
+                let rows = sqlx::query(sql).persistent(false).fetch_all(pool).await.map_err(|_| "Database read error".to_string())?;
+                Ok(rows.into_iter().map(pg_row_to_connection).collect())
+            }
+        }
+    }
+
+    pub async fn get_connection_by_id(&self, id: &str) -> Result<Option<Value>, String> {
+        match self {
+            Db::Sqlite(pool) => {
+                let row = sqlx::query("SELECT id, provider, authType AS auth_type, name, email, priority, isActive AS is_active, data, createdAt AS created_at, updatedAt AS updated_at FROM providerConnections WHERE id = ?1")
+                    .bind(id).fetch_optional(pool).await.map_err(|e| e.to_string())?;
+                Ok(row.map(sqlite_row_to_connection))
+            }
+            Db::Postgres(pool) => {
+                let row = sqlx::query("SELECT id, provider, authType AS auth_type, name, email, priority, isActive AS is_active, data, createdAt AS created_at, updatedAt AS updated_at FROM providerConnections WHERE id = $1")
+                    .bind(id).persistent(false).fetch_optional(pool).await.map_err(|_| "Database read error".to_string())?;
+                Ok(row.map(pg_row_to_connection))
+            }
+        }
+    }
+
+    pub async fn upsert_connection(&self, conn: &Value) -> Result<(), String> {
+        let id = conn.get("id").and_then(|v| v.as_str()).unwrap_or_default();
+        let provider = conn.get("provider").and_then(|v| v.as_str()).unwrap_or_default();
+        let auth_type = conn.get("authType").and_then(|v| v.as_str()).unwrap_or("apikey");
+        let name = conn.get("name").and_then(|v| v.as_str());
+        let email = conn.get("email").and_then(|v| v.as_str());
+        let priority = conn.get("priority").and_then(|v| v.as_i64());
+        let is_active: i64 = if conn.get("isActive").and_then(|v| v.as_bool()).unwrap_or(true) { 1 } else { 0 };
+        let created_at = conn.get("createdAt").and_then(|v| v.as_str()).unwrap_or_default();
+        let updated_at = conn.get("updatedAt").and_then(|v| v.as_str()).unwrap_or_default();
+        let mut data_obj = conn.clone();
+        if let Some(m) = data_obj.as_object_mut() {
+            for k in ["id", "provider", "authType", "name", "email", "priority", "isActive", "createdAt", "updatedAt"] {
+                m.remove(k);
+            }
+        }
+        let data = serde_json::to_string(&data_obj).map_err(|e| e.to_string())?;
+
+        match self {
+            Db::Sqlite(pool) => {
+                sqlx::query("INSERT INTO providerConnections(id, provider, authType, name, email, priority, isActive, data, createdAt, updatedAt) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10) ON CONFLICT(id) DO UPDATE SET provider=excluded.provider, authType=excluded.authType, name=excluded.name, email=excluded.email, priority=excluded.priority, isActive=excluded.isActive, data=excluded.data, updatedAt=excluded.updatedAt")
+                    .bind(id).bind(provider).bind(auth_type).bind(name).bind(email).bind(priority).bind(is_active).bind(&data).bind(created_at).bind(updated_at)
+                    .execute(pool).await.map_err(|e| e.to_string())?;
+            }
+            Db::Postgres(pool) => {
+                sqlx::query("INSERT INTO providerConnections(id, provider, authType, name, email, priority, isActive, data, createdAt, updatedAt) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) ON CONFLICT(id) DO UPDATE SET provider=excluded.provider, authType=excluded.authType, name=excluded.name, email=excluded.email, priority=excluded.priority, isActive=excluded.isActive, data=excluded.data, updatedAt=excluded.updatedAt")
+                    .bind(id).bind(provider).bind(auth_type).bind(name).bind(email).bind(priority.map(|v| v as i32)).bind(is_active as i32).bind(&data).bind(created_at).bind(updated_at)
+                    .persistent(false).execute(pool).await.map_err(|_| "Database write error".to_string())?;
+            }
+        }
+        Ok(())
+    }
+
+    pub async fn delete_connection(&self, id: &str) -> Result<bool, String> {
+        let affected = match self {
+            Db::Sqlite(pool) => sqlx::query("DELETE FROM providerConnections WHERE id = ?1").bind(id).execute(pool).await.map_err(|e| e.to_string())?.rows_affected(),
+            Db::Postgres(pool) => sqlx::query("DELETE FROM providerConnections WHERE id = $1").bind(id).persistent(false).execute(pool).await.map_err(|_| "Database delete error".to_string())?.rows_affected(),
+        };
+        Ok(affected > 0)
+    }
+
+    // ─── Provider Nodes ────────────────────────────────────────────────────
+
+    pub async fn list_provider_nodes(&self) -> Result<Vec<Value>, String> {
+        let sql = "SELECT id, type, name, data, createdAt AS created_at, updatedAt AS updated_at FROM providerNodes ORDER BY createdAt ASC";
+        match self {
+            Db::Sqlite(pool) => {
+                let rows = sqlx::query(sql).fetch_all(pool).await.map_err(|e| e.to_string())?;
+                Ok(rows.into_iter().map(sqlite_row_to_node).collect())
+            }
+            Db::Postgres(pool) => {
+                let rows = sqlx::query(sql).persistent(false).fetch_all(pool).await.map_err(|_| "Database read error".to_string())?;
+                Ok(rows.into_iter().map(pg_row_to_node).collect())
+            }
+        }
+    }
+
+    pub async fn get_provider_node_by_id(&self, id: &str) -> Result<Option<Value>, String> {
+        match self {
+            Db::Sqlite(pool) => {
+                let row = sqlx::query("SELECT id, type, name, data, createdAt AS created_at, updatedAt AS updated_at FROM providerNodes WHERE id = ?1")
+                    .bind(id).fetch_optional(pool).await.map_err(|e| e.to_string())?;
+                Ok(row.map(sqlite_row_to_node))
+            }
+            Db::Postgres(pool) => {
+                let row = sqlx::query("SELECT id, type, name, data, createdAt AS created_at, updatedAt AS updated_at FROM providerNodes WHERE id = $1")
+                    .bind(id).persistent(false).fetch_optional(pool).await.map_err(|_| "Database read error".to_string())?;
+                Ok(row.map(pg_row_to_node))
+            }
+        }
+    }
+
+    pub async fn upsert_provider_node(&self, node: &Value) -> Result<(), String> {
+        let id = node.get("id").and_then(|v| v.as_str()).unwrap_or_default();
+        let node_type = node.get("type").and_then(|v| v.as_str()).unwrap_or("openai-compatible");
+        let name = node.get("name").and_then(|v| v.as_str()).unwrap_or_default();
+        let created_at = node.get("createdAt").and_then(|v| v.as_str()).unwrap_or_default();
+        let updated_at = node.get("updatedAt").and_then(|v| v.as_str()).unwrap_or_default();
+        let mut data_obj = node.clone();
+        if let Some(m) = data_obj.as_object_mut() {
+            for k in ["id", "type", "name", "createdAt", "updatedAt"] {
+                m.remove(k);
+            }
+        }
+        let data = serde_json::to_string(&data_obj).map_err(|e| e.to_string())?;
+        match self {
+            Db::Sqlite(pool) => {
+                sqlx::query("INSERT INTO providerNodes(id, type, name, data, createdAt, updatedAt) VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(id) DO UPDATE SET type=excluded.type, name=excluded.name, data=excluded.data, updatedAt=excluded.updatedAt")
+                    .bind(id).bind(node_type).bind(name).bind(&data).bind(created_at).bind(updated_at)
+                    .execute(pool).await.map_err(|e| e.to_string())?;
+            }
+            Db::Postgres(pool) => {
+                sqlx::query("INSERT INTO providerNodes(id, type, name, data, createdAt, updatedAt) VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT(id) DO UPDATE SET type=excluded.type, name=excluded.name, data=excluded.data, updatedAt=excluded.updatedAt")
+                    .bind(id).bind(node_type).bind(name).bind(&data).bind(created_at).bind(updated_at)
+                    .persistent(false).execute(pool).await.map_err(|_| "Database write error".to_string())?;
+            }
+        }
+        Ok(())
+    }
+
+    pub async fn delete_provider_node(&self, id: &str) -> Result<bool, String> {
+        let affected = match self {
+            Db::Sqlite(pool) => sqlx::query("DELETE FROM providerNodes WHERE id = ?1").bind(id).execute(pool).await.map_err(|e| e.to_string())?.rows_affected(),
+            Db::Postgres(pool) => sqlx::query("DELETE FROM providerNodes WHERE id = $1").bind(id).persistent(false).execute(pool).await.map_err(|_| "Database delete error".to_string())?.rows_affected(),
+        };
+        Ok(affected > 0)
+    }
+
+    // ─── Combos ────────────────────────────────────────────────────────────
+
+    pub async fn list_combos(&self) -> Result<Vec<Value>, String> {
+        let sql = "SELECT id, name, kind, models, strategy, stepCount AS step_count, createdAt AS created_at, updatedAt AS updated_at FROM combos ORDER BY createdAt ASC";
+        match self {
+            Db::Sqlite(pool) => {
+                let rows = sqlx::query(sql).fetch_all(pool).await.map_err(|e| e.to_string())?;
+                Ok(rows.into_iter().map(sqlite_row_to_combo).collect())
+            }
+            Db::Postgres(pool) => {
+                let rows = sqlx::query(sql).persistent(false).fetch_all(pool).await.map_err(|_| "Database read error".to_string())?;
+                Ok(rows.into_iter().map(pg_row_to_combo).collect())
+            }
+        }
+    }
+
+    pub async fn get_combo_by_id(&self, id: &str) -> Result<Option<Value>, String> {
+        match self {
+            Db::Sqlite(pool) => {
+                let row = sqlx::query("SELECT id, name, kind, models, strategy, stepCount AS step_count, createdAt AS created_at, updatedAt AS updated_at FROM combos WHERE id = ?1")
+                    .bind(id).fetch_optional(pool).await.map_err(|e| e.to_string())?;
+                Ok(row.map(sqlite_row_to_combo))
+            }
+            Db::Postgres(pool) => {
+                let row = sqlx::query("SELECT id, name, kind, models, strategy, stepCount AS step_count, createdAt AS created_at, updatedAt AS updated_at FROM combos WHERE id = $1")
+                    .bind(id).persistent(false).fetch_optional(pool).await.map_err(|_| "Database read error".to_string())?;
+                Ok(row.map(pg_row_to_combo))
+            }
+        }
+    }
+
+    pub async fn get_combo_by_name(&self, name: &str) -> Result<Option<Value>, String> {
+        match self {
+            Db::Sqlite(pool) => {
+                let row = sqlx::query("SELECT id, name, kind, models, strategy, stepCount AS step_count, createdAt AS created_at, updatedAt AS updated_at FROM combos WHERE name = ?1")
+                    .bind(name).fetch_optional(pool).await.map_err(|e| e.to_string())?;
+                Ok(row.map(sqlite_row_to_combo))
+            }
+            Db::Postgres(pool) => {
+                let row = sqlx::query("SELECT id, name, kind, models, strategy, stepCount AS step_count, createdAt AS created_at, updatedAt AS updated_at FROM combos WHERE name = $1")
+                    .bind(name).persistent(false).fetch_optional(pool).await.map_err(|_| "Database read error".to_string())?;
+                Ok(row.map(pg_row_to_combo))
+            }
+        }
+    }
+
+    pub async fn upsert_combo(&self, combo: &Value) -> Result<(), String> {
+        let id = combo.get("id").and_then(|v| v.as_str()).unwrap_or_default();
+        let name = combo.get("name").and_then(|v| v.as_str()).unwrap_or_default();
+        let kind = combo.get("kind").and_then(|v| v.as_str());
+        let models = serde_json::to_string(combo.get("models").unwrap_or(&json!([]))).map_err(|e| e.to_string())?;
+        let strategy = combo.get("strategy").and_then(|v| v.as_str()).unwrap_or("priority");
+        let step_count = combo.get("stepCount").and_then(|v| v.as_i64()).unwrap_or(1).max(1);
+        let created_at = combo.get("createdAt").and_then(|v| v.as_str()).unwrap_or_default();
+        let updated_at = combo.get("updatedAt").and_then(|v| v.as_str()).unwrap_or_default();
+
+        match self {
+            Db::Sqlite(pool) => {
+                sqlx::query("INSERT INTO combos(id, name, kind, models, strategy, stepCount, createdAt, updatedAt) VALUES(?1,?2,?3,?4,?5,?6,?7,?8) ON CONFLICT(id) DO UPDATE SET name=excluded.name, kind=excluded.kind, models=excluded.models, strategy=excluded.strategy, stepCount=excluded.stepCount, updatedAt=excluded.updatedAt")
+                    .bind(id).bind(name).bind(kind).bind(&models).bind(strategy).bind(step_count).bind(created_at).bind(updated_at)
+                    .execute(pool).await.map_err(|e| e.to_string())?;
+            }
+            Db::Postgres(pool) => {
+                sqlx::query("INSERT INTO combos(id, name, kind, models, strategy, stepCount, createdAt, updatedAt) VALUES($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT(id) DO UPDATE SET name=excluded.name, kind=excluded.kind, models=excluded.models, strategy=excluded.strategy, stepCount=excluded.stepCount, updatedAt=excluded.updatedAt")
+                    .bind(id).bind(name).bind(kind).bind(&models).bind(strategy).bind(step_count as i32).bind(created_at).bind(updated_at)
+                    .persistent(false).execute(pool).await.map_err(|_| "Database write error".to_string())?;
+            }
+        }
+        Ok(())
+    }
+
+    pub async fn delete_combo(&self, id: &str) -> Result<bool, String> {
+        let affected = match self {
+            Db::Sqlite(pool) => sqlx::query("DELETE FROM combos WHERE id = ?1").bind(id).execute(pool).await.map_err(|e| e.to_string())?.rows_affected(),
+            Db::Postgres(pool) => sqlx::query("DELETE FROM combos WHERE id = $1").bind(id).persistent(false).execute(pool).await.map_err(|_| "Database delete error".to_string())?.rows_affected(),
+        };
+        Ok(affected > 0)
+    }
+
+    // ─── Usage History & Request Details ───────────────────────────────────
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn record_usage(
+        &self,
+        timestamp: &str,
+        provider: &str,
+        model: &str,
+        connection_id: Option<&str>,
+        api_key: Option<&str>,
+        endpoint: &str,
+        prompt_tokens: i64,
+        completion_tokens: i64,
+        cost: f64,
+        status: &str,
+        tokens_json: &str,
+        meta_json: &str,
+    ) -> Result<(), String> {
+        // Never persist raw API keys in usage logs — store masked prefix only.
+        let masked_key = api_key.map(|k| {
+            if k.len() > 10 {
+                format!("{}...{}", &k[..6], &k[k.len() - 4..])
+            } else {
+                "***".to_string()
+            }
+        });
+        match self {
+            Db::Sqlite(pool) => {
+                sqlx::query("INSERT INTO usageHistory(timestamp, provider, model, connectionId, apiKey, endpoint, promptTokens, completionTokens, cost, status, tokens, meta) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)")
+                    .bind(timestamp).bind(provider).bind(model).bind(connection_id).bind(masked_key.as_deref()).bind(endpoint)
+                    .bind(prompt_tokens).bind(completion_tokens).bind(cost).bind(status).bind(tokens_json).bind(meta_json)
+                    .execute(pool).await.map_err(|e| e.to_string())?;
+            }
+            Db::Postgres(pool) => {
+                sqlx::query("INSERT INTO usageHistory(timestamp, provider, model, connectionId, apiKey, endpoint, promptTokens, completionTokens, cost, status, tokens, meta) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)")
+                    .bind(timestamp).bind(provider).bind(model).bind(connection_id).bind(masked_key.as_deref()).bind(endpoint)
+                    .bind(prompt_tokens as i32).bind(completion_tokens as i32).bind(cost).bind(status).bind(tokens_json).bind(meta_json)
+                    .persistent(false).execute(pool).await.map_err(|_| "Database write error".to_string())?;
+            }
+        }
+        Ok(())
+    }
+
+    pub async fn list_usage_since(&self, since_iso: Option<&str>, limit: i64) -> Result<Vec<Value>, String> {
+        let clamped = limit.clamp(1, 5000);
+        match self {
+            Db::Sqlite(pool) => {
+                let rows = if let Some(since) = since_iso {
+                    sqlx::query("SELECT id, timestamp, provider, model, connectionId AS connection_id, endpoint, promptTokens AS prompt_tokens, completionTokens AS completion_tokens, cost, status, tokens, meta FROM usageHistory WHERE timestamp >= ?1 ORDER BY timestamp DESC LIMIT ?2")
+                        .bind(since).bind(clamped).fetch_all(pool).await.map_err(|e| e.to_string())?
+                } else {
+                    sqlx::query("SELECT id, timestamp, provider, model, connectionId AS connection_id, endpoint, promptTokens AS prompt_tokens, completionTokens AS completion_tokens, cost, status, tokens, meta FROM usageHistory ORDER BY timestamp DESC LIMIT ?1")
+                        .bind(clamped).fetch_all(pool).await.map_err(|e| e.to_string())?
+                };
+                Ok(rows.into_iter().map(sqlite_row_to_usage).collect())
+            }
+            Db::Postgres(pool) => {
+                let rows = if let Some(since) = since_iso {
+                    sqlx::query("SELECT id, timestamp, provider, model, connectionId AS connection_id, endpoint, promptTokens AS prompt_tokens, completionTokens AS completion_tokens, cost, status, tokens, meta FROM usageHistory WHERE timestamp >= $1 ORDER BY timestamp DESC LIMIT $2")
+                        .bind(since).bind(clamped).persistent(false).fetch_all(pool).await.map_err(|_| "Database read error".to_string())?
+                } else {
+                    sqlx::query("SELECT id, timestamp, provider, model, connectionId AS connection_id, endpoint, promptTokens AS prompt_tokens, completionTokens AS completion_tokens, cost, status, tokens, meta FROM usageHistory ORDER BY timestamp DESC LIMIT $1")
+                        .bind(clamped).persistent(false).fetch_all(pool).await.map_err(|_| "Database read error".to_string())?
+                };
+                Ok(rows.into_iter().map(pg_row_to_usage).collect())
+            }
+        }
+    }
+
+    pub async fn list_request_details(&self, limit: i64) -> Result<Vec<Value>, String> {
+        let clamped = limit.clamp(1, 500);
+        match self {
+            Db::Sqlite(pool) => {
+                let rows = sqlx::query("SELECT id, timestamp, provider, model, connectionId AS connection_id, status, data FROM requestDetails ORDER BY timestamp DESC LIMIT ?1")
+                    .bind(clamped).fetch_all(pool).await.map_err(|e| e.to_string())?;
+                Ok(rows.into_iter().map(sqlite_row_to_req_detail).collect())
+            }
+            Db::Postgres(pool) => {
+                let rows = sqlx::query("SELECT id, timestamp, provider, model, connectionId AS connection_id, status, data FROM requestDetails ORDER BY timestamp DESC LIMIT $1")
+                    .bind(clamped).persistent(false).fetch_all(pool).await.map_err(|_| "Database read error".to_string())?;
+                Ok(rows.into_iter().map(pg_row_to_req_detail).collect())
+            }
+        }
+    }
+
+    // ─── Proxy Pools ──────────────────────────────────────────────────────────
+
+    pub async fn list_proxy_pools(&self, is_active: Option<bool>) -> Result<Vec<Value>, String> {
+        let rows: Vec<Value> = match self {
+            Db::Sqlite(pool) => {
+                let rs = sqlx::query("SELECT id, isActive AS is_active, testStatus AS test_status, data, createdAt AS created_at, updatedAt AS updated_at FROM proxyPools ORDER BY createdAt DESC")
+                    .fetch_all(pool).await.map_err(|e| e.to_string())?;
+                rs.into_iter().map(|r| {
+                    let data = r.try_get::<String, _>("data").unwrap_or_else(|_| "{}".into());
+                    let active: i64 = r.try_get("is_active").unwrap_or(1);
+                    merge_data_into_obj(json!({
+                        "id": r.try_get::<String, _>("id").unwrap_or_default(),
+                        "isActive": active == 1,
+                        "testStatus": r.try_get::<Option<String>, _>("test_status").ok().flatten(),
+                        "createdAt": r.try_get::<String, _>("created_at").unwrap_or_default(),
+                        "updatedAt": r.try_get::<String, _>("updated_at").unwrap_or_default(),
+                    }), &data)
+                }).collect()
+            }
+            Db::Postgres(pool) => {
+                let rs = sqlx::query("SELECT id, isActive AS is_active, testStatus AS test_status, data, createdAt AS created_at, updatedAt AS updated_at FROM proxyPools ORDER BY createdAt DESC")
+                    .persistent(false).fetch_all(pool).await.map_err(|_| "Database read error".to_string())?;
+                rs.into_iter().map(|r| {
+                    let data = r.try_get::<String, _>("data").unwrap_or_else(|_| "{}".into());
+                    let active: i32 = r.try_get("is_active").unwrap_or(1);
+                    merge_data_into_obj(json!({
+                        "id": r.try_get::<String, _>("id").unwrap_or_default(),
+                        "isActive": active == 1,
+                        "testStatus": r.try_get::<Option<String>, _>("test_status").ok().flatten(),
+                        "createdAt": r.try_get::<String, _>("created_at").unwrap_or_default(),
+                        "updatedAt": r.try_get::<String, _>("updated_at").unwrap_or_default(),
+                    }), &data)
+                }).collect()
+            }
+        };
+        if let Some(want) = is_active {
+            Ok(rows
+                .into_iter()
+                .filter(|v| v.get("isActive").and_then(|b| b.as_bool()).unwrap_or(true) == want)
+                .collect())
+        } else {
+            Ok(rows)
+        }
+    }
+
+    pub async fn get_proxy_pool_by_id(&self, id: &str) -> Result<Option<Value>, String> {
+        let all = self.list_proxy_pools(None).await?;
+        Ok(all
+            .into_iter()
+            .find(|p| p.get("id").and_then(|v| v.as_str()) == Some(id)))
+    }
+
+    pub async fn upsert_proxy_pool(&self, obj: &Value) -> Result<(), String> {
+        let id = obj.get("id").and_then(|v| v.as_str()).unwrap_or("");
+        let is_active = if obj.get("isActive").and_then(|v| v.as_bool()).unwrap_or(true) { 1 } else { 0 };
+        let test_status = obj.get("testStatus").and_then(|v| v.as_str());
+        let now = chrono::Utc::now().to_rfc3339();
+        let created_at = obj.get("createdAt").and_then(|v| v.as_str()).unwrap_or(&now);
+        let updated_at = obj.get("updatedAt").and_then(|v| v.as_str()).unwrap_or(&now);
+        let data = serde_json::to_string(obj).map_err(|e| e.to_string())?;
+        match self {
+            Db::Sqlite(pool) => {
+                sqlx::query(
+                    "INSERT INTO proxyPools(id, isActive, testStatus, data, createdAt, updatedAt) VALUES(?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT(id) DO UPDATE SET isActive = excluded.isActive, testStatus = excluded.testStatus, data = excluded.data, updatedAt = excluded.updatedAt",
+                )
+                .bind(id)
+                .bind(is_active)
+                .bind(test_status)
+                .bind(&data)
+                .bind(created_at)
+                .bind(updated_at)
+                .execute(pool)
+                .await
+                .map_err(|e| e.to_string())?;
+            }
+            Db::Postgres(pool) => {
+                sqlx::query(
+                    "INSERT INTO proxyPools(id, isActive, testStatus, data, createdAt, updatedAt) VALUES($1, $2, $3, $4, $5, $6) ON CONFLICT(id) DO UPDATE SET isActive = excluded.isActive, testStatus = excluded.testStatus, data = excluded.data, updatedAt = excluded.updatedAt",
+                )
+                .bind(id)
+                .bind(is_active)
+                .bind(test_status)
+                .bind(&data)
+                .bind(created_at)
+                .bind(updated_at)
+                .persistent(false)
+                .execute(pool)
+                .await
+                .map_err(|_| "Database write error".to_string())?;
+            }
+        }
+        Ok(())
+    }
+
+    pub async fn delete_proxy_pool(&self, id: &str) -> Result<bool, String> {
+        let affected = match self {
+            Db::Sqlite(pool) => sqlx::query("DELETE FROM proxyPools WHERE id = ?1")
+                .bind(id)
+                .execute(pool)
+                .await
+                .map_err(|e| e.to_string())?
+                .rows_affected(),
+            Db::Postgres(pool) => sqlx::query("DELETE FROM proxyPools WHERE id = $1")
+                .bind(id)
+                .persistent(false)
+                .execute(pool)
+                .await
+                .map_err(|_| "Database delete error".to_string())?
+                .rows_affected(),
+        };
+        Ok(affected > 0)
+    }
+
+    // ─── Ammail OTPs ──────────────────────────────────────────────────────────
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn insert_ammail_otp(
+        &self,
+        address: &str,
+        alias: &str,
+        domain: &str,
+        sender: &str,
+        subject: &str,
+        otp_code: &str,
+        verify_url: &str,
+        body_text: &str,
+        body_html: &str,
+        message_short_id: &str,
+        raw_event_json: &str,
+    ) -> Result<(), String> {
+        let received_at = chrono::Utc::now().timestamp();
+        let raw_truncated: String = raw_event_json.chars().take(32000).collect();
+        match self {
+            Db::Sqlite(pool) => {
+                sqlx::query(
+                    "INSERT INTO ammailOtps (address, alias, domain, sender, subject, otpCode, verifyUrl, bodyText, bodyHtml, messageShortId, rawEventJson, receivedAt, usedAt) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 0)",
+                )
+                .bind(address)
+                .bind(alias)
+                .bind(domain)
+                .bind(sender)
+                .bind(subject)
+                .bind(otp_code)
+                .bind(verify_url)
+                .bind(body_text)
+                .bind(body_html)
+                .bind(message_short_id)
+                .bind(&raw_truncated)
+                .bind(received_at)
+                .execute(pool)
+                .await
+                .map_err(|e| e.to_string())?;
+            }
+            Db::Postgres(pool) => {
+                sqlx::query(
+                    "INSERT INTO ammailOtps (address, alias, domain, sender, subject, otpCode, verifyUrl, bodyText, bodyHtml, messageShortId, rawEventJson, receivedAt, usedAt) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, 0)",
+                )
+                .bind(address)
+                .bind(alias)
+                .bind(domain)
+                .bind(sender)
+                .bind(subject)
+                .bind(otp_code)
+                .bind(verify_url)
+                .bind(body_text)
+                .bind(body_html)
+                .bind(message_short_id)
+                .bind(&raw_truncated)
+                .bind(received_at as i32)
+                .persistent(false)
+                .execute(pool)
+                .await
+                .map_err(|_| "Database write error".to_string())?;
+            }
+        }
+        Ok(())
+    }
+
+    pub async fn list_ammail_otps(&self, limit: i64) -> Result<Vec<Value>, String> {
+        let clamped = limit.clamp(1, 500);
+        match self {
+            Db::Sqlite(pool) => {
+                let rows = sqlx::query(
+                    "SELECT id, address, alias, domain, sender, subject, otpCode AS otp_code, verifyUrl AS verify_url, bodyText AS body_text, bodyHtml AS body_html, messageShortId AS message_short_id, receivedAt AS received_at, usedAt AS used_at FROM ammailOtps ORDER BY receivedAt DESC LIMIT ?1",
+                )
+                .bind(clamped)
+                .fetch_all(pool)
+                .await
+                .map_err(|e| e.to_string())?;
+                Ok(rows
+                    .into_iter()
+                    .map(|r| {
+                        json!({
+                            "id": r.try_get::<i64, _>("id").unwrap_or(0),
+                            "address": r.try_get::<String, _>("address").unwrap_or_default(),
+                            "alias": r.try_get::<String, _>("alias").unwrap_or_default(),
+                            "domain": r.try_get::<Option<String>, _>("domain").ok().flatten().unwrap_or_default(),
+                            "sender": r.try_get::<Option<String>, _>("sender").ok().flatten().unwrap_or_default(),
+                            "subject": r.try_get::<Option<String>, _>("subject").ok().flatten().unwrap_or_default(),
+                            "otpCode": r.try_get::<Option<String>, _>("otp_code").ok().flatten().unwrap_or_default(),
+                            "verifyUrl": r.try_get::<Option<String>, _>("verify_url").ok().flatten().unwrap_or_default(),
+                            "bodyText": r.try_get::<Option<String>, _>("body_text").ok().flatten().unwrap_or_default(),
+                            "bodyHtml": r.try_get::<Option<String>, _>("body_html").ok().flatten().unwrap_or_default(),
+                            "messageShortId": r.try_get::<Option<String>, _>("message_short_id").ok().flatten().unwrap_or_default(),
+                            "receivedAt": r.try_get::<i64, _>("received_at").unwrap_or(0),
+                            "usedAt": r.try_get::<i64, _>("used_at").unwrap_or(0),
+                        })
+                    })
+                    .collect())
+            }
+            Db::Postgres(pool) => {
+                let rows = sqlx::query(
+                    "SELECT id, address, alias, domain, sender, subject, otpCode AS otp_code, verifyUrl AS verify_url, bodyText AS body_text, bodyHtml AS body_html, messageShortId AS message_short_id, receivedAt AS received_at, usedAt AS used_at FROM ammailOtps ORDER BY receivedAt DESC LIMIT $1",
+                )
+                .bind(clamped)
+                .persistent(false)
+                .fetch_all(pool)
+                .await
+                .map_err(|_| "Database read error".to_string())?;
+                Ok(rows
+                    .into_iter()
+                    .map(|r| {
+                        json!({
+                            "id": r.try_get::<i32, _>("id").unwrap_or(0) as i64,
+                            "address": r.try_get::<String, _>("address").unwrap_or_default(),
+                            "alias": r.try_get::<String, _>("alias").unwrap_or_default(),
+                            "domain": r.try_get::<Option<String>, _>("domain").ok().flatten().unwrap_or_default(),
+                            "sender": r.try_get::<Option<String>, _>("sender").ok().flatten().unwrap_or_default(),
+                            "subject": r.try_get::<Option<String>, _>("subject").ok().flatten().unwrap_or_default(),
+                            "otpCode": r.try_get::<Option<String>, _>("otp_code").ok().flatten().unwrap_or_default(),
+                            "verifyUrl": r.try_get::<Option<String>, _>("verify_url").ok().flatten().unwrap_or_default(),
+                            "bodyText": r.try_get::<Option<String>, _>("body_text").ok().flatten().unwrap_or_default(),
+                            "bodyHtml": r.try_get::<Option<String>, _>("body_html").ok().flatten().unwrap_or_default(),
+                            "messageShortId": r.try_get::<Option<String>, _>("message_short_id").ok().flatten().unwrap_or_default(),
+                            "receivedAt": r.try_get::<i32, _>("received_at").unwrap_or(0) as i64,
+                            "usedAt": r.try_get::<i32, _>("used_at").unwrap_or(0) as i64,
+                        })
+                    })
+                    .collect())
+            }
+        }
+    }
+
+    pub async fn get_ammail_otp(&self, id: i64) -> Result<Option<Value>, String> {
+        match self {
+            Db::Sqlite(pool) => {
+                let row = sqlx::query(
+                    "SELECT id, address, alias, domain, sender, subject, otpCode AS otp_code, verifyUrl AS verify_url, bodyText AS body_text, bodyHtml AS body_html, messageShortId AS message_short_id, receivedAt AS received_at, usedAt AS used_at FROM ammailOtps WHERE id = ?1",
+                )
+                .bind(id)
+                .fetch_optional(pool)
+                .await
+                .map_err(|e| e.to_string())?;
+                Ok(row.map(|r| {
+                    json!({
+                        "id": r.try_get::<i64, _>("id").unwrap_or(0),
+                        "address": r.try_get::<String, _>("address").unwrap_or_default(),
+                        "alias": r.try_get::<String, _>("alias").unwrap_or_default(),
+                        "domain": r.try_get::<Option<String>, _>("domain").ok().flatten().unwrap_or_default(),
+                        "sender": r.try_get::<Option<String>, _>("sender").ok().flatten().unwrap_or_default(),
+                        "subject": r.try_get::<Option<String>, _>("subject").ok().flatten().unwrap_or_default(),
+                        "otpCode": r.try_get::<Option<String>, _>("otp_code").ok().flatten().unwrap_or_default(),
+                        "verifyUrl": r.try_get::<Option<String>, _>("verify_url").ok().flatten().unwrap_or_default(),
+                        "bodyText": r.try_get::<Option<String>, _>("body_text").ok().flatten().unwrap_or_default(),
+                        "bodyHtml": r.try_get::<Option<String>, _>("body_html").ok().flatten().unwrap_or_default(),
+                        "messageShortId": r.try_get::<Option<String>, _>("message_short_id").ok().flatten().unwrap_or_default(),
+                        "receivedAt": r.try_get::<i64, _>("received_at").unwrap_or(0),
+                        "usedAt": r.try_get::<i64, _>("used_at").unwrap_or(0),
+                    })
+                }))
+            }
+            Db::Postgres(pool) => {
+                let row = sqlx::query(
+                    "SELECT id, address, alias, domain, sender, subject, otpCode AS otp_code, verifyUrl AS verify_url, bodyText AS body_text, bodyHtml AS body_html, messageShortId AS message_short_id, receivedAt AS received_at, usedAt AS used_at FROM ammailOtps WHERE id = $1",
+                )
+                .bind(id as i32)
+                .persistent(false)
+                .fetch_optional(pool)
+                .await
+                .map_err(|_| "Database read error".to_string())?;
+                Ok(row.map(|r| {
+                    json!({
+                        "id": r.try_get::<i32, _>("id").unwrap_or(0) as i64,
+                        "address": r.try_get::<String, _>("address").unwrap_or_default(),
+                        "alias": r.try_get::<String, _>("alias").unwrap_or_default(),
+                        "domain": r.try_get::<Option<String>, _>("domain").ok().flatten().unwrap_or_default(),
+                        "sender": r.try_get::<Option<String>, _>("sender").ok().flatten().unwrap_or_default(),
+                        "subject": r.try_get::<Option<String>, _>("subject").ok().flatten().unwrap_or_default(),
+                        "otpCode": r.try_get::<Option<String>, _>("otp_code").ok().flatten().unwrap_or_default(),
+                        "verifyUrl": r.try_get::<Option<String>, _>("verify_url").ok().flatten().unwrap_or_default(),
+                        "bodyText": r.try_get::<Option<String>, _>("body_text").ok().flatten().unwrap_or_default(),
+                        "bodyHtml": r.try_get::<Option<String>, _>("body_html").ok().flatten().unwrap_or_default(),
+                        "messageShortId": r.try_get::<Option<String>, _>("message_short_id").ok().flatten().unwrap_or_default(),
+                        "receivedAt": r.try_get::<i32, _>("received_at").unwrap_or(0) as i64,
+                        "usedAt": r.try_get::<i32, _>("used_at").unwrap_or(0) as i64,
+                    })
+                }))
+            }
+        }
+    }
+
+    pub async fn mark_ammail_otp_used(&self, id: i64) -> Result<i64, String> {
+        let now = chrono::Utc::now().timestamp();
+        match self {
+            Db::Sqlite(pool) => {
+                sqlx::query("UPDATE ammailOtps SET usedAt = ?1 WHERE id = ?2")
+                    .bind(now)
+                    .bind(id)
+                    .execute(pool)
+                    .await
+                    .map_err(|e| e.to_string())?;
+            }
+            Db::Postgres(pool) => {
+                sqlx::query("UPDATE ammailOtps SET usedAt = $1 WHERE id = $2")
+                    .bind(now as i32)
+                    .bind(id as i32)
+                    .persistent(false)
+                    .execute(pool)
+                    .await
+                    .map_err(|_| "Database write error".to_string())?;
+            }
+        }
+        Ok(now)
+    }
+
+    pub async fn delete_ammail_otp(&self, id: i64) -> Result<(), String> {
+        match self {
+            Db::Sqlite(pool) => {
+                sqlx::query("DELETE FROM ammailOtps WHERE id = ?1")
+                    .bind(id)
+                    .execute(pool)
+                    .await
+                    .map_err(|e| e.to_string())?;
+            }
+            Db::Postgres(pool) => {
+                sqlx::query("DELETE FROM ammailOtps WHERE id = $1")
+                    .bind(id as i32)
+                    .persistent(false)
+                    .execute(pool)
+                    .await
+                    .map_err(|_| "Database delete error".to_string())?;
+            }
+        }
+        Ok(())
+    }
+
+    pub async fn delete_ammail_otps_bulk(
+        &self,
+        address: Option<&str>,
+        alias: Option<&str>,
+        folder: Option<&str>,
+    ) -> Result<(), String> {
+        let addr_lc = address.map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty());
+        let alias_lc = alias.map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty());
+        let folder_clause = match folder.unwrap_or("") {
+            "unread" => Some("usedAt = 0"),
+            "read" => Some("usedAt > 0"),
+            "otp" => Some("otpCode IS NOT NULL AND otpCode != ''"),
+            _ => None,
+        };
+        match self {
+            Db::Sqlite(pool) => {
+                let mut conds: Vec<String> = Vec::new();
+                let mut idx = 1usize;
+                if addr_lc.is_some() {
+                    conds.push(format!("LOWER(address) = ?{idx}"));
+                    idx += 1;
+                }
+                if alias_lc.is_some() {
+                    conds.push(format!("LOWER(alias) = ?{idx}"));
+                }
+                if let Some(fc) = folder_clause {
+                    conds.push(fc.to_string());
+                }
+                let sql = if conds.is_empty() {
+                    "DELETE FROM ammailOtps".to_string()
+                } else {
+                    format!("DELETE FROM ammailOtps WHERE {}", conds.join(" AND "))
+                };
+                let mut q = sqlx::query(&sql);
+                if let Some(ref a) = addr_lc {
+                    q = q.bind(a);
+                }
+                if let Some(ref al) = alias_lc {
+                    q = q.bind(al);
+                }
+                q.execute(pool).await.map_err(|e| e.to_string())?;
+            }
+            Db::Postgres(pool) => {
+                let mut conds: Vec<String> = Vec::new();
+                let mut idx = 1usize;
+                if addr_lc.is_some() {
+                    conds.push(format!("LOWER(address) = ${idx}"));
+                    idx += 1;
+                }
+                if alias_lc.is_some() {
+                    conds.push(format!("LOWER(alias) = ${idx}"));
+                }
+                if let Some(fc) = folder_clause {
+                    conds.push(fc.to_string());
+                }
+                let sql = if conds.is_empty() {
+                    "DELETE FROM ammailOtps".to_string()
+                } else {
+                    format!("DELETE FROM ammailOtps WHERE {}", conds.join(" AND "))
+                };
+                let mut q = sqlx::query(&sql);
+                if let Some(ref a) = addr_lc {
+                    q = q.bind(a);
+                }
+                if let Some(ref al) = alias_lc {
+                    q = q.bind(al);
+                }
+                q.persistent(false)
+                    .execute(pool)
+                    .await
+                    .map_err(|_| "Database delete error".to_string())?;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn sqlite_row_to_api_key(row: SqliteRow) -> Value {
+    let active: i64 = row.try_get("is_active").unwrap_or(1);
+    json!({
+        "id": row.try_get::<String, _>("id").unwrap_or_default(),
+        "key": row.try_get::<String, _>("key").unwrap_or_default(),
+        "name": row.try_get::<Option<String>, _>("name").ok().flatten(),
+        "machineId": row.try_get::<Option<String>, _>("machine_id").ok().flatten(),
+        "isActive": active == 1,
+        "createdAt": row.try_get::<String, _>("created_at").unwrap_or_default(),
+    })
+}
+
+fn pg_row_to_api_key(row: PgRow) -> Value {
+    let active: i32 = row.try_get("is_active").unwrap_or(1);
+    json!({
+        "id": row.try_get::<String, _>("id").unwrap_or_default(),
+        "key": row.try_get::<String, _>("key").unwrap_or_default(),
+        "name": row.try_get::<Option<String>, _>("name").ok().flatten(),
+        "machineId": row.try_get::<Option<String>, _>("machine_id").ok().flatten(),
+        "isActive": active == 1,
+        "createdAt": row.try_get::<String, _>("created_at").unwrap_or_default(),
+    })
+}
+
+fn merge_data_into_obj(mut base: Value, data_str: &str) -> Value {
+    if let (Some(base_map), Ok(Value::Object(extra))) =
+        (base.as_object_mut(), serde_json::from_str::<Value>(data_str))
+    {
+        for (k, v) in extra {
+            base_map.entry(k).or_insert(v);
+        }
+    }
+    base
+}
+
+fn sqlite_row_to_connection(row: SqliteRow) -> Value {
+    let data = row.try_get::<String, _>("data").unwrap_or_else(|_| "{}".into());
+    let active: i64 = row.try_get("is_active").unwrap_or(1);
+    merge_data_into_obj(
+        json!({
+            "id": row.try_get::<String, _>("id").unwrap_or_default(),
+            "provider": row.try_get::<String, _>("provider").unwrap_or_default(),
+            "authType": row.try_get::<String, _>("auth_type").unwrap_or_default(),
+            "name": row.try_get::<Option<String>, _>("name").ok().flatten(),
+            "email": row.try_get::<Option<String>, _>("email").ok().flatten(),
+            "priority": row.try_get::<Option<i64>, _>("priority").ok().flatten(),
+            "isActive": active == 1,
+            "createdAt": row.try_get::<String, _>("created_at").unwrap_or_default(),
+            "updatedAt": row.try_get::<String, _>("updated_at").unwrap_or_default(),
+        }),
+        &data,
+    )
+}
+
+fn pg_row_to_connection(row: PgRow) -> Value {
+    let data = row.try_get::<String, _>("data").unwrap_or_else(|_| "{}".into());
+    let active: i32 = row.try_get("is_active").unwrap_or(1);
+    let priority: Option<i32> = row.try_get("priority").ok().flatten();
+    merge_data_into_obj(
+        json!({
+            "id": row.try_get::<String, _>("id").unwrap_or_default(),
+            "provider": row.try_get::<String, _>("provider").unwrap_or_default(),
+            "authType": row.try_get::<String, _>("auth_type").unwrap_or_default(),
+            "name": row.try_get::<Option<String>, _>("name").ok().flatten(),
+            "email": row.try_get::<Option<String>, _>("email").ok().flatten(),
+            "priority": priority.map(|p| p as i64),
+            "isActive": active == 1,
+            "createdAt": row.try_get::<String, _>("created_at").unwrap_or_default(),
+            "updatedAt": row.try_get::<String, _>("updated_at").unwrap_or_default(),
+        }),
+        &data,
+    )
+}
+
+fn sqlite_row_to_node(row: SqliteRow) -> Value {
+    let data = row.try_get::<String, _>("data").unwrap_or_else(|_| "{}".into());
+    merge_data_into_obj(
+        json!({
+            "id": row.try_get::<String, _>("id").unwrap_or_default(),
+            "type": row.try_get::<Option<String>, _>("type").ok().flatten(),
+            "name": row.try_get::<Option<String>, _>("name").ok().flatten(),
+            "createdAt": row.try_get::<String, _>("created_at").unwrap_or_default(),
+            "updatedAt": row.try_get::<String, _>("updated_at").unwrap_or_default(),
+        }),
+        &data,
+    )
+}
+
+fn pg_row_to_node(row: PgRow) -> Value {
+    let data = row.try_get::<String, _>("data").unwrap_or_else(|_| "{}".into());
+    merge_data_into_obj(
+        json!({
+            "id": row.try_get::<String, _>("id").unwrap_or_default(),
+            "type": row.try_get::<Option<String>, _>("type").ok().flatten(),
+            "name": row.try_get::<Option<String>, _>("name").ok().flatten(),
+            "createdAt": row.try_get::<String, _>("created_at").unwrap_or_default(),
+            "updatedAt": row.try_get::<String, _>("updated_at").unwrap_or_default(),
+        }),
+        &data,
+    )
+}
+
+fn sqlite_row_to_combo(row: SqliteRow) -> Value {
+    let models_raw = row.try_get::<String, _>("models").unwrap_or_else(|_| "[]".into());
+    let models: Value = serde_json::from_str(&models_raw).unwrap_or_else(|_| json!([]));
+    let step: i64 = row.try_get("step_count").unwrap_or(1);
+    json!({
+        "id": row.try_get::<String, _>("id").unwrap_or_default(),
+        "name": row.try_get::<String, _>("name").unwrap_or_default(),
+        "kind": row.try_get::<Option<String>, _>("kind").ok().flatten(),
+        "models": models,
+        "strategy": row.try_get::<String, _>("strategy").unwrap_or_else(|_| "priority".into()),
+        "stepCount": step.max(1),
+        "createdAt": row.try_get::<String, _>("created_at").unwrap_or_default(),
+        "updatedAt": row.try_get::<String, _>("updated_at").unwrap_or_default(),
+    })
+}
+
+fn pg_row_to_combo(row: PgRow) -> Value {
+    let models_raw = row.try_get::<String, _>("models").unwrap_or_else(|_| "[]".into());
+    let models: Value = serde_json::from_str(&models_raw).unwrap_or_else(|_| json!([]));
+    let step: i32 = row.try_get("step_count").unwrap_or(1);
+    json!({
+        "id": row.try_get::<String, _>("id").unwrap_or_default(),
+        "name": row.try_get::<String, _>("name").unwrap_or_default(),
+        "kind": row.try_get::<Option<String>, _>("kind").ok().flatten(),
+        "models": models,
+        "strategy": row.try_get::<String, _>("strategy").unwrap_or_else(|_| "priority".into()),
+        "stepCount": (step as i64).max(1),
+        "createdAt": row.try_get::<String, _>("created_at").unwrap_or_default(),
+        "updatedAt": row.try_get::<String, _>("updated_at").unwrap_or_default(),
+    })
+}
+
+fn sqlite_row_to_usage(row: SqliteRow) -> Value {
+    let tokens_raw = row.try_get::<Option<String>, _>("tokens").ok().flatten().unwrap_or_else(|| "{}".into());
+    let meta_raw = row.try_get::<Option<String>, _>("meta").ok().flatten().unwrap_or_else(|| "{}".into());
+    json!({
+        "id": row.try_get::<i64, _>("id").unwrap_or(0),
+        "timestamp": row.try_get::<String, _>("timestamp").unwrap_or_default(),
+        "provider": row.try_get::<Option<String>, _>("provider").ok().flatten(),
+        "model": row.try_get::<Option<String>, _>("model").ok().flatten(),
+        "connectionId": row.try_get::<Option<String>, _>("connection_id").ok().flatten(),
+        "endpoint": row.try_get::<Option<String>, _>("endpoint").ok().flatten(),
+        "promptTokens": row.try_get::<i64, _>("prompt_tokens").unwrap_or(0),
+        "completionTokens": row.try_get::<i64, _>("completion_tokens").unwrap_or(0),
+        "cost": row.try_get::<f64, _>("cost").unwrap_or(0.0),
+        "status": row.try_get::<Option<String>, _>("status").ok().flatten(),
+        "tokens": serde_json::from_str::<Value>(&tokens_raw).unwrap_or_else(|_| json!({})),
+        "meta": serde_json::from_str::<Value>(&meta_raw).unwrap_or_else(|_| json!({})),
+    })
+}
+
+fn pg_row_to_usage(row: PgRow) -> Value {
+    let tokens_raw = row.try_get::<Option<String>, _>("tokens").ok().flatten().unwrap_or_else(|| "{}".into());
+    let meta_raw = row.try_get::<Option<String>, _>("meta").ok().flatten().unwrap_or_else(|| "{}".into());
+    json!({
+        "id": row.try_get::<i32, _>("id").unwrap_or(0),
+        "timestamp": row.try_get::<String, _>("timestamp").unwrap_or_default(),
+        "provider": row.try_get::<Option<String>, _>("provider").ok().flatten(),
+        "model": row.try_get::<Option<String>, _>("model").ok().flatten(),
+        "connectionId": row.try_get::<Option<String>, _>("connection_id").ok().flatten(),
+        "endpoint": row.try_get::<Option<String>, _>("endpoint").ok().flatten(),
+        "promptTokens": row.try_get::<i32, _>("prompt_tokens").unwrap_or(0) as i64,
+        "completionTokens": row.try_get::<i32, _>("completion_tokens").unwrap_or(0) as i64,
+        "cost": row.try_get::<f64, _>("cost").unwrap_or(0.0),
+        "status": row.try_get::<Option<String>, _>("status").ok().flatten(),
+        "tokens": serde_json::from_str::<Value>(&tokens_raw).unwrap_or_else(|_| json!({})),
+        "meta": serde_json::from_str::<Value>(&meta_raw).unwrap_or_else(|_| json!({})),
+    })
+}
+
+fn sqlite_row_to_req_detail(row: SqliteRow) -> Value {
+    let data = row.try_get::<String, _>("data").unwrap_or_else(|_| "{}".into());
+    merge_data_into_obj(
+        json!({
+            "id": row.try_get::<String, _>("id").unwrap_or_default(),
+            "timestamp": row.try_get::<String, _>("timestamp").unwrap_or_default(),
+            "provider": row.try_get::<Option<String>, _>("provider").ok().flatten(),
+            "model": row.try_get::<Option<String>, _>("model").ok().flatten(),
+            "connectionId": row.try_get::<Option<String>, _>("connection_id").ok().flatten(),
+            "status": row.try_get::<Option<String>, _>("status").ok().flatten(),
+        }),
+        &data,
+    )
+}
+
+fn pg_row_to_req_detail(row: PgRow) -> Value {
+    let data = row.try_get::<String, _>("data").unwrap_or_else(|_| "{}".into());
+    merge_data_into_obj(
+        json!({
+            "id": row.try_get::<String, _>("id").unwrap_or_default(),
+            "timestamp": row.try_get::<String, _>("timestamp").unwrap_or_default(),
+            "provider": row.try_get::<Option<String>, _>("provider").ok().flatten(),
+            "model": row.try_get::<Option<String>, _>("model").ok().flatten(),
+            "connectionId": row.try_get::<Option<String>, _>("connection_id").ok().flatten(),
+            "status": row.try_get::<Option<String>, _>("status").ok().flatten(),
+        }),
+        &data,
+    )
+}

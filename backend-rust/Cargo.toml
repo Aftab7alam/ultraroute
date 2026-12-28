@@ -1,0 +1,56 @@
+[package]
+name = "ultraroute-backend"
+version = "3.0.0"
+edition = "2021"
+description = "Ultraroute — Rust/Axum backend with dual SQLite/PostgreSQL support and strangler-fig Node fallback"
+license = "MIT"
+
+[dependencies]
+axum = { version = "0.8", features = ["json", "tokio", "http1", "query", "multipart"] }
+tokio = { version = "1", features = ["full"] }
+tokio-stream = "0.1"
+futures-util = "0.3"
+bytes = "1"
+tower = "0.5"
+tower-http = { version = "0.6", features = ["cors", "fs", "compression-gzip", "set-header", "limit"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "tls-rustls-ring", "sqlite", "postgres"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls", "multipart"] }
+jsonwebtoken = "9"
+bcrypt = "0.17"
+sha2 = "0.10"
+hex = "0.4"
+subtle = "2"
+rand = "0.8"
+uuid = { version = "1", features = ["v4", "v5"] }
+chrono = { version = "0.4", features = ["serde"] }
+url = "2"
+base64 = "0.22"
+dotenvy = "0.15"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+http = "1"
+aes = "0.8"
+cbc = { version = "0.1", features = ["alloc"] }
+rsa = { version = "0.9", features = ["pem"] }
+md-5 = "0.10"
+flate2 = "1"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+
+[profile.release-fast]
+inherits = "release"
+opt-level = 2
+lto = false
+codegen-units = 16
+debug = false
+strip = "symbols"
+incremental = true
+
+[profile.release-fast.package."*"]
+opt-level = 1
