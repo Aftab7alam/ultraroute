@@ -299,20 +299,6 @@ pub async fn web_fetch(State(state): State<AppState>, Json(body): Json<Value>) -
     }
 }
 
-/// POST /v1/search — honestly forwards to Node fallback or reports 501 when standalone.
-pub async fn web_search(State(state): State<AppState>) -> Response {
-    (
-        StatusCode::NOT_IMPLEMENTED,
-        Json(json!({
-            "error": {
-                "message": "Web search provider orchestration is not yet migrated to Rust standalone. Set NODE_FALLBACK_URL to proxy /v1/search.",
-                "requiresNodeFallback": state.config.node_fallback_url.is_none(),
-            }
-        })),
-    )
-        .into_response()
-}
-
 /// POST /api/proxy-pools/{id}/test — SSRF-guarded test persisting status/error/timestamp.
 pub async fn test_proxy_pool(State(state): State<AppState>, Path(id): Path<String>) -> Response {
     let pool = match state.db.get_proxy_pool_by_id(&id).await {

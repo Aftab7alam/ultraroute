@@ -39,34 +39,34 @@ const OAUTH_CONFIGS: &[OAuthConfig] = &[
         id: "codex",
         flow_type: "authorization_code_pkce",
         native_in_rust: true,
-        requires_node_fallback: true,
+        requires_node_fallback: false,
         authorize_url: Some("https://auth.openai.com/oauth/authorize"),
         token_url: Some("https://auth.openai.com/oauth/token"),
         device_code_url: None,
         scopes: "openid profile email offline_access",
-        note: "PKCE supported; local callback proxy server remains on Node fallback.",
+        note: "PKCE and native Rust loopback callback proxy (127.0.0.1:1455) supported.",
     },
     OAuthConfig {
         id: "xai",
         flow_type: "authorization_code_pkce",
         native_in_rust: true,
         requires_node_fallback: false,
-        authorize_url: Some("https://accounts.x.ai/oauth2/authorize"),
-        token_url: Some("https://accounts.x.ai/oauth2/token"),
+        authorize_url: Some("https://auth.x.ai/oauth2/authorize"),
+        token_url: Some("https://auth.x.ai/oauth2/token"),
         device_code_url: None,
         scopes: "openid profile email offline_access",
-        note: "PKCE manual code exchange supported natively.",
+        note: "PKCE, loopback callback proxy (127.0.0.1:56121), and manual-code exchange supported natively.",
     },
     OAuthConfig {
         id: "antigravity",
         flow_type: "authorization_code",
-        native_in_rust: false,
-        requires_node_fallback: true,
+        native_in_rust: true,
+        requires_node_fallback: false,
         authorize_url: Some("https://accounts.google.com/o/oauth2/v2/auth"),
         token_url: Some("https://oauth2.googleapis.com/token"),
         device_code_url: None,
         scopes: "openid email profile",
-        note: "Requires local loopback callback proxy on Node fallback.",
+        note: "Native Rust loopback callback proxy (127.0.0.1:51121) and project resolution supported.",
     },
     OAuthConfig {
         id: "iflow",
@@ -204,16 +204,11 @@ pub async fn list_oauth_providers(
     Json(json!({ "providers": list })).into_response()
 }
 
-#[derive(Deserialize, Default)]
-pub struct AuthorizeQuery {
-    redirect_uri: Option<String>,
-}
-
-/// GET /api/oauth/{provider}/{action} — supports `authorize` (PKCE S256) and `device-code`.
+/// GET /api/oauth/{provider}/{action} — supports `authorize`, `device-code`, `start-proxy`, `poll-status`, `stop-proxy`.
 pub async fn oauth_get_action(
     State(state): State<AppState>,
     Path((provider, action)): Path<(String, String)>,
-    Query(q): Query<AuthorizeQuery>,
+    Query(raw_q): Query<std::collections::HashMap<String, String>>,
 ) -> Response {
     let Some(cfg) = find_cfg(&provider) else {
         return (
@@ -224,6 +219,15 @@ pub async fn oauth_get_action(
     };
 
     match action.as_str() {
+        "start-proxy" => {
+            return crate::routes::oauth_proxy::start_proxy_handler(state, &provider, &raw_q).await;
+        }
+        "poll-status" => {
+            return crate::routes::oauth_proxy::poll_status_handler(&provider, &raw_q).await;
+        }
+        "stop-proxy" => {
+            return crate::routes::oauth_proxy::stop_proxy_handler(&provider).await;
+        }
         "authorize" => {
             let Some(auth_base) = cfg.authorize_url else {
                 return (
@@ -232,8 +236,9 @@ pub async fn oauth_get_action(
                 )
                     .into_response();
             };
-            let redirect_uri = q
-                .redirect_uri
+            let redirect_uri = raw_q
+                .get("redirect_uri")
+                .cloned()
                 .unwrap_or_else(|| "http://localhost:8080/callback".to_string());
             let oauth_state = generate_state();
             let (verifier, challenge) = generate_pkce_pair();
@@ -760,11 +765,22 @@ pub async fn oauth_post_action(
         .into_response();
     }
 
+    if action == "manual-code" {
+        if provider != "xai" {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": "Manual code only supported for xai" })),
+            )
+                .into_response();
+        }
+        return crate::routes::oauth_proxy::xai_manual_code(state, body).await;
+    }
+
     (
         StatusCode::NOT_IMPLEMENTED,
         Json(json!({
-            "error": format!("OAuth action '{action}' for '{provider}' requires Node fallback"),
-            "requiresNodeFallback": true,
+            "error": format!("OAuth action '{action}' for '{provider}' is not supported"),
+            "requiresNodeFallback": false,
         })),
     )
         .into_response()

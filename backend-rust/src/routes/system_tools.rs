@@ -386,7 +386,7 @@ fn extract_ammail_otp(text: &str, html: &str, subject: &str) -> (String, String)
     (code, verify_url)
 }
 
-async fn ammail_request(
+pub(crate) async fn ammail_request(
     state: &AppState,
     base_url: &str,
     fallback_url: &str,
@@ -644,8 +644,9 @@ pub async fn ammail_post(
         "auto-deploy" => (
             StatusCode::NOT_IMPLEMENTED,
             Json(json!({
-                "error": "Ammail Cloudflare Worker auto-deploy requires external 'npx wrangler' CLI and is not available in standalone Rust mode.",
+                "error": "Ammail Cloudflare Worker auto-deploy cannot run in standalone Rust mode: the 'tempmail' Worker source directory (hardcoded to /home/data/Project/9router/tempmail in Node) is not present in this repository, and deployment requires the external 'npx wrangler' CLI.",
                 "externalExecutable": "wrangler",
+                "missingSource": "tempmail/src/index.js + D1 migrations",
                 "supportedInStandaloneRust": false,
             })),
         )

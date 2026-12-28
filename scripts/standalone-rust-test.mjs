@@ -428,6 +428,189 @@ function startMockUpstream() {
       return;
     }
 
+    // Cloudflare Workers AI setup + verify mocks
+    if (req.url === "/cf-ai/accounts?per_page=1" && req.method === "GET") {
+      assert.equal(req.headers["x-auth-key"], "cf-global-secret");
+      assert.equal(req.headers["x-auth-email"], "ops@example.com");
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ success: true, result: [{ id: "acc-123", name: "Demo Account" }] }));
+      return;
+    }
+    if (req.url === "/cf-ai/accounts/acc-123/tokens/permission_groups" && req.method === "GET") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({
+        success: true,
+        result: [
+          { id: "pg-read", name: "Workers AI Read" },
+          { id: "pg-edit", name: "Workers AI Edit" },
+        ],
+      }));
+      return;
+    }
+    if (req.url === "/cf-ai/user/tokens" && req.method === "POST") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({
+        success: true,
+        result: { id: "tok-id-9", value: "cf-generated-secret-token" },
+      }));
+      return;
+    }
+    if (req.url === "/cf-ai/user/tokens/verify" && req.method === "GET") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ success: true, result: { status: "active" } }));
+      return;
+    }
+
+    // Model catalog enrichment mocks (OpenRouter + models.dev with ETag/304)
+    if (req.url === "/catalog/openrouter") {
+      if (req.headers["if-none-match"] === '"or-etag-1"') {
+        res.writeHead(304);
+        res.end();
+        return;
+      }
+      res.writeHead(200, { "content-type": "application/json", etag: '"or-etag-1"' });
+      res.end(JSON.stringify({
+        data: [
+          {
+            id: "openai/gpt-4o",
+            context_length: 128000,
+            top_provider: { max_completion_tokens: 16384 },
+            pricing: { prompt: "0.0000025", completion: "0.00001" },
+            supported_parameters: ["tools", "response_format"],
+            architecture: { input_modalities: ["text", "image"], output_modalities: ["text"] },
+          },
+        ],
+      }));
+      return;
+    }
+    if (req.url === "/catalog/modelsdev") {
+      if (req.headers["if-none-match"] === '"md-etag-1"') {
+        res.writeHead(304);
+        res.end();
+        return;
+      }
+      res.writeHead(200, { "content-type": "application/json", etag: '"md-etag-1"' });
+      res.end(JSON.stringify({
+        anthropic: {
+          models: {
+            "claude-sonnet-4": {
+              id: "claude-sonnet-4",
+              tool_call: true,
+              reasoning: true,
+              limit: { context: 200000, output: 16000 },
+              cost: { input: 3, output: 15 },
+              modalities: { input: ["text", "image"], output: ["text"] },
+            },
+          },
+        },
+      }));
+      return;
+    }
+
+    // OAuth loopback proxy exchange & Antigravity project resolution mocks
+    if (req.url === "/oauth/codex/token" && req.method === "POST") {
+      const payload = Buffer.from(JSON.stringify({
+        email: "codex@mock.test",
+        "https://api.openai.com/auth": { chatgpt_account_id: "acct-cx", chatgpt_plan_type: "plus" },
+      })).toString("base64url");
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ access_token: `h.${payload}.s`, refresh_token: "rt-cx", expires_in: 3600 }));
+      return;
+    }
+    if (req.url === "/oauth/xai/token" && req.method === "POST") {
+      const payload = Buffer.from(JSON.stringify({ email: "xai@mock.test", sub: "xai-sub-1" })).toString("base64url");
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ access_token: `h.${payload}.s`, refresh_token: "rt-xai", expires_in: 3600 }));
+      return;
+    }
+    if (req.url === "/oauth/ag/token" && req.method === "POST") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ access_token: "ag-tok-1", refresh_token: "rt-ag", expires_in: 3600 }));
+      return;
+    }
+    if (req.url === "/oauth/ag/userinfo" && req.method === "GET") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ email: "ag@mock.test" }));
+      return;
+    }
+    if (req.url === "/oauth/ag/loadCodeAssist" && req.method === "POST") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ cloudaicompanionProject: "proj-ag-1", currentTier: { name: "Pro" } }));
+      return;
+    }
+
+    // Usage/quota polling mocks
+    if (req.url === "/usage/github") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({
+        copilot_plan: "individual",
+        quota_reset_date: "2027-01-01T00:00:00Z",
+        quota_snapshots: {
+          chat: { entitlement: 100, remaining: 80, unlimited: false },
+          completions: { entitlement: 2000, remaining: 1500, unlimited: false },
+          premium_interactions: { entitlement: 50, remaining: 40, unlimited: false },
+        },
+      }));
+      return;
+    }
+    if (req.url === "/usage/claude/token" && req.method === "POST") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ access_token: "cl-refreshed-tok", refresh_token: "cl-rt-2", expires_in: 3600 }));
+      return;
+    }
+    if (req.url === "/usage/claude/oauth") {
+      if (req.headers.authorization === "Bearer cl-expired-tok") {
+        res.writeHead(401, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: "expired" }));
+        return;
+      }
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({
+        five_hour: { utilization: 25, resets_at: "2027-01-01T05:00:00Z" },
+        seven_day: { utilization: 40, resets_at: "2027-01-07T00:00:00Z" },
+      }));
+      return;
+    }
+    if (req.url === "/usage/codex") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({
+        plan_type: "plus",
+        rate_limit: { primary_window: { used_percent: 30, reset_at: 1800000000 } },
+      }));
+      return;
+    }
+    if (req.url === "/usage/glm") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({
+        data: { level: "pro", limits: [{ type: "TOKENS_LIMIT", percentage: 20, nextResetTime: 1800000000000 }] },
+      }));
+      return;
+    }
+    if (req.url === "/usage/minimax") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({
+        base_resp: { status_code: 0 },
+        model_remains: [{
+          model_name: "MiniMax-M*",
+          current_interval_total_count: 0,
+          current_interval_remaining_percent: 70,
+          remains_time: 3600000,
+        }],
+      }));
+      return;
+    }
+    if (req.url === "/usage/qoder") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({
+        userQuota: { total: 500, used: 100, remaining: 400, unit: "credits" },
+        orgResourcePackage: { total: 1000, used: 200, remaining: 800, unit: "credits" },
+        totalUsagePercentage: 20,
+        isQuotaExceeded: false,
+        expiresAt: 1800000000000,
+      }));
+      return;
+    }
+
     res.writeHead(404, { "content-type": "application/json" });
     res.end(JSON.stringify({ error: `Mock unhandled: ${req.url}` }));
   });
@@ -523,6 +706,26 @@ async function main() {
       KIRO_OIDC_BASE_URL: `${mock.url}/kiro-oidc`,
       KIRO_SOCIAL_AUTH_URL: `${mock.url}/kiro-social`,
       CLOUDFLARE_API_BASE_URL: `${mock.url}/cf`,
+      CLOUDFLARE_API_BASE: `${mock.url}/cf-ai`,
+      CLOUDFLARE_VERIFY_URL: `${mock.url}/cf-ai/user/tokens/verify`,
+      OPENROUTER_CATALOG_URL: `${mock.url}/catalog/openrouter`,
+      MODELSDEV_CATALOG_URL: `${mock.url}/catalog/modelsdev`,
+      CODEX_OAUTH_PROXY_PORT: "18455",
+      XAI_OAUTH_PROXY_PORT: "18621",
+      ANTIGRAVITY_OAUTH_PROXY_PORT: "18121",
+      CODEX_TOKEN_URL: `${mock.url}/oauth/codex/token`,
+      XAI_TOKEN_URL: `${mock.url}/oauth/xai/token`,
+      ANTIGRAVITY_TOKEN_URL: `${mock.url}/oauth/ag/token`,
+      ANTIGRAVITY_USERINFO_URL: `${mock.url}/oauth/ag/userinfo`,
+      ANTIGRAVITY_LOAD_CODE_ASSIST_URL: `${mock.url}/oauth/ag/loadCodeAssist`,
+      GITHUB_USAGE_URL: `${mock.url}/usage/github`,
+      CLAUDE_USAGE_URL: `${mock.url}/usage/claude/oauth`,
+      CLAUDE_SETTINGS_URL: `${mock.url}/usage/claude/settings-missing`,
+      CLAUDE_TOKEN_URL: `${mock.url}/usage/claude/token`,
+      CODEX_USAGE_URL: `${mock.url}/usage/codex`,
+      GLM_QUOTA_URL: `${mock.url}/usage/glm`,
+      MINIMAX_USAGE_URL: `${mock.url}/usage/minimax`,
+      QODER_QUOTA_URL: `${mock.url}/usage/qoder`,
       DENO_API_BASE_URL: `${mock.url}/deno`,
       VERCEL_API_BASE_URL: `${mock.url}/vercel`,
       MCP_REGISTRY_URL: `${mock.url}/mcp-registry`,
@@ -1273,13 +1476,263 @@ async function main() {
       return "STT WAV, confirmed-only combo removal, Weavy pool, 4x TTS voices, /api/v1/web/fetch ok";
     });
 
-    // 17. Honest remaining 501s (external browser runtime / missing CLI/tunnel executables)
-    await check("Honest remaining 501s (codebuddy/*, cloudflare-ai, tunnel/enable)", async () => {
+    // 17. Cloudflare Workers AI setup (pure HTTPS, no secret echo)
+    let cfConnId = "";
+    await check("Cloudflare Workers AI setup (pure HTTPS)", async () => {
+      const r = await fetch(`${BASE}/api/automation/cloudflare-ai`, {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({ globalApiKey: "cf-global-secret", email: "ops@example.com", tokenName: "Test CF Token" }),
+      });
+      assert.equal(r.status, 200, `status ${r.status}`);
+      const text = await r.text();
+      assert.ok(!text.includes("cf-global-secret"), "Leaked globalApiKey!");
+      assert.ok(!text.includes("cf-generated-secret-token"), "Leaked created token!");
+      const j = JSON.parse(text);
+      assert.equal(j.ok, true);
+      assert.equal(j.accountId, "acc-123");
+      assert.ok(j.connectionId);
+      cfConnId = j.connectionId;
+      return `connectionId=${cfConnId.slice(0, 8)}...`;
+    });
+
+    // 18. Model catalog metadata refresh (ETag/304 + provenance precedence)
+    await check("Catalog metadata refresh (OpenRouter + models.dev + 304)", async () => {
+      // Seed custom models & a higher-rank probe entry via DB
+      const dbPath = path.join(tmpData, "db", "data.sqlite");
+      const db = new DatabaseSync(dbPath);
+      db.prepare("INSERT OR REPLACE INTO kv(scope, key, value) VALUES('customModels', 'openai', ?)")
+        .run(JSON.stringify([{ id: "gpt-4o", name: "GPT-4o" }]));
+      db.prepare("INSERT OR REPLACE INTO kv(scope, key, value) VALUES('customModels', 'anthropic', ?)")
+        .run(JSON.stringify([{ id: "claude-sonnet-4-20250514", name: "Claude Sonnet 4" }]));
+      db.prepare("INSERT OR REPLACE INTO kv(scope, key, value) VALUES('modelMetadata', 'openai/gpt-4o', ?)")
+        .run(JSON.stringify({
+          fullModel: "openai/gpt-4o",
+          contextLength: 64000,
+          capabilities: { tools: true },
+          sources: { contextLength: "provider", "capabilities.tools": "probe" },
+        }));
+      db.close();
+
+      const r1 = await (await fetch(`${BASE}/api/models/metadata/refresh`, {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({ force: true }),
+      })).json();
+      assert.equal(r1.enabled, true);
+      assert.ok(r1.enriched >= 2, `expected enriched >= 2, got ${r1.enriched}`);
+      assert.equal(r1.sources[0].cached, false);
+
+      // Verify ETag 304 on second forced refresh
+      const r2 = await (await fetch(`${BASE}/api/models/metadata/refresh`, {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({ force: true }),
+      })).json();
+      assert.equal(r2.sources[0].cached, true, "Expected OpenRouter 304 cache hit");
+      assert.equal(r2.sources[1].cached, true, "Expected models.dev 304 cache hit");
+
+      // Verify provider/probe precedence preserved
+      const dbCheck = new DatabaseSync(dbPath);
+      const row = dbCheck.prepare("SELECT value FROM kv WHERE scope='modelMetadata' AND key='openai/gpt-4o'").get();
+      dbCheck.close();
+      const meta = JSON.parse(row.value);
+      assert.equal(meta.contextLength, 64000, "provider contextLength was overwritten!");
+      assert.equal(meta.maxOutputTokens, 16384, "catalog maxOutputTokens missing!");
+      assert.equal(meta.capabilities.tools, true, "probe tools cap was overwritten!");
+      return `enriched=${r1.enriched}, 304-cached=true, precedence-ok`;
+    });
+
+    // 19. OAuth loopback proxies (codex, xai, antigravity) + Mode B 302 + xai manual-code
+    await check("OAuth loopback proxies (codex/xai/antigravity) + manual-code", async () => {
+      for (const [prov, port, verifier] of [
+        ["codex", 18455, "ver-cx"],
+        ["xai", 18621, "ver-xai"],
+        ["antigravity", 18121, ""],
+      ]) {
+        const stKey = `st-${prov}`;
+        const startUrl = `${BASE}/api/oauth/${prov}/start-proxy?app_port=${PORT}&state=${stKey}&redirect_uri=http://127.0.0.1:${port}/callback${verifier ? `&code_verifier=${verifier}` : ""}`;
+        const sJson = await (await fetch(startUrl, { headers: { cookie } })).json();
+        assert.equal(sJson.success, true, `${prov} start-proxy failed: ${JSON.stringify(sJson)}`);
+        assert.equal(sJson.serverSide, true, `${prov} serverSide should be true`);
+
+        // Mode B legacy 302 redirect when no matching session state
+        const leg = await fetch(`http://127.0.0.1:${port}/callback?code=c0&state=unregistered`, { redirect: "manual" });
+        assert.equal(leg.status, 302, `${prov} legacy redirect expected 302, got ${leg.status}`);
+        assert.match(leg.headers.get("location") || "", new RegExp(`^http://localhost:${PORT}/callback\\?`));
+
+        // Mode A server-side callback exchange
+        const cbPath = prov === "antigravity" ? "/oauth-callback" : "/callback";
+        const cbRes = await fetch(`http://127.0.0.1:${port}${cbPath}?code=mock-code&state=${stKey}`);
+        assert.equal(cbRes.status, 200);
+        const poll = await (await fetch(`${BASE}/api/oauth/${prov}/poll-status?state=${stKey}`, { headers: { cookie } })).json();
+        assert.equal(poll.status, "done", `${prov} poll-status: ${JSON.stringify(poll)}`);
+        assert.ok(poll.connectionId, `${prov} missing connectionId`);
+
+        const stopRes = await (await fetch(`${BASE}/api/oauth/${prov}/stop-proxy`, { headers: { cookie } })).json();
+        assert.equal(stopRes.success, true);
+      }
+
+      // xAI manual-code using pasted callback URL
+      const mStart = await (await fetch(`${BASE}/api/oauth/xai/start-proxy?app_port=${PORT}&state=st-man&redirect_uri=http://127.0.0.1:18621/callback&code_verifier=ver-man`, { headers: { cookie } })).json();
+      assert.equal(mStart.serverSide, true);
+      const mRes = await (await fetch(`${BASE}/api/oauth/xai/manual-code`, {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({ code: "http://127.0.0.1:18621/callback?code=mc123&state=st-man" }),
+      })).json();
+      assert.equal(mRes.success, true);
+      assert.equal(mRes.connection.email, "xai@mock.test");
+      return "codex+xai+antigravity Mode A/B + xai manual-code ok";
+    });
+
+    // 20. Per-connection usage/quota polling across providers + 401 refresh retry
+    await check("Usage/quota polling (github, claude+retry, codex, glm, minimax, qoder, codebuddy, weavy, cf-ai)", async () => {
+      const dbPath = path.join(tmpData, "db", "data.sqlite");
+      const mkConn = async (obj) => {
+        const id = `u-${obj.provider}-${crypto.randomBytes(3).toString("hex")}`;
+        const now = new Date().toISOString();
+        const db = new DatabaseSync(dbPath);
+        db.prepare("INSERT INTO providerConnections(id, provider, authType, isActive, data, createdAt, updatedAt) VALUES(?, ?, ?, 1, ?, ?, ?)")
+          .run(id, obj.provider, obj.authType, JSON.stringify({ id, isActive: true, createdAt: now, updatedAt: now, ...obj }), now, now);
+        db.close();
+        return id;
+      };
+
+      const ghId = await mkConn({ provider: "github", authType: "oauth", accessToken: "gh-tok" });
+      const gh = await (await fetch(`${BASE}/api/usage/${ghId}`, { headers: { cookie } })).json();
+      assert.equal(gh.plan, "individual");
+      assert.equal(gh.quotas.chat.used, 20);
+
+      // Claude 401 -> force refresh retry -> 200
+      const clId = await mkConn({ provider: "claude", authType: "oauth", accessToken: "cl-expired-tok", refreshToken: "cl-rt-1" });
+      const cl = await (await fetch(`${BASE}/api/usage/${clId}`, { headers: { cookie } })).json();
+      assert.equal(cl.plan, "Claude Code");
+      assert.equal(cl.quotas["session (5h)"].used, 25);
+
+      const cxId = await mkConn({ provider: "codex", authType: "oauth", accessToken: "cx-tok" });
+      const cx = await (await fetch(`${BASE}/api/usage/${cxId}`, { headers: { cookie } })).json();
+      assert.equal(cx.plan, "plus");
+      assert.equal(cx.quotas.session.used, 30);
+
+      const glmId = await mkConn({ provider: "glm", authType: "apikey", apiKey: "glm-k" });
+      const glm = await (await fetch(`${BASE}/api/usage/${glmId}`, { headers: { cookie } })).json();
+      assert.equal(glm.plan, "Pro");
+      assert.equal(glm.quotas.session.remaining, 80);
+
+      const mmId = await mkConn({ provider: "minimax", authType: "apikey", apiKey: "mm-k" });
+      const mm = await (await fetch(`${BASE}/api/usage/${mmId}`, { headers: { cookie } })).json();
+      assert.equal(mm.quotas["M-series (5h)"].remainingPercentage, 70);
+
+      const qdId = await mkConn({ provider: "qoder", authType: "oauth", accessToken: "qd-tok" });
+      const qd = await (await fetch(`${BASE}/api/usage/${qdId}`, { headers: { cookie } })).json();
+      assert.equal(qd.quotas.user.remaining, 400);
+
+      const cbId = await mkConn({ provider: "codebuddy", authType: "apikey", apiKey: "ck_local_test" });
+      const cb = await (await fetch(`${BASE}/api/usage/${cbId}`, { headers: { cookie } })).json();
+      assert.equal(cb.quotas["Daily Requests (API Key Mode)"].total, 250);
+
+      const wvId = await mkConn({ provider: "weavy", authType: "oauth", accessToken: "wv-tok", last_balance: 120 });
+      const wv = await (await fetch(`${BASE}/api/usage/${wvId}`, { headers: { cookie } })).json();
+      assert.equal(wv.quotas.tokens.remaining, 120);
+
+      const cf = await (await fetch(`${BASE}/api/usage/${cfConnId}`, { headers: { cookie } })).json();
+      assert.equal(cf.plan, "Free Tier");
+      assert.equal(cf.quotas["Workers AI"].remaining, 10000);
+
+      const genId = await mkConn({ provider: "openai", authType: "apikey", apiKey: "sk-gen" });
+      const gen = await (await fetch(`${BASE}/api/usage/${genId}`, { headers: { cookie } })).json();
+      assert.match(String(gen.message || ""), /not available/i);
+      return "9 providers + refresh retry + ineligible apikey ok";
+    });
+
+    // 21. Native Rust CodeBuddy management + debug-vnc + proxy probe
+    await check("CodeBuddy native CRUD/settings/debug-vnc/test-proxy (zero Python/Node)", async () => {
+      const sRes = await fetch(`${BASE}/api/automation/codebuddy`, {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({ action: "settings", auto_9router: true, browser_headless: false, proxy_enabled: true }),
+      });
+      assert.equal(sRes.status, 200);
+
+      const addRes = await (await fetch(`${BASE}/api/automation/codebuddy`, {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({
+          action: "add-google",
+          provider: "codebuddy",
+          accounts_text: "alice@example.com:Pass!123\nbob@example.com,Pass!456\nalice@example.com:Dup!999\nbadline",
+        }),
+      })).json();
+      assert.equal(addRes.created.length, 2);
+      assert.deepEqual(addRes.skipped, ["alice@example.com"]);
+      assert.deepEqual(addRes.parse_errors, ["badline"]);
+      assert.equal(addRes.browserAutomationAvailable, false);
+
+      const getRes = await (await fetch(`${BASE}/api/automation/codebuddy`, { headers: { cookie } })).json();
+      assert.equal(getRes.supportedInStandaloneRust, true);
+      assert.equal(getRes.settings.auto_9router, "1");
+      assert.equal(getRes.settings.browser_headless, false);
+      assert.equal(getRes.settings.proxy_enabled, true);
+      assert.equal(getRes.accounts.length, 2);
+
+      // Single-account GET must omit raw password
+      const singleId = addRes.created[0];
+      const single = await (await fetch(`${BASE}/api/automation/codebuddy/${singleId}`, { headers: { cookie } })).json();
+      assert.equal(single.email, "alice@example.com");
+      assert.equal(single.password, undefined);
+
+      // debug-vnc status + 1x1 PNG fallback
+      const vncStatus = await (await fetch(`${BASE}/api/automation/codebuddy/debug-vnc`, { headers: { cookie } })).json();
+      assert.equal(typeof vncStatus.available, "boolean");
+      const vncPng = await fetch(`${BASE}/api/automation/codebuddy/debug-vnc?action=screenshot`, { headers: { cookie } });
+      assert.equal(vncPng.status, 200);
+      assert.equal(vncPng.headers.get("content-type"), "image/png");
+
+      // test-proxy validation + SOCKS honest notice (no Python subprocess)
+      const tpEmpty = await fetch(`${BASE}/api/automation/codebuddy/test-proxy`, {
+        method: "POST",
+        headers: authHeaders,
+        body: "{}",
+      });
+      assert.equal(tpEmpty.status, 400);
+      const tpSocks = await (await fetch(`${BASE}/api/automation/codebuddy/test-proxy`, {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({ proxy: "socks5://1.2.3.4:1080" }),
+      })).json();
+      assert.equal(tpSocks.ok, false);
+      assert.match(tpSocks.error, /SOCKS/i);
+      assert.equal(tpSocks.runtime, "rust");
+
+      // Cleanup via bulk-delete-ids + clear-logs + stop
+      const delRes = await (await fetch(`${BASE}/api/automation/codebuddy`, {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({ action: "bulk-delete-ids", ids: addRes.created }),
+      })).json();
+      assert.equal(delRes.deleted, 2);
+      const stopRes = await (await fetch(`${BASE}/api/automation/codebuddy`, {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({ action: "stop" }),
+      })).json();
+      assert.equal(stopRes.ok, true);
+      return "settings + add-google + get + debug-vnc + test-proxy + bulk-delete ok";
+    });
+
+    // 22. Honest remaining 501s (external browser engine / missing worker source / CLI executables)
+    await check("Honest remaining 501s (codebuddy run-all/run, ammail auto-deploy, tunnel/enable)", async () => {
+      const addOne = await (await fetch(`${BASE}/api/automation/codebuddy`, {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({ action: "add-google", provider: "codebuddy", accounts_text: "runcheck@example.com:Pw!1" }),
+      })).json();
+      const id = addOne.created[0];
       const checks = [
-        ["codebuddy", () => fetch(`${BASE}/api/automation/codebuddy`, { headers: { cookie } })],
-        ["codebuddy/debug-vnc", () => fetch(`${BASE}/api/automation/codebuddy/debug-vnc`, { headers: { cookie } })],
-        ["codebuddy/test-proxy", () => fetch(`${BASE}/api/automation/codebuddy/test-proxy`, { method: "POST", headers: authHeaders, body: "{}" })],
-        ["cloudflare-ai", () => fetch(`${BASE}/api/automation/cloudflare-ai`, { method: "POST", headers: authHeaders, body: "{}" })],
+        ["codebuddy run-all", () => fetch(`${BASE}/api/automation/codebuddy`, { method: "POST", headers: authHeaders, body: JSON.stringify({ action: "run-all" }) })],
+        ["codebuddy/{id} run", () => fetch(`${BASE}/api/automation/codebuddy/${id}`, { method: "POST", headers: authHeaders, body: JSON.stringify({ action: "run" }) })],
+        ["ammail auto-deploy", () => fetch(`${BASE}/api/automation/ammail`, { method: "POST", headers: authHeaders, body: JSON.stringify({ action: "auto-deploy" }) })],
         ["tunnel/enable", () => fetch(`${BASE}/api/tunnel/enable`, { method: "POST", headers: authHeaders, body: "{}" })],
         ["tunnel/tailscale-install", () => fetch(`${BASE}/api/tunnel/tailscale-install`, { method: "POST", headers: authHeaders, body: "{}" })],
       ];
@@ -1287,6 +1740,7 @@ async function main() {
         const r = await fn();
         assert.equal(r.status, 501, `${label}: expected 501, got ${r.status}`);
       }
+      await fetch(`${BASE}/api/automation/codebuddy/${id}`, { method: "DELETE", headers: { cookie } });
       return `${checks.length}/${checks.length} returned 501`;
     });
 

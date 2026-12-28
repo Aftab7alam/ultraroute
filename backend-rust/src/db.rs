@@ -838,6 +838,38 @@ impl Db {
         }
     }
 
+    pub async fn count_usage_history_for_connection_since(
+        &self,
+        connection_id: &str,
+        since_iso: &str,
+    ) -> Result<i64, String> {
+        match self {
+            Db::Sqlite(pool) => {
+                let row = sqlx::query(
+                    "SELECT COUNT(*) AS cnt FROM usageHistory WHERE connectionId = ?1 AND timestamp >= ?2",
+                )
+                .bind(connection_id)
+                .bind(since_iso)
+                .fetch_one(pool)
+                .await
+                .map_err(|e| e.to_string())?;
+                Ok(row.try_get::<i64, _>("cnt").unwrap_or(0))
+            }
+            Db::Postgres(pool) => {
+                let row = sqlx::query(
+                    "SELECT COUNT(*)::BIGINT AS cnt FROM usageHistory WHERE connectionId = $1 AND timestamp >= $2",
+                )
+                .bind(connection_id)
+                .bind(since_iso)
+                .persistent(false)
+                .fetch_one(pool)
+                .await
+                .map_err(|_| "Database read error".to_string())?;
+                Ok(row.try_get::<i64, _>("cnt").unwrap_or(0))
+            }
+        }
+    }
+
     pub async fn list_request_details(&self, limit: i64) -> Result<Vec<Value>, String> {
         let clamped = limit.clamp(1, 500);
         match self {
@@ -1271,6 +1303,324 @@ impl Db {
                     .execute(pool)
                     .await
                     .map_err(|_| "Database delete error".to_string())?;
+            }
+        }
+        Ok(())
+    }
+
+    // ─── CodeBuddy Accounts & Jobs ────────────────────────────────────────
+
+    pub async fn delete_connection_by_email_and_provider(
+        &self,
+        email: &str,
+        provider: &str,
+    ) -> Result<(), String> {
+        let email_lc = email.trim().to_ascii_lowercase();
+        if email_lc.is_empty() || provider.trim().is_empty() {
+            return Ok(());
+        }
+        match self {
+            Db::Sqlite(pool) => {
+                sqlx::query("DELETE FROM providerConnections WHERE LOWER(email) = ?1 AND provider = ?2")
+                    .bind(&email_lc)
+                    .bind(provider.trim())
+                    .execute(pool)
+                    .await
+                    .map_err(|e| e.to_string())?;
+            }
+            Db::Postgres(pool) => {
+                sqlx::query("DELETE FROM providerConnections WHERE LOWER(email) = $1 AND provider = $2")
+                    .bind(&email_lc)
+                    .bind(provider.trim())
+                    .persistent(false)
+                    .execute(pool)
+                    .await
+                    .map_err(|_| "Database delete error".to_string())?;
+            }
+        }
+        Ok(())
+    }
+
+    pub async fn list_codebuddy_accounts(&self) -> Result<Vec<Value>, String> {
+        let sql = "SELECT id, email, password, profileDir AS profile_dir, ammailAlias AS ammail_alias, signupMethod AS signup_method, apiKey AS api_key, apiKeyStatus AS api_key_status, lastError AS last_error, lastRunAt AS last_run_at, createdAt AS created_at, provider, canvaEnrolled AS canva_enrolled FROM codebuddyAccounts ORDER BY id DESC";
+        match self {
+            Db::Sqlite(pool) => {
+                let rows = sqlx::query(sql).fetch_all(pool).await.map_err(|e| e.to_string())?;
+                Ok(rows
+                    .into_iter()
+                    .map(|r| {
+                        json!({
+                            "id": r.try_get::<i64, _>("id").unwrap_or(0),
+                            "email": r.try_get::<String, _>("email").unwrap_or_default(),
+                            "password": r.try_get::<String, _>("password").unwrap_or_default(),
+                            "profileDir": r.try_get::<Option<String>, _>("profile_dir").ok().flatten(),
+                            "ammailAlias": r.try_get::<Option<String>, _>("ammail_alias").ok().flatten(),
+                            "signupMethod": r.try_get::<Option<String>, _>("signup_method").ok().flatten().unwrap_or_else(|| "google".into()),
+                            "apiKey": r.try_get::<Option<String>, _>("api_key").ok().flatten(),
+                            "apiKeyStatus": r.try_get::<Option<String>, _>("api_key_status").ok().flatten().unwrap_or_else(|| "pending".into()),
+                            "lastError": r.try_get::<Option<String>, _>("last_error").ok().flatten(),
+                            "lastRunAt": r.try_get::<Option<i64>, _>("last_run_at").ok().flatten(),
+                            "createdAt": r.try_get::<String, _>("created_at").unwrap_or_default(),
+                            "provider": r.try_get::<Option<String>, _>("provider").ok().flatten().unwrap_or_else(|| "codebuddy".into()),
+                            "canvaEnrolled": r.try_get::<Option<i64>, _>("canva_enrolled").ok().flatten().unwrap_or(0),
+                        })
+                    })
+                    .collect())
+            }
+            Db::Postgres(pool) => {
+                let rows = sqlx::query(sql)
+                    .persistent(false)
+                    .fetch_all(pool)
+                    .await
+                    .map_err(|_| "Database read error".to_string())?;
+                Ok(rows
+                    .into_iter()
+                    .map(|r| {
+                        json!({
+                            "id": r.try_get::<i32, _>("id").unwrap_or(0) as i64,
+                            "email": r.try_get::<String, _>("email").unwrap_or_default(),
+                            "password": r.try_get::<String, _>("password").unwrap_or_default(),
+                            "profileDir": r.try_get::<Option<String>, _>("profile_dir").ok().flatten(),
+                            "ammailAlias": r.try_get::<Option<String>, _>("ammail_alias").ok().flatten(),
+                            "signupMethod": r.try_get::<Option<String>, _>("signup_method").ok().flatten().unwrap_or_else(|| "google".into()),
+                            "apiKey": r.try_get::<Option<String>, _>("api_key").ok().flatten(),
+                            "apiKeyStatus": r.try_get::<Option<String>, _>("api_key_status").ok().flatten().unwrap_or_else(|| "pending".into()),
+                            "lastError": r.try_get::<Option<String>, _>("last_error").ok().flatten(),
+                            "lastRunAt": r.try_get::<Option<i32>, _>("last_run_at").ok().flatten().map(|v| v as i64),
+                            "createdAt": r.try_get::<String, _>("created_at").unwrap_or_default(),
+                            "provider": r.try_get::<Option<String>, _>("provider").ok().flatten().unwrap_or_else(|| "codebuddy".into()),
+                            "canvaEnrolled": r.try_get::<Option<i32>, _>("canva_enrolled").ok().flatten().unwrap_or(0) as i64,
+                        })
+                    })
+                    .collect())
+            }
+        }
+    }
+
+    pub async fn get_codebuddy_account(&self, id: i64) -> Result<Option<Value>, String> {
+        let accounts = self.list_codebuddy_accounts().await?;
+        Ok(accounts
+            .into_iter()
+            .find(|a| a.get("id").and_then(|v| v.as_i64()) == Some(id)))
+    }
+
+    pub async fn insert_codebuddy_account(
+        &self,
+        email: &str,
+        password: &str,
+        profile_dir: &str,
+        signup_method: &str,
+        ammail_alias: &str,
+        provider: &str,
+    ) -> Result<i64, String> {
+        let now = chrono::Utc::now().to_rfc3339();
+        let email_lc = email.trim().to_ascii_lowercase();
+        match self {
+            Db::Sqlite(pool) => {
+                let res = sqlx::query(
+                    "INSERT INTO codebuddyAccounts (email, password, profileDir, ammailAlias, signupMethod, apiKeyStatus, createdAt, provider, canvaEnrolled) VALUES (?1, ?2, ?3, ?4, ?5, 'pending', ?6, ?7, 0)",
+                )
+                .bind(&email_lc)
+                .bind(password)
+                .bind(profile_dir)
+                .bind(ammail_alias)
+                .bind(signup_method)
+                .bind(&now)
+                .bind(provider)
+                .execute(pool)
+                .await
+                .map_err(|e| e.to_string())?;
+                Ok(res.last_insert_rowid())
+            }
+            Db::Postgres(pool) => {
+                let row: (i32,) = sqlx::query_as(
+                    "INSERT INTO codebuddyAccounts (email, password, profileDir, ammailAlias, signupMethod, apiKeyStatus, createdAt, provider, canvaEnrolled) VALUES ($1, $2, $3, $4, $5, 'pending', $6, $7, 0) RETURNING id",
+                )
+                .bind(&email_lc)
+                .bind(password)
+                .bind(profile_dir)
+                .bind(ammail_alias)
+                .bind(signup_method)
+                .bind(&now)
+                .bind(provider)
+                .persistent(false)
+                .fetch_one(pool)
+                .await
+                .map_err(|_| "Database write error".to_string())?;
+                Ok(row.0 as i64)
+            }
+        }
+    }
+
+    pub async fn delete_codebuddy_account(&self, id: i64) -> Result<(), String> {
+        match self {
+            Db::Sqlite(pool) => {
+                sqlx::query("DELETE FROM codebuddyAccounts WHERE id = ?1")
+                    .bind(id)
+                    .execute(pool)
+                    .await
+                    .map_err(|e| e.to_string())?;
+            }
+            Db::Postgres(pool) => {
+                sqlx::query("DELETE FROM codebuddyAccounts WHERE id = $1")
+                    .bind(id as i32)
+                    .persistent(false)
+                    .execute(pool)
+                    .await
+                    .map_err(|_| "Database delete error".to_string())?;
+            }
+        }
+        Ok(())
+    }
+
+    pub async fn heal_dangling_codebuddy_state(&self) -> Result<(), String> {
+        match self {
+            Db::Sqlite(pool) => {
+                sqlx::query(
+                    "UPDATE codebuddyAccounts SET apiKeyStatus = 'failed', lastError = 'Job stopped or was interrupted.' WHERE apiKeyStatus = 'running'",
+                )
+                .execute(pool)
+                .await
+                .map_err(|e| e.to_string())?;
+            }
+            Db::Postgres(pool) => {
+                sqlx::query(
+                    "UPDATE codebuddyAccounts SET apiKeyStatus = 'failed', lastError = 'Job stopped or was interrupted.' WHERE apiKeyStatus = 'running'",
+                )
+                .persistent(false)
+                .execute(pool)
+                .await
+                .map_err(|_| "Database update error".to_string())?;
+            }
+        }
+
+        if let Some(last_job) = self.get_latest_codebuddy_job(true).await? {
+            let job_id = last_job.get("id").and_then(|v| v.as_str()).unwrap_or("");
+            let status = last_job.get("status").and_then(|v| v.as_str()).unwrap_or("");
+            let mut results = last_job
+                .get("results")
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default();
+            let mut modified = false;
+            for item in results.iter_mut() {
+                if item.get("status").and_then(|v| v.as_str()) == Some("running") {
+                    if let Some(obj) = item.as_object_mut() {
+                        obj.insert("status".into(), Value::String("failed".into()));
+                        obj.insert(
+                            "error".into(),
+                            Value::String("Stopped by the user or a server restart.".into()),
+                        );
+                        obj.insert("ok".into(), Value::Bool(false));
+                        modified = true;
+                    }
+                }
+            }
+            if !job_id.is_empty() && (status == "running" || modified) {
+                let new_status = if status == "running" { "stopped" } else { status };
+                let results_json = serde_json::to_string(&results).unwrap_or_else(|_| "[]".into());
+                match self {
+                    Db::Sqlite(pool) => {
+                        sqlx::query("UPDATE codebuddyJobs SET status = ?1, resultsJson = ?2 WHERE id = ?3")
+                            .bind(new_status)
+                            .bind(&results_json)
+                            .bind(job_id)
+                            .execute(pool)
+                            .await
+                            .map_err(|e| e.to_string())?;
+                    }
+                    Db::Postgres(pool) => {
+                        sqlx::query("UPDATE codebuddyJobs SET status = $1, resultsJson = $2 WHERE id = $3")
+                            .bind(new_status)
+                            .bind(&results_json)
+                            .bind(job_id)
+                            .persistent(false)
+                            .execute(pool)
+                            .await
+                            .map_err(|_| "Database update error".to_string())?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub async fn get_latest_codebuddy_job(
+        &self,
+        include_dismissed: bool,
+    ) -> Result<Option<Value>, String> {
+        let sql = if include_dismissed {
+            "SELECT id, status, count, completed, success, failed, progress, resultsJson AS results_json, createdAt AS created_at FROM codebuddyJobs ORDER BY createdAt DESC LIMIT 1"
+        } else {
+            "SELECT id, status, count, completed, success, failed, progress, resultsJson AS results_json, createdAt AS created_at FROM codebuddyJobs WHERE status != 'dismissed' ORDER BY createdAt DESC LIMIT 1"
+        };
+        match self {
+            Db::Sqlite(pool) => {
+                let row = sqlx::query(sql)
+                    .fetch_optional(pool)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                Ok(row.map(|r| {
+                    let raw = r
+                        .try_get::<Option<String>, _>("results_json")
+                        .ok()
+                        .flatten()
+                        .unwrap_or_else(|| "[]".into());
+                    let results: Value = serde_json::from_str(&raw).unwrap_or_else(|_| json!([]));
+                    json!({
+                        "id": r.try_get::<String, _>("id").unwrap_or_default(),
+                        "status": r.try_get::<Option<String>, _>("status").ok().flatten().unwrap_or_default(),
+                        "count": r.try_get::<Option<i64>, _>("count").ok().flatten().unwrap_or(0),
+                        "completed": r.try_get::<Option<i64>, _>("completed").ok().flatten().unwrap_or(0),
+                        "success": r.try_get::<Option<i64>, _>("success").ok().flatten().unwrap_or(0),
+                        "failed": r.try_get::<Option<i64>, _>("failed").ok().flatten().unwrap_or(0),
+                        "progress": r.try_get::<Option<i64>, _>("progress").ok().flatten().unwrap_or(0),
+                        "results": results,
+                        "createdAt": r.try_get::<String, _>("created_at").unwrap_or_default(),
+                    })
+                }))
+            }
+            Db::Postgres(pool) => {
+                let row = sqlx::query(sql)
+                    .persistent(false)
+                    .fetch_optional(pool)
+                    .await
+                    .map_err(|_| "Database read error".to_string())?;
+                Ok(row.map(|r| {
+                    let raw = r
+                        .try_get::<Option<String>, _>("results_json")
+                        .ok()
+                        .flatten()
+                        .unwrap_or_else(|| "[]".into());
+                    let results: Value = serde_json::from_str(&raw).unwrap_or_else(|_| json!([]));
+                    json!({
+                        "id": r.try_get::<String, _>("id").unwrap_or_default(),
+                        "status": r.try_get::<Option<String>, _>("status").ok().flatten().unwrap_or_default(),
+                        "count": r.try_get::<Option<i32>, _>("count").ok().flatten().unwrap_or(0) as i64,
+                        "completed": r.try_get::<Option<i32>, _>("completed").ok().flatten().unwrap_or(0) as i64,
+                        "success": r.try_get::<Option<i32>, _>("success").ok().flatten().unwrap_or(0) as i64,
+                        "failed": r.try_get::<Option<i32>, _>("failed").ok().flatten().unwrap_or(0) as i64,
+                        "progress": r.try_get::<Option<i32>, _>("progress").ok().flatten().unwrap_or(0) as i64,
+                        "results": results,
+                        "createdAt": r.try_get::<String, _>("created_at").unwrap_or_default(),
+                    })
+                }))
+            }
+        }
+    }
+
+    pub async fn dismiss_finished_codebuddy_jobs(&self) -> Result<(), String> {
+        let sql = "UPDATE codebuddyJobs SET status = 'dismissed' WHERE status IN ('completed', 'failed', 'stopped', 'error')";
+        match self {
+            Db::Sqlite(pool) => {
+                sqlx::query(sql).execute(pool).await.map_err(|e| e.to_string())?;
+            }
+            Db::Postgres(pool) => {
+                sqlx::query(sql)
+                    .persistent(false)
+                    .execute(pool)
+                    .await
+                    .map_err(|_| "Database update error".to_string())?;
             }
         }
         Ok(())

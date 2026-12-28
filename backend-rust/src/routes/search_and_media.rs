@@ -986,66 +986,8 @@ pub async fn tts_minimax_voices(
 }
 
 // ============================================================================
-// USAGE BY CONNECTION, METADATA REFRESH, TEST-MODELS
+// TEST-MODELS (usage_by_connection -> usage_quota.rs, metadata_refresh -> cloudflare_and_catalog.rs)
 // ============================================================================
-
-pub async fn usage_by_connection(
-    State(state): State<AppState>,
-    Path(connection_id): Path<String>,
-) -> Response {
-    let conn = match state.db.get_connection_by_id(&connection_id).await {
-        Ok(Some(c)) => c,
-        Ok(None) => {
-            return (
-                StatusCode::NOT_FOUND,
-                Json(json!({ "error": "Connection not found" })),
-            )
-                .into_response();
-        }
-        Err(_) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({ "error": "Failed to load connection" })),
-            )
-                .into_response();
-        }
-    };
-    let provider = conn.get("provider").and_then(|v| v.as_str()).unwrap_or("unknown");
-    let auth_type = conn.get("authType").and_then(|v| v.as_str()).unwrap_or("apikey");
-    Json(json!({
-        "connectionId": connection_id,
-        "provider": provider,
-        "authType": auth_type,
-        "message": "Usage quota polling is not enabled for this connection in standalone Rust mode."
-    }))
-    .into_response()
-}
-
-pub async fn metadata_refresh() -> Response {
-    let mode = std::env::var("MODEL_CATALOG_ENRICH").unwrap_or_else(|_| "off".into());
-    if mode.eq_ignore_ascii_case("off") || mode == "0" || mode.eq_ignore_ascii_case("false") {
-        return Json(json!({
-            "enabled": false,
-            "enriched": 0,
-            "fromProvider": 0,
-            "fromCatalog": 0,
-            "unknown": 0,
-            "sources": [],
-            "message": "Catalog enrichment is disabled (MODEL_CATALOG_ENRICH=off)"
-        }))
-        .into_response();
-    }
-    Json(json!({
-        "enabled": true,
-        "enriched": 0,
-        "fromProvider": 0,
-        "fromCatalog": 0,
-        "unknown": 0,
-        "sources": [],
-        "message": "Live external catalog enrichment is pending migration; existing cached metadata preserved."
-    }))
-    .into_response()
-}
 
 /// POST /api/providers/{id}/test-models — sequentially warm up first model, then test rest.
 pub async fn test_provider_models(

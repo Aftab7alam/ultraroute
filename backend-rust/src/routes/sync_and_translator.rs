@@ -146,23 +146,6 @@ pub async fn delete_sync_models(
     Json(json!({ "providerId": id, "storageAlias": storage_alias, "removed": removed })).into_response()
 }
 
-/// POST /api/providers/{id}/sync-models — Forward sync job creation to Node fallback when active;
-/// otherwise surface 501 clearly rather than faking a sync job.
-pub async fn post_sync_models(
-    State(state): State<AppState>,
-    req: axum::extract::Request,
-) -> Response {
-    if state.config.node_fallback_url.is_some() {
-        return crate::routes::fallback::proxy_to_node(State(state), req).await;
-    }
-    (
-        StatusCode::NOT_IMPLEMENTED,
-        Json(json!({
-            "error": "Model sync job queue requires the Node backend fallback (set NODE_FALLBACK_URL)."
-        })),
-    )
-        .into_response()
-}
 
 fn translator_logs_dir() -> PathBuf {
     std::env::current_dir()
@@ -244,12 +227,12 @@ pub async fn translator_save(Json(body): Json<Value>) -> Response {
     }
 }
 
-/// GET /api/translator/send — Explicitly marked as Node-fallback-only when invoked natively.
+/// GET /api/translator/send — Native Rust replay endpoint is live.
 pub async fn translator_send_status() -> Response {
     Json(json!({
-        "nativeInRust": false,
-        "requiresNodeFallback": true,
-        "note": "Use /api/translator/translate for format conversion preview or enable NODE_FALLBACK_URL for live replay."
+        "nativeInRust": true,
+        "requiresNodeFallback": false,
+        "note": "Native Rust translator replay is enabled via POST /api/translator/send."
     }))
     .into_response()
 }

@@ -1,4 +1,6 @@
 pub mod auth;
+pub mod cloudflare_and_catalog;
+pub mod codebuddy;
 pub mod combos;
 pub mod combos_test;
 pub mod compat;
@@ -10,6 +12,7 @@ pub mod model_test;
 pub mod models;
 pub mod models_extra;
 pub mod oauth;
+pub mod oauth_proxy;
 pub mod oidc_and_oauth;
 pub mod providers;
 pub mod providers_extra;
@@ -22,6 +25,7 @@ pub mod sync_and_translator;
 pub mod sync_jobs;
 pub mod system_tools;
 pub mod usage;
+pub mod usage_quota;
 
 use crate::auth::auth_middleware;
 use crate::state::AppState;
@@ -106,7 +110,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/models/custom", get(models::get_custom).post(models::add_custom).delete(models::delete_custom))
         .route("/api/models/synced", get(models::get_synced))
         .route("/api/models/metadata", get(models_extra::get_metadata))
-        .route("/api/models/metadata/refresh", post(search_and_media::metadata_refresh))
+        .route("/api/models/metadata/refresh", post(cloudflare_and_catalog::metadata_refresh))
         .route("/api/models/capabilities", get(extra_api::get_capabilities))
         .route("/api/models/capabilities/probe", post(extra_api::probe_capabilities))
         .route("/api/models/compatibility", get(models_extra::get_compatibility))
@@ -132,7 +136,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/usage/request-logs", get(usage::usage_logs))
         .route("/api/usage/providers", get(usage::usage_providers))
         .route("/api/usage/request-details", get(usage::request_details))
-        .route("/api/usage/{connectionId}", get(search_and_media::usage_by_connection))
+        .route("/api/usage/{connectionId}", get(usage_quota::usage_by_connection))
         .route("/api/pricing", get(usage::get_pricing).put(usage::put_pricing))
         .route("/api/tags", get(usage::get_tags).put(usage::put_tags).post(usage::put_tags))
         .route("/api/translator/console-logs", get(compat::console_logs))
@@ -156,11 +160,11 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/automation/ammail", get(system_tools::ammail_get).post(system_tools::ammail_post))
         .route("/api/automation/ammail/webhook", post(system_tools::ammail_webhook))
         .route("/api/automation/ammail/otps/{id}", get(system_tools::ammail_otp_get).post(system_tools::ammail_otp_post))
-        .route("/api/automation/cloudflare-ai", post(system_tools::external_runtime_required))
-        .route("/api/automation/codebuddy", get(system_tools::external_runtime_required).post(system_tools::external_runtime_required))
-        .route("/api/automation/codebuddy/debug-vnc", get(system_tools::external_runtime_required))
-        .route("/api/automation/codebuddy/test-proxy", post(system_tools::external_runtime_required))
-        .route("/api/automation/codebuddy/{id}", get(system_tools::external_runtime_required).post(system_tools::external_runtime_required).delete(system_tools::external_runtime_required))
+        .route("/api/automation/cloudflare-ai", post(cloudflare_and_catalog::cloudflare_ai_setup))
+        .route("/api/automation/codebuddy", get(codebuddy::codebuddy_get).post(codebuddy::codebuddy_post))
+        .route("/api/automation/codebuddy/debug-vnc", get(codebuddy::debug_vnc_get))
+        .route("/api/automation/codebuddy/test-proxy", post(codebuddy::test_proxy_post))
+        .route("/api/automation/codebuddy/{id}", get(codebuddy::codebuddy_by_id_get).post(codebuddy::codebuddy_by_id_post).delete(codebuddy::codebuddy_by_id_delete))
         .route("/api/automation/leonardo", get(remaining_native::leonardo_get).put(remaining_native::leonardo_put).post(remaining_native::leonardo_post))
         .route("/api/media-proxy", get(search_and_media::media_proxy).head(search_and_media::media_proxy))
         .route("/api/media-providers/tts/voices", get(search_and_media::tts_voices))
