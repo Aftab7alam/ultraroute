@@ -1744,6 +1744,131 @@ async function main() {
       return `${checks.length}/${checks.length} returned 501`;
     });
 
+    // 23. GET /api/models/bootstrap contract (UI Models page regression test)
+    await check("GET /api/models/bootstrap contract, disabled/custom/manual & nested secret sanitization", async () => {
+      const topSecret = "sk-boot-top-secret-999";
+      const nestedIdTok = "eyJ-boot-nested-idtoken-888";
+      const nestedClientSec = "cs-boot-nested-secret-777";
+      const nestedRt = "rt-boot-nested-secret-666";
+
+      const secretConnRes = await fetch(`${BASE}/api/providers`, {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({
+          provider: oaiNodeId,
+          name: "BootstrapSecretConn",
+          apiKey: topSecret,
+          providerSpecificData: {
+            baseUrl: `${mock.url}/oai`,
+            chatgptAccountId: "acct-boot-1",
+            idToken: nestedIdTok,
+            clientSecret: nestedClientSec,
+            oauth: { refresh_token: nestedRt, scope: "model.read" },
+          },
+        }),
+      });
+      assert.ok(secretConnRes.status === 200 || secretConnRes.status === 201);
+
+      const customRes = await fetch(`${BASE}/api/models/custom`, {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({
+          providerAlias: oaiNodeId,
+          id: "boot-custom-1",
+          name: "Bootstrap Custom 1",
+          type: "llm",
+        }),
+      });
+      assert.equal(customRes.status, 201);
+
+      await fetch(`${BASE}/api/models/alias`, {
+        method: "PUT",
+        headers: authHeaders,
+        body: JSON.stringify({ alias: "boot-alias", model: `${oaiNodeId}/boot-custom-1` }),
+      });
+
+      const disPost = await fetch(`${BASE}/api/models/disabled`, {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({ providerAlias: oaiNodeId, ids: ["boot-disabled-1"] }),
+      });
+      assert.equal(disPost.status, 200);
+
+      const blkPost = await fetch(`${BASE}/api/models/blocks`, {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({ providerAlias: oaiNodeId, ids: ["boot-blocked-1"] }),
+      });
+      assert.equal(blkPost.status, 200);
+
+      // Seed Node-format per-model synced entry + stale entry + manual entry + verified capability
+      const dbPath = path.join(tmpData, "db", "data.sqlite");
+      const db = new DatabaseSync(dbPath);
+      db.prepare("INSERT OR REPLACE INTO kv(scope, key, value) VALUES('syncedModels', 'openai|boot-node-synced', ?)")
+        .run(JSON.stringify({ id: "boot-node-synced", name: "Boot Node Synced", storageAlias: "openai", type: "llm", manual: false, stale: false }));
+      db.prepare("INSERT OR REPLACE INTO kv(scope, key, value) VALUES('syncedModels', 'openai|boot-stale-skip', ?)")
+        .run(JSON.stringify({ id: "boot-stale-skip", storageAlias: "openai", stale: true }));
+      db.prepare("INSERT OR REPLACE INTO kv(scope, key, value) VALUES('syncedModels', 'openai|boot-manual-keep', ?)")
+        .run(JSON.stringify({ id: "boot-manual-keep", name: "Boot Manual Keep", storageAlias: "openai", manual: true }));
+      db.prepare("INSERT OR REPLACE INTO kv(scope, key, value) VALUES('modelMetadata', 'openai/boot-node-synced', ?)")
+        .run(JSON.stringify({
+          capabilities: {
+            tools: { supported: true, source: "probe", fetchedAt: "2026-01-01T00:00:00Z" },
+            vision: { supported: null, source: "unknown" },
+          },
+        }));
+      db.close();
+
+      const llmProbe = await (await fetch(`${BASE}/api/models/test`, {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({ model: `${oaiNodeId}/mock-ok`, kind: "llm" }),
+      })).json();
+      assert.equal(llmProbe.ok, true);
+
+      // Test GET /api/models/bootstrap (actual Models page call)
+      const bootRes = await fetch(`${BASE}/api/models/bootstrap`, { headers: { cookie } });
+      assert.equal(bootRes.status, 200, `GET /api/models/bootstrap expected 200, got ${bootRes.status}`);
+      const rawText = await bootRes.text();
+      for (const secret of [topSecret, nestedIdTok, nestedClientSec, nestedRt, "sk-mock-oai-key"]) {
+        assert.ok(!rawText.includes(secret), `GET /api/models/bootstrap leaked secret!`);
+      }
+      const boot = JSON.parse(rawText);
+      for (const k of ["connections", "nodes", "customModels", "syncedModels", "aliases", "disabled", "blocked", "testResults", "capabilities"]) {
+        assert.ok(k in boot, `bootstrap missing key ${k}`);
+      }
+      const secretConn = boot.connections.find((c) => c.name === "BootstrapSecretConn");
+      assert.ok(secretConn, "BootstrapSecretConn missing");
+      assert.equal(secretConn.providerSpecificData?.chatgptAccountId, "acct-boot-1");
+      assert.equal(secretConn.providerSpecificData?.oauth?.scope, "model.read");
+      assert.ok(boot.customModels.some((m) => m.providerAlias === oaiNodeId && m.id === "boot-custom-1"));
+      assert.ok(boot.syncedModels.some((m) => m.fullModel === "openai/boot-node-synced"));
+      assert.ok(boot.syncedModels.some((m) => m.fullModel === "openai/boot-manual-keep" && m.manual === true));
+      assert.ok(!boot.syncedModels.some((m) => m.id === "boot-stale-skip"));
+      assert.equal(boot.aliases["boot-alias"], `${oaiNodeId}/boot-custom-1`);
+      assert.ok(boot.disabled[oaiNodeId]?.includes("boot-disabled-1"));
+      assert.ok(boot.blocked[oaiNodeId]?.includes("boot-blocked-1"));
+      assert.equal(boot.testResults[`${oaiNodeId}/mock-ok`]?.status, "passed");
+      assert.equal(boot.testResults[`${oaiNodeId}/stt-ok`]?.status, "passed");
+      assert.equal(boot.capabilities["openai/boot-node-synced"]?.tools?.supported, true);
+      assert.equal(boot.capabilities["openai/boot-node-synced"]?.vision, undefined);
+
+      // Re-enable via UI query-param DELETE & verify POST /api/models/bootstrap remains intact
+      const disDel = await fetch(`${BASE}/api/models/disabled?providerAlias=${encodeURIComponent(oaiNodeId)}&id=boot-disabled-1`, {
+        method: "DELETE",
+        headers: { cookie },
+      });
+      assert.equal(disDel.status, 200);
+      const bootAfter = await (await fetch(`${BASE}/api/models/bootstrap`, { headers: { cookie } })).json();
+      assert.ok(!(bootAfter.disabled[oaiNodeId] || []).includes("boot-disabled-1"));
+
+      const postBoot = await fetch(`${BASE}/api/models/bootstrap`, { method: "POST", headers: { cookie } });
+      assert.equal(postBoot.status, 200);
+      const postBootJson = await postBoot.json();
+      assert.equal(postBootJson.ok, true);
+      return `GET=200 (conns=${boot.connections.length}, synced=${boot.syncedModels.length}), 0 leaked secrets, POST=200`;
+    });
+
     // 13. SQLite backup / restore / rollback verification
     await check("SQLite backup / restore / rollback", async () => {
       await stopProc(proc);

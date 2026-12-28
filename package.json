@@ -9,11 +9,11 @@
     "frontend"
   ],
   "scripts": {
-    "dev": "npm run build:fast && if [ -f .env ]; then env -u INITIAL_PASSWORD -u API_KEY_SECRET PORT=3000 npm run start --workspace=9router-backend; else PORT=3000 npm run start --workspace=9router-backend; fi",
+    "dev": "npm run build:frontend && env -u INITIAL_PASSWORD -u API_KEY_SECRET PORT=3000 DATABASE_URL=\"${DEV_DATABASE_URL:-}\" DATA_DIR=\"${DEV_DATA_DIR:-$HOME/.9router-v3}\" sh -c 'if [ -f ./backend-rust/target/release/ultraroute-backend ] || [ -f ./backend-rust/target/release-fast/ultraroute-backend ]; then exec sh ./scripts/start-rust.sh; else exec npm run start --workspace=9router-backend; fi'",
     "build:fast": "npm --workspace=9router-frontend exec -- vite build && npm run build --workspace=9router-backend",
     "build": "npm run build:frontend && npm run build:rust",
     "build:frontend": "npm run build --workspace=9router-frontend",
-    "build:rust": "cargo build --release --manifest-path backend-rust/Cargo.toml",
+    "build:rust": "PATH=\"$HOME/.cargo/bin:$PATH\" CARGO_BUILD_JOBS=2 cargo build --profile release-fast --manifest-path backend-rust/Cargo.toml",
     "build:node": "npm run build --workspace=9router-backend",
     "start": "sh ./scripts/start-rust.sh",
     "start:rust": "sh ./scripts/start-rust.sh",

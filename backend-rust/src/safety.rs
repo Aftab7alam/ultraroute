@@ -96,21 +96,75 @@ fn ipv6_to_ipv4_compatible(v6: Ipv6Addr) -> Option<Ipv4Addr> {
     None
 }
 
-/// Strip sensitive fields from a provider connection JSON object before returning it.
-pub fn sanitize_connection_json(mut obj: serde_json::Value) -> serde_json::Value {
-    if let Some(map) = obj.as_object_mut() {
-        for key in [
-            "apiKey",
-            "accessToken",
-            "refreshToken",
-            "idToken",
-            "cookie",
-            "password",
-        ] {
-            map.remove(key);
+fn is_sensitive_connection_key(key: &str) -> bool {
+    matches!(
+        key.trim().to_ascii_lowercase().as_str(),
+        "apikey"
+            | "api_key"
+            | "accesstoken"
+            | "access_token"
+            | "refreshtoken"
+            | "refresh_token"
+            | "idtoken"
+            | "id_token"
+            | "cookie"
+            | "password"
+            | "clientsecret"
+            | "client_secret"
+            | "privatekey"
+            | "private_key"
+            | "secretkey"
+            | "secret_key"
+            | "accesskeysecret"
+            | "access_key_secret"
+            | "sessiontoken"
+            | "session_token"
+            | "sessionkey"
+            | "session_key"
+            | "authtoken"
+            | "auth_token"
+            | "signingsecret"
+            | "signing_secret"
+            | "secret"
+            | "token"
+            | "bearertoken"
+            | "bearer_token"
+            | "globalapikey"
+            | "global_api_key"
+            | "apitoken"
+            | "api_token"
+            | "oidcclientsecret"
+            | "serviceaccount"
+            | "service_account"
+            | "serviceaccountjson"
+            | "service_account_json"
+            | "credentials"
+    )
+}
+
+fn strip_sensitive_recursive(val: serde_json::Value) -> serde_json::Value {
+    match val {
+        serde_json::Value::Object(map) => {
+            let mut clean = serde_json::Map::new();
+            for (k, v) in map {
+                if is_sensitive_connection_key(&k) {
+                    continue;
+                }
+                clean.insert(k, strip_sensitive_recursive(v));
+            }
+            serde_json::Value::Object(clean)
         }
+        serde_json::Value::Array(arr) => {
+            serde_json::Value::Array(arr.into_iter().map(strip_sensitive_recursive).collect())
+        }
+        other => other,
     }
-    obj
+}
+
+/// Strip sensitive fields (top-level and nested, including providerSpecificData secrets)
+/// from a provider connection JSON object before returning it.
+pub fn sanitize_connection_json(obj: serde_json::Value) -> serde_json::Value {
+    strip_sensitive_recursive(obj)
 }
 
 /// Strip sensitive fields from a settings JSON object before returning it.
@@ -193,5 +247,43 @@ mod tests {
         let s = redact_secrets("Upstream failed with sk-abc1234567890xyz");
         assert!(!s.contains("abc1234567890xyz"));
         assert!(s.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn sanitizes_top_level_and_nested_connection_secrets() {
+        let input = serde_json::json!({
+            "id": "c1",
+            "provider": "codex",
+            "apiKey": "sk-top-secret",
+            "accessToken": "at-secret",
+            "refreshToken": "rt-secret",
+            "idToken": "id-secret",
+            "providerSpecificData": {
+                "baseUrl": "https://example.com/v1",
+                "chatgptAccountId": "acct-123",
+                "idToken": "nested-jwt-secret",
+                "clientSecret": "nested-client-secret",
+                "nested": {
+                    "refresh_token": "deep-rt-secret",
+                    "nonSecret": "keep-me"
+                }
+            }
+        });
+        let safe = sanitize_connection_json(input);
+        let serialized = safe.to_string();
+        for leaked in [
+            "sk-top-secret",
+            "at-secret",
+            "rt-secret",
+            "id-secret",
+            "nested-jwt-secret",
+            "nested-client-secret",
+            "deep-rt-secret",
+        ] {
+            assert!(!serialized.contains(leaked), "leaked secret: {leaked}");
+        }
+        assert_eq!(safe["providerSpecificData"]["baseUrl"], "https://example.com/v1");
+        assert_eq!(safe["providerSpecificData"]["chatgptAccountId"], "acct-123");
+        assert_eq!(safe["providerSpecificData"]["nested"]["nonSecret"], "keep-me");
     }
 }

@@ -193,25 +193,29 @@ pub async fn start_sync_job(
             }
         }
 
-        // Preserve any existing manual models
-        let mut final_list: Vec<Value> = state_bg
-            .db
-            .kv_get("syncedModels", &alias_bg)
-            .await
-            .ok()
-            .flatten()
-            .map(|existing| match existing {
-                Value::Array(arr) => arr
-                    .into_iter()
-                    .filter(|v| v.get("manual").and_then(|b| b.as_bool()).unwrap_or(false))
-                    .collect(),
-                Value::Object(map) => map
-                    .into_values()
-                    .filter(|v| v.get("manual").and_then(|b| b.as_bool()).unwrap_or(false))
-                    .collect(),
-                _ => Vec::new(),
-            })
-            .unwrap_or_default();
+        // Preserve any existing manual models (both per-provider and Node 'alias|model' KV keys)
+        let prefix = format!("{alias_bg}|");
+        let all_synced = state_bg.db.kv_get_all("syncedModels").await.unwrap_or_default();
+        let mut final_list: Vec<Value> = Vec::new();
+        for (k, existing) in all_synced {
+            if k == alias_bg {
+                match existing {
+                    Value::Array(arr) => final_list.extend(
+                        arr.into_iter()
+                            .filter(|v| v.get("manual").and_then(|b| b.as_bool()).unwrap_or(false)),
+                    ),
+                    Value::Object(map) => final_list.extend(
+                        map.into_values()
+                            .filter(|v| v.get("manual").and_then(|b| b.as_bool()).unwrap_or(false)),
+                    ),
+                    _ => {}
+                }
+            } else if k.starts_with(&prefix)
+                && existing.get("manual").and_then(|b| b.as_bool()).unwrap_or(false)
+            {
+                final_list.push(existing);
+            }
+        }
 
         let mut seen = std::collections::HashSet::new();
         for m in &final_list {

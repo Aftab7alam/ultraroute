@@ -89,22 +89,32 @@ pub async fn get_disabled(State(state): State<AppState>) -> Response {
     Json(json!({ "disabled": kv_as_map(&state, "disabledModels").await })).into_response()
 }
 
-pub async fn update_disabled(State(state): State<AppState>, Json(body): Json<Value>) -> Response {
-    let Some(provider) = body
+pub async fn update_disabled(
+    State(state): State<AppState>,
+    Query(q): Query<std::collections::HashMap<String, String>>,
+    method: axum::http::Method,
+    body_bytes: axum::body::Bytes,
+) -> Response {
+    let body: Value = serde_json::from_slice(&body_bytes).unwrap_or_else(|_| json!({}));
+    let provider_owned = body
         .get("provider")
         .or_else(|| body.get("providerAlias"))
         .and_then(|v| v.as_str())
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty())
-    else {
+        .or_else(|| q.get("providerAlias").or_else(|| q.get("provider")).map(|s| s.as_str()))
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let Some(provider) = provider_owned else {
         return (
             StatusCode::BAD_REQUEST,
             Json(json!({ "error": "provider is required" })),
         )
             .into_response();
     };
-    let incoming: Vec<String> = body
+
+    let mut incoming: Vec<String> = body
         .get("models")
+        .or_else(|| body.get("ids"))
         .and_then(|v| v.as_array())
         .map(|arr| {
             arr.iter()
@@ -112,10 +122,25 @@ pub async fn update_disabled(State(state): State<AppState>, Json(body): Json<Val
                 .collect()
         })
         .unwrap_or_default();
-    let mode = body.get("action").and_then(|v| v.as_str()).unwrap_or("set");
+    if incoming.is_empty() {
+        if let Some(q_id) = q.get("id").map(|s| s.trim()).filter(|s| !s.is_empty()) {
+            incoming.push(q_id.to_string());
+        }
+    }
+
+    let mode = if let Some(act) = body.get("action").and_then(|v| v.as_str()) {
+        act
+    } else if method == axum::http::Method::DELETE {
+        if incoming.is_empty() { "clear" } else { "enable" }
+    } else if body.get("ids").is_some() {
+        "disable"
+    } else {
+        "set"
+    };
+
     let existing: Vec<String> = state
         .db
-        .kv_get("disabledModels", provider)
+        .kv_get("disabledModels", &provider)
         .await
         .ok()
         .flatten()
@@ -139,14 +164,15 @@ pub async fn update_disabled(State(state): State<AppState>, Json(body): Json<Val
             let rm: std::collections::HashSet<String> = incoming.into_iter().collect();
             existing.into_iter().filter(|m| !rm.contains(m)).collect()
         }
+        "clear" => Vec::new(),
         _ => incoming,
     };
 
     if next.is_empty() {
-        let _ = state.db.kv_delete("disabledModels", provider).await;
+        let _ = state.db.kv_delete("disabledModels", &provider).await;
     } else if state
         .db
-        .kv_set("disabledModels", provider, &json!(next))
+        .kv_set("disabledModels", &provider, &json!(next))
         .await
         .is_err()
     {
@@ -156,38 +182,100 @@ pub async fn update_disabled(State(state): State<AppState>, Json(body): Json<Val
         )
             .into_response();
     }
-    Json(json!({ "provider": provider, "models": next })).into_response()
+    Json(json!({ "success": true, "provider": provider, "models": next })).into_response()
 }
 
 pub async fn get_blocks(State(state): State<AppState>) -> Response {
     Json(json!({ "blocked": kv_as_map(&state, "modelBlocks").await })).into_response()
 }
 
-pub async fn update_blocks(State(state): State<AppState>, Json(body): Json<Value>) -> Response {
-    let Some(provider) = body
+pub async fn update_blocks(
+    State(state): State<AppState>,
+    Query(q): Query<std::collections::HashMap<String, String>>,
+    method: axum::http::Method,
+    body_bytes: axum::body::Bytes,
+) -> Response {
+    let body: Value = serde_json::from_slice(&body_bytes).unwrap_or_else(|_| json!({}));
+    let provider_owned = body
         .get("provider")
         .or_else(|| body.get("providerAlias"))
         .and_then(|v| v.as_str())
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty())
-    else {
+        .or_else(|| q.get("providerAlias").or_else(|| q.get("provider")).map(|s| s.as_str()))
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let Some(provider) = provider_owned else {
         return (
             StatusCode::BAD_REQUEST,
             Json(json!({ "error": "provider is required" })),
         )
             .into_response();
     };
-    let models = body.get("models").cloned().unwrap_or_else(|| json!([]));
-    if models.as_array().map(|a| a.is_empty()).unwrap_or(true) {
-        let _ = state.db.kv_delete("modelBlocks", provider).await;
-    } else if state.db.kv_set("modelBlocks", provider, &models).await.is_err() {
+
+    let mut incoming: Vec<String> = body
+        .get("models")
+        .or_else(|| body.get("ids"))
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                .collect()
+        })
+        .unwrap_or_default();
+    if incoming.is_empty() {
+        if let Some(q_id) = q.get("id").map(|s| s.trim()).filter(|s| !s.is_empty()) {
+            incoming.push(q_id.to_string());
+        }
+    }
+
+    let mode = if method == axum::http::Method::DELETE {
+        if incoming.is_empty() { "clear" } else { "remove" }
+    } else if body.get("ids").is_some() {
+        "add"
+    } else {
+        "set"
+    };
+
+    let existing: Vec<String> = state
+        .db
+        .kv_get("modelBlocks", &provider)
+        .await
+        .ok()
+        .flatten()
+        .and_then(|v| v.as_array().cloned())
+        .map(|arr| {
+            arr.into_iter()
+                .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let next: Vec<String> = match mode {
+        "add" => {
+            let mut set: std::collections::BTreeSet<String> = existing.into_iter().collect();
+            for m in incoming {
+                set.insert(m);
+            }
+            set.into_iter().collect()
+        }
+        "remove" => {
+            let rm: std::collections::HashSet<String> = incoming.into_iter().collect();
+            existing.into_iter().filter(|m| !rm.contains(m)).collect()
+        }
+        "clear" => Vec::new(),
+        _ => incoming,
+    };
+
+    if next.is_empty() {
+        let _ = state.db.kv_delete("modelBlocks", &provider).await;
+    } else if state.db.kv_set("modelBlocks", &provider, &json!(next)).await.is_err() {
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({ "error": "Failed to update blocked models" })),
         )
             .into_response();
     }
-    Json(json!({ "provider": provider, "models": models })).into_response()
+    Json(json!({ "success": true, "provider": provider, "models": next })).into_response()
 }
 
 pub async fn get_custom(State(state): State<AppState>) -> Response {
@@ -211,24 +299,86 @@ pub async fn add_custom(State(state): State<AppState>, Json(body): Json<Value>) 
         )
             .into_response();
     }
-    if state.db.kv_set("customModels", id, &body).await.is_err() {
+    let provider_alias = body
+        .get("providerAlias")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty());
+    let (kv_key, stored) = if let Some(alias) = provider_alias {
+        let kind = body
+            .get("type")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("llm");
+        let name = body
+            .get("name")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(id);
+        let mut obj = body.clone();
+        if let Some(m) = obj.as_object_mut() {
+            m.insert("providerAlias".into(), Value::String(alias.to_string()));
+            m.insert("id".into(), Value::String(id.to_string()));
+            m.insert("type".into(), Value::String(kind.to_string()));
+            m.insert("name".into(), Value::String(name.to_string()));
+        }
+        (format!("{alias}|{id}|{kind}"), obj)
+    } else {
+        (id.to_string(), body.clone())
+    };
+    if state.db.kv_set("customModels", &kv_key, &stored).await.is_err() {
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({ "error": "Failed to save custom model" })),
         )
             .into_response();
     }
-    (StatusCode::CREATED, Json(json!({ "model": body }))).into_response()
+    (
+        StatusCode::CREATED,
+        Json(json!({ "success": true, "added": true, "model": stored })),
+    )
+        .into_response()
 }
 
-pub async fn delete_custom(State(state): State<AppState>, Json(body): Json<Value>) -> Response {
-    let id = body.get("id").and_then(|v| v.as_str()).unwrap_or("").trim();
+pub async fn delete_custom(
+    State(state): State<AppState>,
+    Query(q): Query<std::collections::HashMap<String, String>>,
+    body_bytes: axum::body::Bytes,
+) -> Response {
+    let body: Value = serde_json::from_slice(&body_bytes).unwrap_or_else(|_| json!({}));
+    let id = body
+        .get("id")
+        .and_then(|v| v.as_str())
+        .or_else(|| q.get("id").map(|s| s.as_str()))
+        .unwrap_or("")
+        .trim();
     if id.is_empty() {
         return (
             StatusCode::BAD_REQUEST,
             Json(json!({ "error": "id is required" })),
         )
             .into_response();
+    }
+    let provider_alias = body
+        .get("providerAlias")
+        .and_then(|v| v.as_str())
+        .or_else(|| q.get("providerAlias").map(|s| s.as_str()))
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty());
+    let kind = body
+        .get("type")
+        .and_then(|v| v.as_str())
+        .or_else(|| q.get("type").map(|s| s.as_str()))
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("llm");
+    if let Some(alias) = provider_alias {
+        let _ = state
+            .db
+            .kv_delete("customModels", &format!("{alias}|{id}|{kind}"))
+            .await;
     }
     let _ = state.db.kv_delete("customModels", id).await;
     Json(json!({ "success": true })).into_response()
@@ -289,7 +439,7 @@ pub async fn get_working(State(state): State<AppState>) -> Response {
     let all = kv_as_map(&state, "modelTestResults").await;
     let working: Vec<String> = all
         .into_iter()
-        .filter(|(_, v)| v.get("status").and_then(|s| s.as_str()) == Some("ok"))
+        .filter(|(_, v)| matches!(v.get("status").and_then(|s| s.as_str()), Some("passed") | Some("ok")))
         .map(|(k, _)| k.split("::").next().unwrap_or(&k).to_string())
         .collect::<std::collections::BTreeSet<_>>()
         .into_iter()

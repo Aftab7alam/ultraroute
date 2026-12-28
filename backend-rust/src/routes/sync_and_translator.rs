@@ -43,18 +43,20 @@ pub async fn get_sync_models(
         .flatten()
         .unwrap_or_else(|| json!({ "autoFetch": false, "autoSync": false, "includeUntested": false }));
 
-    let synced_raw = state
-        .db
-        .kv_get("syncedModels", &storage_alias)
-        .await
-        .ok()
-        .flatten();
-
-    let entries: Vec<Value> = match synced_raw {
-        Some(Value::Array(arr)) => arr,
-        Some(Value::Object(map)) => map.into_values().collect(),
-        _ => Vec::new(),
-    };
+    let prefix = format!("{storage_alias}|");
+    let all_synced = state.db.kv_get_all("syncedModels").await.unwrap_or_default();
+    let mut entries: Vec<Value> = Vec::new();
+    for (k, v) in all_synced {
+        if k == storage_alias {
+            match v {
+                Value::Array(arr) => entries.extend(arr),
+                Value::Object(map) => entries.extend(map.into_values()),
+                _ => {}
+            }
+        } else if k.starts_with(&prefix) {
+            entries.push(v);
+        }
+    }
     let stale_count = entries
         .iter()
         .filter(|v| v.get("stale").and_then(|b| b.as_bool()).unwrap_or(false))
@@ -117,32 +119,41 @@ pub async fn delete_sync_models(
     Query(q): Query<HashMap<String, String>>,
 ) -> Response {
     let storage_alias = resolve_storage_alias(&state, &id, q.get("storageAlias").map(|s| s.as_str()));
-    let existing = state
-        .db
-        .kv_get("syncedModels", &storage_alias)
-        .await
-        .ok()
-        .flatten();
-    let (removed, remaining) = match existing {
-        Some(Value::Array(arr)) => {
-            let total = arr.len();
-            let kept: Vec<Value> = arr
-                .into_iter()
-                .filter(|v| v.get("manual").and_then(|b| b.as_bool()).unwrap_or(false))
-                .collect();
-            (total - kept.len(), Value::Array(kept))
+    let prefix = format!("{storage_alias}|");
+    let all_synced = state.db.kv_get_all("syncedModels").await.unwrap_or_default();
+    let mut removed = 0usize;
+
+    for (k, v) in all_synced {
+        if k == storage_alias {
+            let (rm, remaining) = match v {
+                Value::Array(arr) => {
+                    let total = arr.len();
+                    let kept: Vec<Value> = arr
+                        .into_iter()
+                        .filter(|item| item.get("manual").and_then(|b| b.as_bool()).unwrap_or(false))
+                        .collect();
+                    (total - kept.len(), Value::Array(kept))
+                }
+                Value::Object(map) => {
+                    let total = map.len();
+                    let kept: serde_json::Map<String, Value> = map
+                        .into_iter()
+                        .filter(|(_, item)| item.get("manual").and_then(|b| b.as_bool()).unwrap_or(false))
+                        .collect();
+                    (total - kept.len(), Value::Object(kept))
+                }
+                _ => (0, Value::Array(Vec::new())),
+            };
+            removed += rm;
+            let _ = state.db.kv_set("syncedModels", &storage_alias, &remaining).await;
+        } else if k.starts_with(&prefix) {
+            let is_manual = v.get("manual").and_then(|b| b.as_bool()).unwrap_or(false);
+            if !is_manual {
+                let _ = state.db.kv_delete("syncedModels", &k).await;
+                removed += 1;
+            }
         }
-        Some(Value::Object(map)) => {
-            let total = map.len();
-            let kept: serde_json::Map<String, Value> = map
-                .into_iter()
-                .filter(|(_, v)| v.get("manual").and_then(|b| b.as_bool()).unwrap_or(false))
-                .collect();
-            (total - kept.len(), Value::Object(kept))
-        }
-        _ => (0, Value::Array(Vec::new())),
-    };
-    let _ = state.db.kv_set("syncedModels", &storage_alias, &remaining).await;
+    }
     Json(json!({ "providerId": id, "storageAlias": storage_alias, "removed": removed })).into_response()
 }
 

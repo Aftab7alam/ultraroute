@@ -8,18 +8,7 @@ use axum::Json;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 
-pub async fn list_connections(State(state): State<AppState>) -> Response {
-    let connections = match state.db.list_connections().await {
-        Ok(c) => c,
-        Err(_) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({ "error": "Failed to fetch providers" })),
-            )
-                .into_response();
-        }
-    };
-    let nodes = state.db.list_provider_nodes().await.unwrap_or_default();
+pub fn serialize_safe_connections(connections: Vec<Value>, nodes: &[Value]) -> Vec<Value> {
     let mut node_names: HashMap<String, String> = HashMap::new();
     for n in nodes {
         if let (Some(id), Some(name)) = (
@@ -30,7 +19,7 @@ pub async fn list_connections(State(state): State<AppState>) -> Response {
         }
     }
 
-    let safe: Vec<Value> = connections
+    connections
         .into_iter()
         .map(|c| {
             let mut safe = sanitize_connection_json(c);
@@ -61,8 +50,22 @@ pub async fn list_connections(State(state): State<AppState>) -> Response {
             }
             safe
         })
-        .collect();
+        .collect()
+}
 
+pub async fn list_connections(State(state): State<AppState>) -> Response {
+    let connections = match state.db.list_connections().await {
+        Ok(c) => c,
+        Err(_) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": "Failed to fetch providers" })),
+            )
+                .into_response();
+        }
+    };
+    let nodes = state.db.list_provider_nodes().await.unwrap_or_default();
+    let safe = serialize_safe_connections(connections, &nodes);
     Json(json!({ "connections": safe })).into_response()
 }
 

@@ -76,9 +76,14 @@ impl Db {
             let pg_opts = sqlx::postgres::PgConnectOptions::from_str(db_url)
                 .map_err(|_| "Invalid PostgreSQL connection URL".to_string())?
                 .statement_cache_capacity(0);
+            let max_conns: u32 = std::env::var("PG_POOL_MAX")
+                .ok()
+                .and_then(|v| v.trim().parse::<u32>().ok())
+                .unwrap_or(8)
+                .clamp(1, 15);
             let pool = PgPoolOptions::new()
-                .max_connections(16)
-                .acquire_timeout(Duration::from_secs(5))
+                .max_connections(max_conns)
+                .acquire_timeout(Duration::from_secs(15))
                 .connect_with(pg_opts)
                 .await
                 .map_err(|_| "Failed to connect to PostgreSQL database".to_string())?;
@@ -398,6 +403,53 @@ impl Db {
             .collect())
     }
 
+    pub async fn kv_get_scopes(
+        &self,
+        scopes: &[&str],
+    ) -> Result<std::collections::HashMap<String, Vec<(String, Value)>>, String> {
+        let mut out: std::collections::HashMap<String, Vec<(String, Value)>> =
+            std::collections::HashMap::new();
+        if scopes.is_empty() {
+            return Ok(out);
+        }
+        let rows: Vec<(String, String, String)> = match self {
+            Db::Sqlite(pool) => {
+                let placeholders: Vec<String> =
+                    (1..=scopes.len()).map(|i| format!("?{i}")).collect();
+                let sql = format!(
+                    "SELECT scope, key, value FROM kv WHERE scope IN ({})",
+                    placeholders.join(",")
+                );
+                let mut q = sqlx::query_as::<_, (String, String, String)>(&sql);
+                for s in scopes {
+                    q = q.bind(*s);
+                }
+                q.fetch_all(pool).await.map_err(|e| e.to_string())?
+            }
+            Db::Postgres(pool) => {
+                let placeholders: Vec<String> =
+                    (1..=scopes.len()).map(|i| format!("${i}")).collect();
+                let sql = format!(
+                    "SELECT scope, key, value FROM kv WHERE scope IN ({})",
+                    placeholders.join(",")
+                );
+                let mut q = sqlx::query_as::<_, (String, String, String)>(&sql).persistent(false);
+                for s in scopes {
+                    q = q.bind(*s);
+                }
+                q.fetch_all(pool).await.map_err(|e| {
+                    tracing::warn!(error = %e, "kv_get_scopes postgres error");
+                    "Database read error".to_string()
+                })?
+            }
+        };
+        for (scope, key, val) in rows {
+            let parsed = serde_json::from_str(&val).unwrap_or(Value::String(val));
+            out.entry(scope).or_default().push((key, parsed));
+        }
+        Ok(out)
+    }
+
     pub async fn kv_get(&self, scope: &str, key: &str) -> Result<Option<Value>, String> {
         let raw: Option<String> = match self {
             Db::Sqlite(pool) => {
@@ -561,7 +613,10 @@ impl Db {
                 Ok(rows.into_iter().map(sqlite_row_to_connection).collect())
             }
             Db::Postgres(pool) => {
-                let rows = sqlx::query(sql).persistent(false).fetch_all(pool).await.map_err(|_| "Database read error".to_string())?;
+                let rows = sqlx::query(sql).persistent(false).fetch_all(pool).await.map_err(|e| {
+                    tracing::warn!(error = %e, "list_connections postgres error");
+                    "Database read error".to_string()
+                })?;
                 Ok(rows.into_iter().map(pg_row_to_connection).collect())
             }
         }

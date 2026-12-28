@@ -796,7 +796,7 @@ pub async fn test_model(State(state): State<AppState>, Json(body): Json<Value>) 
                 &state,
                 model,
                 &kind,
-                "ok",
+                "passed",
                 latency_ms,
                 Some(status),
                 None,

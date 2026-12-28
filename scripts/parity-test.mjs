@@ -1267,6 +1267,65 @@ async function main() {
       return "batch SSE/pause/resume, sync-models GET/PUT, translator allowlist ok";
     });
 
+    await check("Node vs Rust GET /api/models/bootstrap parity & nested secret sanitization", async () => {
+      const nestedSecret = "idtok-parity-nested-secret-42";
+      // Seed custom model, disabled model, and connection with nested secret via Node
+      const cRes = await fetch(`${nodeUrl}/api/providers`, {
+        method: "POST",
+        headers: { "content-type": "application/json", cookie: nodeCookie },
+        body: JSON.stringify({
+          provider: seededNodeId,
+          name: "ParitySecretConn",
+          apiKey: "sk-parity-top-secret-42",
+          providerSpecificData: { baseUrl: mock.url, idToken: nestedSecret, nodeName: "ParityNode" },
+        }),
+      });
+      assert.ok(cRes.status === 200 || cRes.status === 201);
+
+      await fetch(`${nodeUrl}/api/models/custom`, {
+        method: "POST",
+        headers: { "content-type": "application/json", cookie: nodeCookie },
+        body: JSON.stringify({ providerAlias: seededNodeId, id: "parity-custom-m", name: "Parity Custom" }),
+      });
+      await fetch(`${nodeUrl}/api/models/disabled`, {
+        method: "POST",
+        headers: { "content-type": "application/json", cookie: nodeCookie },
+        body: JSON.stringify({ providerAlias: seededNodeId, ids: ["parity-disabled-m"] }),
+      });
+
+      const [nbRes, rbRes] = await Promise.all([
+        fetch(`${nodeUrl}/api/models/bootstrap`, { headers: { cookie: nodeCookie } }),
+        fetch(`${rustUrl}/api/models/bootstrap`, { headers: { cookie: rustCookie } }),
+      ]);
+      assert.equal(nbRes.status, 200);
+      assert.equal(rbRes.status, 200, `Rust GET /api/models/bootstrap expected 200, got ${rbRes.status}`);
+
+      const [nbText, rbText] = await Promise.all([nbRes.text(), rbRes.text()]);
+      for (const sec of [MOCK_KEY, "sk-parity-top-secret-42", nestedSecret]) {
+        assert.ok(!rbText.includes(sec), `Rust GET /api/models/bootstrap leaked secret: ${sec}`);
+      }
+      for (const sec of [MOCK_KEY, "sk-parity-top-secret-42"]) {
+        assert.ok(!nbText.includes(sec), `Node GET /api/models/bootstrap leaked top-level secret: ${sec}`);
+      }
+
+      const nb = JSON.parse(nbText);
+      const rb = JSON.parse(rbText);
+      const expectedKeys = ["connections", "nodes", "customModels", "syncedModels", "aliases", "disabled", "blocked", "testResults", "capabilities"];
+      for (const k of expectedKeys) {
+        assert.ok(k in nb, `Node missing key ${k}`);
+        assert.ok(k in rb, `Rust missing key ${k}`);
+      }
+      assert.ok(rb.customModels.some((m) => m.providerAlias === seededNodeId && m.id === "parity-custom-m"));
+      assert.ok(rb.disabled[seededNodeId]?.includes("parity-disabled-m"));
+      const rSecConn = rb.connections.find((c) => c.name === "ParitySecretConn");
+      assert.ok(rSecConn && rSecConn.providerSpecificData?.nodeName === "ParityNode");
+
+      // POST /api/models/bootstrap still works on Rust
+      const rbPost = await fetch(`${rustUrl}/api/models/bootstrap`, { method: "POST", headers: { cookie: rustCookie } });
+      assert.equal(rbPost.status, 200);
+      return `Node+Rust 200, same 9 keys, custom+disabled preserved, 0 secrets leaked`;
+    });
+
     // 4. SSRF protection test on separate instance with ALLOW_PRIVATE_UPSTREAMS=false
     ssrfProc = spawnProc(RUST_BIN, [], {
       PORT: String(ssrfPort),

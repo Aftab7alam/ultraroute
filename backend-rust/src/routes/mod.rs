@@ -114,7 +114,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/models/capabilities", get(extra_api::get_capabilities))
         .route("/api/models/capabilities/probe", post(extra_api::probe_capabilities))
         .route("/api/models/compatibility", get(models_extra::get_compatibility))
-        .route("/api/models/bootstrap", post(models_extra::bootstrap))
+        .route("/api/models/bootstrap", get(models_extra::get_bootstrap).post(models_extra::bootstrap))
         .route("/api/models/auto-test", get(models_extra::get_auto_test).patch(models_extra::patch_auto_test).post(models_extra::post_auto_test))
         .route("/api/models/test-results", get(models::get_test_results))
         .route("/api/models/test-batch", get(models_extra::get_test_batch).post(models_extra::post_test_batch).delete(models_extra::delete_test_batch))
