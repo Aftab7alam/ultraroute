@@ -39,7 +39,9 @@ export function getCachedEntry(url) {
   return { data: hit.data, expires: hit.expires, fetchedAt: hit.fetchedAt };
 }
 
-export async function cachedJson(url, { ttl, force = false } = {}) {
+export const DEFAULT_TIMEOUT_MS = 20000;
+
+export async function cachedJson(url, { ttl, force = false, timeoutMs = DEFAULT_TIMEOUT_MS } = {}) {
   const now = Date.now();
   if (!force) {
     const hit = entries.get(url);
@@ -52,8 +54,20 @@ export async function cachedJson(url, { ttl, force = false } = {}) {
     if (pending) return pending;
   }
   const token = typeof window !== "undefined" ? localStorage.getItem("9r_session_token") : null;
+  const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+  const effectiveTimeout = typeof timeoutMs === "number" && timeoutMs > 0 ? timeoutMs : DEFAULT_TIMEOUT_MS;
+  let timedOut = false;
+  const timer =
+    controller && Number.isFinite(effectiveTimeout)
+      ? setTimeout(() => {
+          timedOut = true;
+          controller.abort();
+        }, effectiveTimeout)
+      : null;
+
   const p = fetch(url, {
     cache: "no-store",
+    ...(controller ? { signal: controller.signal } : {}),
     ...(token ? { headers: { "x-9r-session": token } } : {}),
   })
     .then(async (res) => {
@@ -68,7 +82,14 @@ export async function cachedJson(url, { ttl, force = false } = {}) {
       }
       return result;
     })
+    .catch((err) => {
+      if (timedOut || err?.name === "AbortError") {
+        throw new Error("Request timed out — please retry");
+      }
+      throw err;
+    })
     .finally(() => {
+      if (timer) clearTimeout(timer);
       if (inflight.get(url) === p) inflight.delete(url);
     });
   inflight.set(url, p);

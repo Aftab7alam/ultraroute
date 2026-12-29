@@ -59,12 +59,10 @@ pub async fn list_connections(State(state): State<AppState>) -> Response {
     match state
         .cache
         .get_or_load(&state.db, "providers:connections", "providers", ttl, || async move {
-            let (conn_res, nodes_res) =
-                tokio::join!(db.list_connections(), db.list_provider_nodes());
-            let connections =
-                conn_res.map_err(|e| format!("Failed to fetch providers: {e}"))?;
-            let nodes =
-                nodes_res.map_err(|e| format!("Failed to fetch provider nodes: {e}"))?;
+            let (connections, nodes) = db
+                .load_providers_snapshot()
+                .await
+                .map_err(|e| format!("Failed to fetch providers: {e}"))?;
             let safe_nodes: Vec<Value> =
                 nodes.into_iter().map(sanitize_connection_json).collect();
             let safe = serialize_safe_connections(connections, &safe_nodes);

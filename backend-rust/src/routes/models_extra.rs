@@ -1030,16 +1030,10 @@ pub async fn get_bootstrap(State(state): State<AppState>) -> Response {
                 "modelTestResults",
                 "modelMetadata",
             ];
-            let (connections_res, nodes_res, scopes_res) = tokio::join!(
-                db.list_connections(),
-                db.list_provider_nodes(),
-                db.kv_get_scopes(&SCOPES),
-            );
-            let connections =
-                connections_res.map_err(|e| format!("Failed to load connections: {e}"))?;
-            let nodes = nodes_res.map_err(|e| format!("Failed to load nodes: {e}"))?;
-            let mut scopes_map =
-                scopes_res.map_err(|e| format!("Failed to load kv scopes: {e}"))?;
+            let (connections, nodes, mut scopes_map) = db
+                .load_bootstrap_snapshot(&SCOPES)
+                .await
+                .map_err(|e| format!("Failed to load bootstrap snapshot: {e}"))?;
 
             Ok(build_bootstrap_payload(
                 connections,

@@ -83,7 +83,7 @@ async fn drop_table(db: &Db, table: &str) {
             sqlx::query(&sql).execute(pool).await.expect("drop table");
         }
         DbBackend::Postgres(pool) => {
-            sqlx::query(&sql).execute(pool).await.expect("drop table");
+            sqlx::raw_sql(&sql).execute(pool).await.expect("drop table");
         }
     }
 }
@@ -652,3 +652,105 @@ async fn completeness_contracts_metadata_budget_cooldown_and_invalidation() {
         .expect("json");
     assert_eq!(provs_after["connections"][0]["isActive"], false);
 }
+
+#[tokio::test]
+async fn concurrent_large_catalog_bootstrap_and_providers_without_secret_leaks() {
+    let srv = start_test_server().await;
+    let tok = srv.state.cli_token.clone();
+
+    for idx in 0..5 {
+        srv.state
+            .db
+            .upsert_connection(&json!({
+                "id": format!("conn-large-{idx}"),
+                "provider": "openai",
+                "authType": "apikey",
+                "name": format!("OpenAI Large {idx}"),
+                "apiKey": format!("sk-secret-top-{idx}"),
+                "providerSpecificData": {
+                    "apiKey": format!("sk-secret-nested-{idx}"),
+                    "refreshToken": format!("rt-secret-{idx}")
+                },
+                "isActive": true,
+                "priority": idx + 1,
+                "testStatus": "active",
+                "createdAt": "2026-01-01T00:00:00Z",
+                "updatedAt": "2026-01-01T00:00:00Z"
+            }))
+            .await
+            .expect("seed connection");
+    }
+
+    let synced: Vec<Value> = (0..1050)
+        .map(|i| {
+            json!({
+                "id": format!("synced-model-{i:04}"),
+                "name": format!("Synced Model {i}"),
+                "provider": "openai"
+            })
+        })
+        .collect();
+    srv.state
+        .db
+        .kv_set("syncedModels", "openai", &Value::Array(synced))
+        .await
+        .expect("seed 1050 synced models");
+    srv.state
+        .db
+        .kv_set("disabledModels", "openai", &json!(["synced-model-0007"]))
+        .await
+        .expect("seed disabled state");
+
+    let reads_before = srv.state.db.metrics.reads_total.load(Ordering::Relaxed);
+    let mut handles = Vec::new();
+    for i in 0..24 {
+        let client = srv.client.clone();
+        let base = srv.base_url.clone();
+        let token = tok.clone();
+        handles.push(tokio::spawn(async move {
+            let endpoint = if i % 2 == 0 {
+                "/api/models/bootstrap"
+            } else {
+                "/api/providers"
+            };
+            let resp = client
+                .get(format!("{base}{endpoint}"))
+                .header("x-9r-cli-token", &token)
+                .send()
+                .await
+                .expect("send");
+            assert_eq!(resp.status().as_u16(), 200, "expected 200 for {endpoint}");
+            let text = resp.text().await.expect("body");
+            assert!(
+                !text.contains("sk-secret-top-")
+                    && !text.contains("sk-secret-nested-")
+                    && !text.contains("rt-secret-"),
+                "secret material leaked in {endpoint}"
+            );
+            let body: Value = serde_json::from_str(&text).expect("json");
+            (endpoint, body)
+        }));
+    }
+
+    for h in handles {
+        let (endpoint, body) = h.await.expect("join");
+        assert_eq!(
+            body["connections"].as_array().map(|a| a.len()).unwrap_or(0),
+            5,
+            "all 5 connections must load for {endpoint}"
+        );
+        if endpoint == "/api/models/bootstrap" {
+            let synced_arr = body["syncedModels"].as_array().expect("synced");
+            assert_eq!(synced_arr.len(), 1050, "all 1050 synced models must load");
+            assert_eq!(body["disabled"]["openai"][0], "synced-model-0007");
+        }
+    }
+
+    let reads_after = srv.state.db.metrics.reads_total.load(Ordering::Relaxed);
+    assert!(
+        reads_after - reads_before <= 8,
+        "expected singleflight coalescing to bound DB reads, saw {}",
+        reads_after - reads_before
+    );
+}
+

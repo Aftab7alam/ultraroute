@@ -181,3 +181,41 @@ A **fresh `release-fast` Rust binary** (`backend-rust/target/release-fast/ultrar
   - Warm catalog reads (`providers`, `nodes`, `synced`, `custom`, `disabled`, `availability`, `metadata`, `combos`, `v1/models`, `v1beta/models`, and `compat-scopes`) now hit Rust memory (`99.0%` cache hit rate) instead of transferring full KV scopes on every request.
   - Under repeated dashboard navigation and `compatibility` polling against a remote Postgres instance, eliminating `~99,755` redundant KV row reads per 50 `compatibility` calls (`-76.1%` total rows read) should reduce Postgres query egress proportionally, while uncached per-request auth/API-key lookups and live `list_connections()` in `compatibility` will continue to incur small bounded round trips by design.
 
+---
+
+## 7. Production Supavisor Transaction-Pooling & Stuck-Loading Root Cause Fix (`2026-12-29`)
+
+### Verified Root Causes
+1. **SQLx 0.8.6 Extended Query Split Across Supavisor `ReadyForQuery('I')` (`backend-rust/src/db.rs`):**
+   - Inspecting `sqlx-postgres-0.8.6/src/connection/executor.rs` confirmed that even with `.statement_cache_capacity(0)` and `.persistent(false)`, `sqlx::query(...)` enters the Extended Query Protocol in two separate network round-trips (`Parse("") + Describe("") + Sync -> ReadyForQuery('I')`, followed by `Bind("") + Execute + Close + Sync`).
+   - Under Supavisor transaction pooling, `ReadyForQuery('I')` detaches and reassigns the underlying PostgreSQL backend slot between `Prepare` and `Bind`. This directly caused the observed production errors: `"bind message supplies 7 parameters, but prepared statement \"\" requires 0"` (from 7-scope `kv_get_scopes`) and `data_row.rs: index out of bounds: the len is 6 but the index is 7` (from `providerNodes` 6-column rows vs `providerConnections` 10-column metadata).
+2. **Singleflight Leader Cancellation/Panic Stall (`backend-rust/src/cache.rs`):**
+   - `CacheStore::get_or_load` had no RAII cleanup guard on the inflight leader. If a leader future panicked or was dropped/cancelled mid-flight, its `InflightSlot` remained inside `self.inflight` with `result == None`, stranding waiting/subsequent callers indefinitely.
+3. **Frontend Missing Request Timeouts (`frontend/src/shared/utils/cachedJson.js`, `frontend/src/pages/models/page.jsx`):**
+   - Unbounded `fetch()` calls inside `cachedJson` and the models metadata effect lacked `AbortController` timeouts, leaving the Models page stuck on `"Loading models…"` when a backend request stalled.
+
+### Fixes Implemented
+- **PostgreSQL Pooler & Connection Non-Reuse (`backend-rust/src/db.rs`):**
+  - Added `PgConnGuard` (RAII `PoolConnection<Postgres>`, armed by default → calls `close_on_drop()` if dropped on error, cancellation, or panic before `disarm()`).
+  - Routed all 0-parameter PostgreSQL queries through `pg_raw_fetch_all` / `pg_raw_fetch_optional` / `pg_raw_execute` using `sqlx::raw_sql` (PGv3 Simple Query protocol, single round-trip) + `Connection::should_flush` checks.
+  - Routed all parameterized PostgreSQL reads and writes through `PgTx::begin(pool, read_only)` (`BEGIN READ ONLY` / `BEGIN` .. `COMMIT`) so Supavisor pins a single backend session across `Prepare` and `Bind`, with zero blind write retries when outcome is unknown.
+  - Configured `PgPoolOptions` with `idle_timeout(60s)`, `max_lifetime(900s)`, `test_before_acquire(true)`, and `after_release(|conn, _| !Connection::should_flush(conn))`.
+  - Added `Db::load_providers_snapshot` and `Db::load_bootstrap_snapshot` to execute provider connections, provider nodes, and bootstrap KV scopes in a single pinned read-only transaction snapshot on PostgreSQL (used by `GET /api/providers` and `GET /api/models/bootstrap`).
+- **Singleflight Cancel & Panic Resilience (`backend-rust/src/cache.rs`):**
+  - Added `InflightLeaderGuard` to wake all waiting followers with an explicit error and evict the `Arc::ptr_eq` slot on cancellation or panic, plus poison-tolerant mutex locking (`.unwrap_or_else(|e| e.into_inner())`). Never caches failed/partial loads.
+- **Frontend Timeout & Retry Recovery (`frontend/src/shared/utils/cachedJson.js`, `frontend/src/pages/models/page.jsx`):**
+  - Added `AbortController` timeout (`20s` default) to `cachedJson` (clears `inflight`, skips caching on abort/error, surfaces `"Request timed out — please retry"`) and `15s` cleanup timeout to visible-page `/api/models/metadata` fetches.
+
+### Verified Checks (`2026-12-29`)
+| Check | Command / Scope | Result |
+|---|---|---|
+| Rust unit & integration suite | `CARGO_BUILD_JOBS=2 cargo test --profile release-fast --manifest-path backend-rust/Cargo.toml` | **61/61 passed, 0 failed** (`0.41s`), including Supavisor PGv3 wire simulation (slot-rotation mismatch reproduction, 20-task concurrent 7-scope bootstrap + 1,100 models + 10-col connections, cancelled/errored connection non-reuse, write non-retry), cache leader cancel/panic safety, and HTTP 24-way concurrent large-catalog bootstrap/providers |
+| Rust release-fast binary build | `CARGO_BUILD_JOBS=2 cargo build --profile release-fast --manifest-path backend-rust/Cargo.toml` | **Succeeded** (`backend-rust/target/release-fast/ultraroute-backend`, 0 errors) |
+| Standalone Rust binary suite | `env -u NODE_FALLBACK_URL RUST_BIN=backend-rust/target/release-fast/ultraroute-backend node scripts/standalone-rust-test.mjs` | **29/29 passed, 0 failed** |
+| Frontend JS lint, tests & build | `node scripts/check-js.mjs && npm run test:frontend && npm run build:frontend` | **93/93 tests passed, 0 failed**, Vite production bundle built cleanly (includes `cachedJson` timeout & 503 retry recovery tests) |
+| Backend Node contract suite | `npm run test:backend` | **351/351 passed, 0 failed, 2 skipped** |
+
+### Explicitly Not Tested in This Environment
+- **Docker image build & container run (`docker build` / `docker-compose`):** `docker` is absent in this container.
+- **Live Supavisor + PostgreSQL runtime:** `psql`, `postgres`, and `pg_isready` are absent in this container, and the remote PostgreSQL pooler configured in `.env` was intentionally left untouched. PostgreSQL/Supavisor transaction-pooling behavior was verified via the deterministic in-process PGv3 transaction-pooler wire simulator in `backend-rust/src/db.rs` (`pg_pooler_tests`).
+

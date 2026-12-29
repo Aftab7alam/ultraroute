@@ -181,3 +181,54 @@ test("buildActiveModelCatalog preserves >6000 models, duplicate bare IDs, and cu
     "custom providerNode metadata must be preserved"
   );
 });
+
+test("cachedJson surfaces HTTP 503/timeout cleanly and recovers on subsequent retry without poisoning cache", async () => {
+  const { cachedJson, getCachedEntry } = await loadFreshCachedJson();
+  const original = globalThis.fetch;
+  let callCount = 0;
+  globalThis.fetch = async (url, init) => {
+    callCount += 1;
+    if (callCount === 1) {
+      return {
+        ok: false,
+        status: 503,
+        json: async () => ({ error: "Database read error" }),
+      };
+    }
+    if (callCount === 2) {
+      return new Promise((_, reject) => {
+        init.signal?.addEventListener("abort", () => {
+          const e = new Error("Aborted");
+          e.name = "AbortError";
+          reject(e);
+        });
+      });
+    }
+    return {
+      ok: true,
+      status: 200,
+      json: async () => ({ connections: [{ id: "c1" }], syncedModels: [{ id: "m1" }] }),
+    };
+  };
+  try {
+    const first = await cachedJson("/api/models/bootstrap");
+    assert.equal(first.ok, false);
+    assert.equal(first.status, 503);
+    assert.equal(getCachedEntry("/api/models/bootstrap"), null);
+
+    await assert.rejects(
+      () => cachedJson("/api/models/bootstrap", { timeoutMs: 25 }),
+      /timed out/i,
+    );
+    assert.equal(getCachedEntry("/api/models/bootstrap"), null);
+
+    const third = await cachedJson("/api/models/bootstrap", { force: true, timeoutMs: 500 });
+    assert.equal(third.ok, true);
+    assert.equal(third.data.connections.length, 1);
+    assert.equal(third.data.syncedModels.length, 1);
+    assert.equal(callCount, 3);
+  } finally {
+    globalThis.fetch = original;
+  }
+});
+

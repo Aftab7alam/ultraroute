@@ -131,3 +131,39 @@ test("clearAllCache empties the cache", async () => {
     mock.restore();
   }
 });
+
+test("cachedJson aborts hung requests on timeout, clears inflight, does not cache, and allows immediate retry", async () => {
+  const { cachedJson, getCachedEntry } = await loadFresh();
+  let attempt = 0;
+  const mock = withMockFetch((url, init) => {
+    attempt += 1;
+    if (attempt === 1) {
+      // Simulate stalled server that respects AbortSignal
+      return new Promise((_, reject) => {
+        init.signal?.addEventListener("abort", () => {
+          const err = new Error("Aborted");
+          err.name = "AbortError";
+          reject(err);
+        });
+      });
+    }
+    return jsonResponse({ connections: [{ id: "recovered" }] });
+  });
+  try {
+    await assert.rejects(
+      () => cachedJson("/api/models/bootstrap", { timeoutMs: 30 }),
+      /timed out/i,
+      "stalled request must reject rather than hang forever",
+    );
+    assert.equal(getCachedEntry("/api/models/bootstrap"), null, "timed-out attempt must not be cached");
+
+    // Immediate retry must fire a fresh fetch (inflight cleared) and succeed
+    const res = await cachedJson("/api/models/bootstrap", { timeoutMs: 500 });
+    assert.equal(res.ok, true);
+    assert.equal(res.data.connections[0].id, "recovered");
+    assert.equal(attempt, 2);
+  } finally {
+    mock.restore();
+  }
+});
+

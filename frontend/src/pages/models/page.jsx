@@ -723,15 +723,27 @@ export default function ModelsPage() {
   useEffect(() => {
     if (!pagedSignature) return;
     let cancelled = false;
+    const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+    const timer = controller ? setTimeout(() => controller.abort(), 15000) : null;
     (async () => {
       try {
-        const res = await fetch(`/api/models/metadata?ids=${encodeURIComponent(pagedSignature)}`, { cache: "no-store" });
+        const res = await fetch(`/api/models/metadata?ids=${encodeURIComponent(pagedSignature)}`, {
+          cache: "no-store",
+          ...(controller ? { signal: controller.signal } : {}),
+        });
         if (!res.ok) return;
         const body = await res.json().catch(() => ({}));
         if (!cancelled) setMetadataById((prev) => ({ ...prev, ...(body.metadata || {}) }));
       } catch { /* chips stay unknown */ }
+      finally {
+        if (timer) clearTimeout(timer);
+      }
     })();
-    return () => { cancelled = true; };
+    return () => {
+      cancelled = true;
+      if (timer) clearTimeout(timer);
+      controller?.abort();
+    };
   }, [pagedSignature]);
 
   const visibleCount = useMemo(() => allEntries.reduce((count, entry) => (

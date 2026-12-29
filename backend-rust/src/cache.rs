@@ -155,10 +155,49 @@ impl InflightSlot {
     }
 
     fn finish(&self, res: Result<Arc<CachedItem>, String>) {
-        if let Ok(mut guard) = self.result.lock() {
-            *guard = Some(res);
-        }
+        let mut guard = self.result.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = Some(res);
+        drop(guard);
         self.notify.notify_waiters();
+    }
+}
+
+struct InflightLeaderGuard<'a> {
+    inflight: &'a StdMutex<HashMap<String, Arc<InflightSlot>>>,
+    key: String,
+    slot: Arc<InflightSlot>,
+    finished: bool,
+}
+
+impl<'a> InflightLeaderGuard<'a> {
+    fn complete(mut self, outcome: Result<Arc<CachedItem>, String>) {
+        self.finished = true;
+        {
+            let mut map = self.inflight.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(current) = map.get(&self.key) {
+                if Arc::ptr_eq(current, &self.slot) {
+                    map.remove(&self.key);
+                }
+            }
+        }
+        self.slot.finish(outcome);
+    }
+}
+
+impl Drop for InflightLeaderGuard<'_> {
+    fn drop(&mut self) {
+        if !self.finished {
+            {
+                let mut map = self.inflight.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(current) = map.get(&self.key) {
+                    if Arc::ptr_eq(current, &self.slot) {
+                        map.remove(&self.key);
+                    }
+                }
+            }
+            self.slot
+                .finish(Err("Request cancelled or failed while loading".to_string()));
+        }
     }
 }
 
@@ -261,7 +300,10 @@ impl CacheStore {
             return;
         }
         let needs_check = {
-            let guard = self.last_version_check.lock().unwrap();
+            let guard = self
+                .last_version_check
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             match *guard {
                 Some(t) => t.elapsed() >= interval,
                 None => true,
@@ -274,7 +316,10 @@ impl CacheStore {
         let _lock = self.version_sync_lock.lock().await;
         // Re-check inside lock so coalesced waiters skip duplicate DB queries.
         {
-            let guard = self.last_version_check.lock().unwrap();
+            let guard = self
+                .last_version_check
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             if let Some(t) = *guard {
                 if t.elapsed() < interval {
                     return;
@@ -282,7 +327,10 @@ impl CacheStore {
             }
         }
         {
-            let mut guard = self.last_version_check.lock().unwrap();
+            let mut guard = self
+                .last_version_check
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             *guard = Some(Instant::now());
         }
 
@@ -413,7 +461,7 @@ impl CacheStore {
         }
 
         let role = {
-            let mut map = self.inflight.lock().unwrap();
+            let mut map = self.inflight.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(existing) = map.get(key) {
                 Role::Follower(existing.clone())
             } else {
@@ -428,7 +476,13 @@ impl CacheStore {
                 self.metrics.coalesced.fetch_add(1, Ordering::Relaxed);
                 loop {
                     let notified = slot.notify.notified();
-                    if let Some(res) = slot.result.lock().unwrap().as_ref().cloned() {
+                    if let Some(res) = slot
+                        .result
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .as_ref()
+                        .cloned()
+                    {
                         return res;
                     }
                     notified.await;
@@ -436,6 +490,12 @@ impl CacheStore {
             }
             Role::Leader(slot) => {
                 self.metrics.misses.fetch_add(1, Ordering::Relaxed);
+                let guard = InflightLeaderGuard {
+                    inflight: &self.inflight,
+                    key: key.to_string(),
+                    slot,
+                    finished: false,
+                };
                 let start_gen = self.generation();
                 let outcome = match loader().await {
                     Ok(val) => {
@@ -444,11 +504,7 @@ impl CacheStore {
                     }
                     Err(e) => Err(e),
                 };
-                {
-                    let mut map = self.inflight.lock().unwrap();
-                    map.remove(key);
-                }
-                slot.finish(outcome.clone());
+                guard.complete(outcome.clone());
                 outcome
             }
         }
@@ -704,4 +760,113 @@ mod tests {
             .unwrap();
         assert_eq!(v2.value["ver"], 2);
     }
+
+    #[tokio::test]
+    async fn cache_leader_cancellation_wakes_followers_and_allows_retry() {
+        let (_dir, db) = test_db().await;
+        let cache = Arc::new(CacheStore::new(CacheConfig {
+            version_check_interval: Duration::ZERO,
+            ..Default::default()
+        }));
+
+        let c_leader = cache.clone();
+        let d_leader = db.clone();
+        let started = Arc::new(tokio::sync::Notify::new());
+        let started_tx = started.clone();
+        let leader = tokio::spawn(async move {
+            c_leader
+                .get_or_load(&d_leader, "bootstrap", "models", Duration::from_secs(30), || async move {
+                    started_tx.notify_one();
+                    tokio::time::sleep(Duration::from_secs(10)).await;
+                    Ok(json!({ "ok": true }))
+                })
+                .await
+        });
+
+        started.notified().await;
+
+        let c_follower = cache.clone();
+        let d_follower = db.clone();
+        let follower = tokio::spawn(async move {
+            c_follower
+                .get_or_load(&d_follower, "bootstrap", "models", Duration::from_secs(30), || async {
+                    Ok(json!({ "should_not_run_as_follower": true }))
+                })
+                .await
+        });
+
+        // Give follower a moment to register on the inflight slot, then abort the leader.
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        leader.abort();
+        let _ = leader.await;
+
+        let follower_res = tokio::time::timeout(Duration::from_secs(2), follower)
+            .await
+            .expect("follower must not hang when leader cancels")
+            .expect("follower task join");
+        assert!(follower_res.is_err(), "follower must receive error on leader cancellation");
+
+        // Subsequent call must reload cleanly and succeed (nothing stale cached).
+        let recovered = cache
+            .get_or_load(&db, "bootstrap", "models", Duration::from_secs(30), || async {
+                Ok(json!({ "recovered": true }))
+            })
+            .await
+            .expect("recovery load should succeed");
+        assert_eq!(recovered.value["recovered"], true);
+    }
+
+    #[tokio::test]
+    async fn cache_leader_panic_does_not_poison_inflight_or_waiters() {
+        let (_dir, db) = test_db().await;
+        let cache = Arc::new(CacheStore::new(CacheConfig {
+            version_check_interval: Duration::ZERO,
+            ..Default::default()
+        }));
+
+        let c_leader = cache.clone();
+        let d_leader = db.clone();
+        let started = Arc::new(tokio::sync::Notify::new());
+        let started_tx = started.clone();
+        let leader = tokio::spawn(async move {
+            c_leader
+                .get_or_load(&d_leader, "bootstrap", "models", Duration::from_secs(30), || async move {
+                    started_tx.notify_one();
+                    tokio::time::sleep(Duration::from_millis(30)).await;
+                    panic!("simulated data_row panic");
+                })
+                .await
+        });
+
+        started.notified().await;
+
+        let c_follower = cache.clone();
+        let d_follower = db.clone();
+        let follower = tokio::spawn(async move {
+            c_follower
+                .get_or_load(&d_follower, "bootstrap", "models", Duration::from_secs(30), || async {
+                    Ok(json!({ "unexpected": true }))
+                })
+                .await
+        });
+
+        let leader_join = leader.await;
+        assert!(leader_join.is_err(), "leader task panicked");
+
+        let follower_res = tokio::time::timeout(Duration::from_secs(2), follower)
+            .await
+            .expect("follower must not hang after leader panic")
+            .expect("follower task join");
+        assert!(follower_res.is_err(), "follower must receive error on leader panic");
+
+        // Cache mutexes and inflight map remain healthy for next load.
+        let recovered = cache
+            .get_or_load(&db, "bootstrap", "models", Duration::from_secs(30), || async {
+                Ok(json!({ "ok": 1 }))
+            })
+            .await
+            .expect("post-panic load should succeed");
+        assert_eq!(recovered.value["ok"], 1);
+    }
 }
+
