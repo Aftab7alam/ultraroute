@@ -2,8 +2,9 @@
 // Tab switches remount pages; without this every visit refires the same
 // half-dozen requests. Mutations explicitly invalidate their endpoints.
 
-const entries = new Map(); // url -> { data, expires }
+const entries = new Map(); // url -> { data, expires, fetchedAt }
 const inflight = new Map(); // url -> Promise
+const MAX_CACHE_ENTRIES = 100;
 
 export const CACHE_TTLS = {
   providers: 30000,
@@ -19,11 +20,34 @@ function ttlFor(url) {
   return CACHE_TTLS.default;
 }
 
+function setLruEntry(url, entry) {
+  if (entries.has(url)) entries.delete(url);
+  entries.set(url, entry);
+  while (entries.size > MAX_CACHE_ENTRIES) {
+    const oldestKey = entries.keys().next().value;
+    if (oldestKey === undefined) break;
+    entries.delete(oldestKey);
+  }
+}
+
+export function getCachedEntry(url) {
+  const hit = entries.get(url);
+  if (!hit) return null;
+  // Touch key for LRU recency without altering expiration
+  entries.delete(url);
+  entries.set(url, hit);
+  return { data: hit.data, expires: hit.expires, fetchedAt: hit.fetchedAt };
+}
+
 export async function cachedJson(url, { ttl, force = false } = {}) {
   const now = Date.now();
   if (!force) {
     const hit = entries.get(url);
-    if (hit && hit.expires > now) return hit.data;
+    if (hit && hit.expires > now) {
+      entries.delete(url);
+      entries.set(url, hit);
+      return hit.data;
+    }
     const pending = inflight.get(url);
     if (pending) return pending;
   }
@@ -39,7 +63,8 @@ export async function cachedJson(url, { ttl, force = false } = {}) {
     .then((result) => {
       // Cache successful reads only; errors always refetch.
       if (result.ok) {
-        entries.set(url, { data: result, expires: Date.now() + (ttl ?? ttlFor(url)) });
+        const ts = Date.now();
+        setLruEntry(url, { data: result, expires: ts + (ttl ?? ttlFor(url)), fetchedAt: ts });
       }
       return result;
     })

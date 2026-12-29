@@ -1,11 +1,14 @@
+use crate::cache::DbMetrics;
 use crate::config::AppConfig;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sqlx::postgres::{PgPool, PgPoolOptions, PgRow};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePoolOptions, SqliteRow};
 use sqlx::Row;
+use std::collections::HashMap;
 use std::str::FromStr;
-use std::time::Duration;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 pub const LATEST_SCHEMA_VERSION: i64 = 2;
 
@@ -27,9 +30,15 @@ pub const EXPECTED_TABLES: &[&str] = &[
 ];
 
 #[derive(Clone)]
-pub enum Db {
+pub enum DbBackend {
     Sqlite(SqlitePool),
     Postgres(PgPool),
+}
+
+#[derive(Clone)]
+pub struct Db {
+    pub backend: DbBackend,
+    pub metrics: Arc<DbMetrics>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -65,10 +74,14 @@ pub struct InitInfo {
 
 impl Db {
     pub fn driver_name(&self) -> &'static str {
-        match self {
-            Db::Sqlite(_) => "sqlx-sqlite",
-            Db::Postgres(_) => "postgresql",
+        match &self.backend {
+            DbBackend::Sqlite(_) => "sqlx-sqlite",
+            DbBackend::Postgres(_) => "postgresql",
         }
+    }
+
+    pub fn metrics_snapshot(&self) -> Value {
+        self.metrics.snapshot()
     }
 
     pub async fn connect(cfg: &AppConfig) -> Result<Self, String> {
@@ -87,7 +100,10 @@ impl Db {
                 .connect_with(pg_opts)
                 .await
                 .map_err(|_| "Failed to connect to PostgreSQL database".to_string())?;
-            let db = Db::Postgres(pool);
+            let db = Db {
+                backend: DbBackend::Postgres(pool),
+                metrics: Arc::new(DbMetrics::default()),
+            };
             db.ensure_schema().await?;
             tracing::info!("DB dialect: PostgreSQL (statement cache disabled for pooler compatibility)");
             Ok(db)
@@ -110,7 +126,10 @@ impl Db {
                 .connect_with(opts)
                 .await
                 .map_err(|e| format!("Failed to open SQLite database: {e}"))?;
-            let db = Db::Sqlite(pool);
+            let db = Db {
+                backend: DbBackend::Sqlite(pool),
+                metrics: Arc::new(DbMetrics::default()),
+            };
             db.ensure_schema().await?;
             tracing::info!(path = %cfg.sqlite_path.display(), "DB dialect: SQLite");
             Ok(db)
@@ -120,7 +139,7 @@ impl Db {
     /// Additive, non-destructive schema bootstrap matching Node's 14-table layout.
     /// Never drops or alters existing rows.
     pub async fn ensure_schema(&self) -> Result<(), String> {
-        let is_pg = matches!(self, Db::Postgres(_));
+        let is_pg = matches!(&self.backend, DbBackend::Postgres(_));
         let auto_inc = if is_pg {
             "SERIAL PRIMARY KEY"
         } else {
@@ -165,8 +184,8 @@ impl Db {
             "CREATE INDEX IF NOT EXISTS idx_ammail_otps_used ON ammailOtps(usedAt, receivedAt DESC)".into(),
         ];
 
-        match self {
-            Db::Sqlite(pool) => {
+        match &self.backend {
+            DbBackend::Sqlite(pool) => {
                 for stmt in &ddl {
                     sqlx::query(stmt)
                         .execute(pool)
@@ -188,7 +207,7 @@ impl Db {
                     .map_err(|e| e.to_string())?;
                 }
             }
-            Db::Postgres(pool) => {
+            DbBackend::Postgres(pool) => {
                 for (idx, stmt) in ddl.iter().enumerate() {
                     sqlx::raw_sql(stmt)
                         .execute(pool)
@@ -263,8 +282,8 @@ impl Db {
         };
 
         let result: Result<(i64, Vec<String>), String> = async {
-            match self {
-                Db::Sqlite(pool) => {
+            match &self.backend {
+                DbBackend::Sqlite(pool) => {
                     let ver: i64 = sqlx::query_scalar::<_, String>(
                         "SELECT value FROM _meta WHERE key = 'schemaVersion'",
                     )
@@ -280,7 +299,7 @@ impl Db {
                             .map_err(|e| e.to_string())?;
                     Ok((ver, rows))
                 }
-                Db::Postgres(pool) => {
+                DbBackend::Postgres(pool) => {
                     let ver_rows: Vec<PgRow> = sqlx::raw_sql(
                         "SELECT value FROM _meta WHERE key = 'schemaVersion'",
                     )
@@ -338,19 +357,96 @@ impl Db {
         diag
     }
 
+    // ─── Multi-Instance Cache Version (_meta.cacheVersion) ─────────────────
+
+    pub async fn get_cache_version(&self) -> Result<u64, String> {
+        let t0 = Instant::now();
+        self.metrics.record_version_check();
+        let raw: Option<String> = match &self.backend {
+            DbBackend::Sqlite(pool) => {
+                sqlx::query_scalar("SELECT value FROM _meta WHERE key = 'cacheVersion'")
+                    .fetch_optional(pool)
+                    .await
+                    .map_err(|e| {
+                        self.metrics.record_error();
+                        e.to_string()
+                    })?
+            }
+            DbBackend::Postgres(pool) => {
+                sqlx::query_scalar("SELECT value FROM _meta WHERE key = 'cacheVersion'")
+                    .persistent(false)
+                    .fetch_optional(pool)
+                    .await
+                    .map_err(|_| {
+                        self.metrics.record_error();
+                        "Database read error".to_string()
+                    })?
+            }
+        };
+        let bytes = raw.as_ref().map(|s| s.len()).unwrap_or(0);
+        self.metrics
+            .record_read(usize::from(raw.is_some()), bytes, t0.elapsed());
+        Ok(raw.and_then(|s| s.trim().parse::<u64>().ok()).unwrap_or(0))
+    }
+
+    pub async fn bump_cache_version(&self) -> Result<u64, String> {
+        self.metrics.record_write();
+        let raw: String = match &self.backend {
+            DbBackend::Sqlite(pool) => {
+                sqlx::query_scalar(
+                    "INSERT INTO _meta(key, value) VALUES('cacheVersion', '1') \
+                     ON CONFLICT(key) DO UPDATE SET value = CAST(COALESCE(NULLIF(CAST(_meta.value AS INTEGER), 0), 0) + 1 AS TEXT) \
+                     RETURNING value",
+                )
+                .fetch_one(pool)
+                .await
+                .map_err(|e| {
+                    self.metrics.record_error();
+                    e.to_string()
+                })?
+            }
+            DbBackend::Postgres(pool) => {
+                sqlx::query_scalar(
+                    "INSERT INTO _meta(key, value) VALUES('cacheVersion', '1') \
+                     ON CONFLICT(key) DO UPDATE SET value = CAST((CASE WHEN _meta.value ~ '^[0-9]+$' THEN _meta.value::BIGINT ELSE 0 END) + 1 AS TEXT) \
+                     RETURNING value",
+                )
+                .persistent(false)
+                .fetch_one(pool)
+                .await
+                .map_err(|_| {
+                    self.metrics.record_error();
+                    "Database write error".to_string()
+                })?
+            }
+        };
+        Ok(raw.trim().parse::<u64>().unwrap_or(1))
+    }
+
     // ─── Settings ──────────────────────────────────────────────────────────
 
     pub async fn get_settings(&self) -> Result<Value, String> {
-        let raw: Option<String> = match self {
-            Db::Sqlite(pool) => sqlx::query_scalar("SELECT data FROM settings WHERE id = 1")
+        let t0 = Instant::now();
+        let raw: Option<String> = match &self.backend {
+            DbBackend::Sqlite(pool) => sqlx::query_scalar("SELECT data FROM settings WHERE id = 1")
                 .fetch_optional(pool)
                 .await
-                .map_err(|e| e.to_string())?,
-            Db::Postgres(pool) => sqlx::query_scalar("SELECT data FROM settings WHERE id = 1")
-                .persistent(false).fetch_optional(pool)
+                .map_err(|e| {
+                    self.metrics.record_error();
+                    e.to_string()
+                })?,
+            DbBackend::Postgres(pool) => sqlx::query_scalar("SELECT data FROM settings WHERE id = 1")
+                .persistent(false)
+                .fetch_optional(pool)
                 .await
-                .map_err(|_| "Database read error".to_string())?,
+                .map_err(|_| {
+                    self.metrics.record_error();
+                    "Database read error".to_string()
+                })?,
         };
+        let bytes = raw.as_ref().map(|s| s.len()).unwrap_or(0);
+        self.metrics
+            .record_read(usize::from(raw.is_some()), bytes, t0.elapsed());
         Ok(raw
             .and_then(|s| serde_json::from_str::<Value>(&s).ok())
             .filter(|v| v.is_object())
@@ -358,25 +454,33 @@ impl Db {
     }
 
     pub async fn save_settings(&self, data: &Value) -> Result<(), String> {
+        self.metrics.record_write();
         let serialized = serde_json::to_string(data).map_err(|e| e.to_string())?;
-        match self {
-            Db::Sqlite(pool) => {
+        match &self.backend {
+            DbBackend::Sqlite(pool) => {
                 sqlx::query(
                     "INSERT INTO settings(id, data) VALUES(1, ?1) ON CONFLICT(id) DO UPDATE SET data = excluded.data",
                 )
                 .bind(&serialized)
                 .execute(pool)
                 .await
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| {
+                    self.metrics.record_error();
+                    e.to_string()
+                })?;
             }
-            Db::Postgres(pool) => {
+            DbBackend::Postgres(pool) => {
                 sqlx::query(
                     "INSERT INTO settings(id, data) VALUES(1, $1) ON CONFLICT(id) DO UPDATE SET data = excluded.data",
                 )
                 .bind(&serialized)
-                .persistent(false).execute(pool)
+                .persistent(false)
+                .execute(pool)
                 .await
-                .map_err(|_| "Database write error".to_string())?;
+                .map_err(|_| {
+                    self.metrics.record_error();
+                    "Database write error".to_string()
+                })?;
             }
         }
         Ok(())
@@ -385,22 +489,90 @@ impl Db {
     // ─── KV Store ──────────────────────────────────────────────────────────
 
     pub async fn kv_get_all(&self, scope: &str) -> Result<Vec<(String, Value)>, String> {
-        let rows: Vec<(String, String)> = match self {
-            Db::Sqlite(pool) => sqlx::query_as("SELECT key, value FROM kv WHERE scope = ?1")
+        let t0 = Instant::now();
+        let rows: Vec<(String, String)> = match &self.backend {
+            DbBackend::Sqlite(pool) => sqlx::query_as("SELECT key, value FROM kv WHERE scope = ?1")
                 .bind(scope)
                 .fetch_all(pool)
                 .await
-                .map_err(|e| e.to_string())?,
-            Db::Postgres(pool) => sqlx::query_as("SELECT key, value FROM kv WHERE scope = $1")
+                .map_err(|e| {
+                    self.metrics.record_error();
+                    e.to_string()
+                })?,
+            DbBackend::Postgres(pool) => sqlx::query_as("SELECT key, value FROM kv WHERE scope = $1")
                 .bind(scope)
-                .persistent(false).fetch_all(pool)
+                .persistent(false)
+                .fetch_all(pool)
                 .await
-                .map_err(|_| "Database read error".to_string())?,
+                .map_err(|_| {
+                    self.metrics.record_error();
+                    "Database read error".to_string()
+                })?,
         };
+        let bytes: usize = rows.iter().map(|(k, v)| k.len() + v.len()).sum();
+        self.metrics.record_read(rows.len(), bytes, t0.elapsed());
         Ok(rows
             .into_iter()
             .map(|(k, v)| (k, serde_json::from_str(&v).unwrap_or(Value::String(v))))
             .collect())
+    }
+
+    pub async fn kv_get_by_keys(
+        &self,
+        scope: &str,
+        keys: &[String],
+    ) -> Result<HashMap<String, Value>, String> {
+        let mut out = HashMap::new();
+        if keys.is_empty() {
+            return Ok(out);
+        }
+        for chunk in keys.chunks(200) {
+            let t0 = Instant::now();
+            let rows: Vec<(String, String)> = match &self.backend {
+                DbBackend::Sqlite(pool) => {
+                    let placeholders: Vec<String> =
+                        (0..chunk.len()).map(|i| format!("?{}", i + 2)).collect();
+                    let sql = format!(
+                        "SELECT key, value FROM kv WHERE scope = ?1 AND key IN ({})",
+                        placeholders.join(",")
+                    );
+                    let mut q = sqlx::query_as::<_, (String, String)>(&sql).bind(scope);
+                    for k in chunk {
+                        q = q.bind(k);
+                    }
+                    q.fetch_all(pool).await.map_err(|e| {
+                        self.metrics.record_error();
+                        e.to_string()
+                    })?
+                }
+                DbBackend::Postgres(pool) => {
+                    let placeholders: Vec<String> =
+                        (0..chunk.len()).map(|i| format!("${}", i + 2)).collect();
+                    let sql = format!(
+                        "SELECT key, value FROM kv WHERE scope = $1 AND key IN ({})",
+                        placeholders.join(",")
+                    );
+                    let mut q = sqlx::query_as::<_, (String, String)>(&sql)
+                        .bind(scope)
+                        .persistent(false);
+                    for k in chunk {
+                        q = q.bind(k);
+                    }
+                    q.fetch_all(pool).await.map_err(|e| {
+                        self.metrics.record_error();
+                        tracing::warn!(error = %e, "kv_get_by_keys postgres error");
+                        "Database read error".to_string()
+                    })?
+                }
+            };
+            let bytes: usize = rows.iter().map(|(k, v)| k.len() + v.len()).sum();
+            self.metrics.record_read(rows.len(), bytes, t0.elapsed());
+            for (k, v) in rows {
+                let parsed = serde_json::from_str(&v).unwrap_or(Value::String(v));
+                out.insert(k, parsed);
+            }
+        }
+        Ok(out)
     }
 
     pub async fn kv_get_scopes(
@@ -412,8 +584,9 @@ impl Db {
         if scopes.is_empty() {
             return Ok(out);
         }
-        let rows: Vec<(String, String, String)> = match self {
-            Db::Sqlite(pool) => {
+        let t0 = Instant::now();
+        let rows: Vec<(String, String, String)> = match &self.backend {
+            DbBackend::Sqlite(pool) => {
                 let placeholders: Vec<String> =
                     (1..=scopes.len()).map(|i| format!("?{i}")).collect();
                 let sql = format!(
@@ -424,9 +597,12 @@ impl Db {
                 for s in scopes {
                     q = q.bind(*s);
                 }
-                q.fetch_all(pool).await.map_err(|e| e.to_string())?
+                q.fetch_all(pool).await.map_err(|e| {
+                    self.metrics.record_error();
+                    e.to_string()
+                })?
             }
-            Db::Postgres(pool) => {
+            DbBackend::Postgres(pool) => {
                 let placeholders: Vec<String> =
                     (1..=scopes.len()).map(|i| format!("${i}")).collect();
                 let sql = format!(
@@ -438,11 +614,14 @@ impl Db {
                     q = q.bind(*s);
                 }
                 q.fetch_all(pool).await.map_err(|e| {
+                    self.metrics.record_error();
                     tracing::warn!(error = %e, "kv_get_scopes postgres error");
                     "Database read error".to_string()
                 })?
             }
         };
+        let bytes: usize = rows.iter().map(|(s, k, v)| s.len() + k.len() + v.len()).sum();
+        self.metrics.record_read(rows.len(), bytes, t0.elapsed());
         for (scope, key, val) in rows {
             let parsed = serde_json::from_str(&val).unwrap_or(Value::String(val));
             out.entry(scope).or_default().push((key, parsed));
@@ -451,31 +630,43 @@ impl Db {
     }
 
     pub async fn kv_get(&self, scope: &str, key: &str) -> Result<Option<Value>, String> {
-        let raw: Option<String> = match self {
-            Db::Sqlite(pool) => {
+        let t0 = Instant::now();
+        let raw: Option<String> = match &self.backend {
+            DbBackend::Sqlite(pool) => {
                 sqlx::query_scalar("SELECT value FROM kv WHERE scope = ?1 AND key = ?2")
                     .bind(scope)
                     .bind(key)
                     .fetch_optional(pool)
                     .await
-                    .map_err(|e| e.to_string())?
+                    .map_err(|e| {
+                        self.metrics.record_error();
+                        e.to_string()
+                    })?
             }
-            Db::Postgres(pool) => {
+            DbBackend::Postgres(pool) => {
                 sqlx::query_scalar("SELECT value FROM kv WHERE scope = $1 AND key = $2")
                     .bind(scope)
                     .bind(key)
-                    .persistent(false).fetch_optional(pool)
+                    .persistent(false)
+                    .fetch_optional(pool)
                     .await
-                    .map_err(|_| "Database read error".to_string())?
+                    .map_err(|_| {
+                        self.metrics.record_error();
+                        "Database read error".to_string()
+                    })?
             }
         };
+        let bytes = raw.as_ref().map(|s| s.len()).unwrap_or(0);
+        self.metrics
+            .record_read(usize::from(raw.is_some()), bytes, t0.elapsed());
         Ok(raw.map(|v| serde_json::from_str(&v).unwrap_or(Value::String(v))))
     }
 
     pub async fn kv_set(&self, scope: &str, key: &str, value: &Value) -> Result<(), String> {
+        self.metrics.record_write();
         let serialized = serde_json::to_string(value).map_err(|e| e.to_string())?;
-        match self {
-            Db::Sqlite(pool) => {
+        match &self.backend {
+            DbBackend::Sqlite(pool) => {
                 sqlx::query(
                     "INSERT INTO kv(scope, key, value) VALUES(?1, ?2, ?3) ON CONFLICT(scope, key) DO UPDATE SET value = excluded.value",
                 )
@@ -484,38 +675,53 @@ impl Db {
                 .bind(&serialized)
                 .execute(pool)
                 .await
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| {
+                    self.metrics.record_error();
+                    e.to_string()
+                })?;
             }
-            Db::Postgres(pool) => {
+            DbBackend::Postgres(pool) => {
                 sqlx::query(
                     "INSERT INTO kv(scope, key, value) VALUES($1, $2, $3) ON CONFLICT(scope, key) DO UPDATE SET value = excluded.value",
                 )
                 .bind(scope)
                 .bind(key)
                 .bind(&serialized)
-                .persistent(false).execute(pool)
+                .persistent(false)
+                .execute(pool)
                 .await
-                .map_err(|_| "Database write error".to_string())?;
+                .map_err(|_| {
+                    self.metrics.record_error();
+                    "Database write error".to_string()
+                })?;
             }
         }
         Ok(())
     }
 
     pub async fn kv_delete(&self, scope: &str, key: &str) -> Result<bool, String> {
-        let affected = match self {
-            Db::Sqlite(pool) => sqlx::query("DELETE FROM kv WHERE scope = ?1 AND key = ?2")
+        self.metrics.record_write();
+        let affected = match &self.backend {
+            DbBackend::Sqlite(pool) => sqlx::query("DELETE FROM kv WHERE scope = ?1 AND key = ?2")
                 .bind(scope)
                 .bind(key)
                 .execute(pool)
                 .await
-                .map_err(|e| e.to_string())?
+                .map_err(|e| {
+                    self.metrics.record_error();
+                    e.to_string()
+                })?
                 .rows_affected(),
-            Db::Postgres(pool) => sqlx::query("DELETE FROM kv WHERE scope = $1 AND key = $2")
+            DbBackend::Postgres(pool) => sqlx::query("DELETE FROM kv WHERE scope = $1 AND key = $2")
                 .bind(scope)
                 .bind(key)
-                .persistent(false).execute(pool)
+                .persistent(false)
+                .execute(pool)
                 .await
-                .map_err(|_| "Database delete error".to_string())?
+                .map_err(|_| {
+                    self.metrics.record_error();
+                    "Database delete error".to_string()
+                })?
                 .rows_affected(),
         };
         Ok(affected > 0)
@@ -525,12 +731,12 @@ impl Db {
 
     pub async fn list_api_keys(&self) -> Result<Vec<Value>, String> {
         let sql = "SELECT id, key, name, machineId AS machine_id, isActive AS is_active, createdAt AS created_at FROM apiKeys ORDER BY createdAt ASC";
-        match self {
-            Db::Sqlite(pool) => {
+        match &self.backend {
+            DbBackend::Sqlite(pool) => {
                 let rows = sqlx::query(sql).fetch_all(pool).await.map_err(|e| e.to_string())?;
                 Ok(rows.into_iter().map(sqlite_row_to_api_key).collect())
             }
-            Db::Postgres(pool) => {
+            DbBackend::Postgres(pool) => {
                 let rows = sqlx::query(sql).persistent(false).fetch_all(pool).await.map_err(|_| "Database read error".to_string())?;
                 Ok(rows.into_iter().map(pg_row_to_api_key).collect())
             }
@@ -538,8 +744,8 @@ impl Db {
     }
 
     pub async fn get_api_key_by_id(&self, id: &str) -> Result<Option<Value>, String> {
-        match self {
-            Db::Sqlite(pool) => {
+        match &self.backend {
+            DbBackend::Sqlite(pool) => {
                 let row = sqlx::query("SELECT id, key, name, machineId AS machine_id, isActive AS is_active, createdAt AS created_at FROM apiKeys WHERE id = ?1")
                     .bind(id)
                     .fetch_optional(pool)
@@ -547,7 +753,7 @@ impl Db {
                     .map_err(|e| e.to_string())?;
                 Ok(row.map(sqlite_row_to_api_key))
             }
-            Db::Postgres(pool) => {
+            DbBackend::Postgres(pool) => {
                 let row = sqlx::query("SELECT id, key, name, machineId AS machine_id, isActive AS is_active, createdAt AS created_at FROM apiKeys WHERE id = $1")
                     .bind(id)
                     .persistent(false).fetch_optional(pool)
@@ -559,13 +765,13 @@ impl Db {
     }
 
     pub async fn insert_api_key(&self, id: &str, key: &str, name: &str, machine_id: &str, created_at: &str) -> Result<(), String> {
-        match self {
-            Db::Sqlite(pool) => {
+        match &self.backend {
+            DbBackend::Sqlite(pool) => {
                 sqlx::query("INSERT INTO apiKeys(id, key, name, machineId, isActive, createdAt) VALUES(?1, ?2, ?3, ?4, 1, ?5)")
                     .bind(id).bind(key).bind(name).bind(machine_id).bind(created_at)
                     .execute(pool).await.map_err(|e| e.to_string())?;
             }
-            Db::Postgres(pool) => {
+            DbBackend::Postgres(pool) => {
                 sqlx::query("INSERT INTO apiKeys(id, key, name, machineId, isActive, createdAt) VALUES($1, $2, $3, $4, 1, $5)")
                     .bind(id).bind(key).bind(name).bind(machine_id).bind(created_at)
                     .persistent(false).execute(pool).await.map_err(|_| "Database write error".to_string())?;
@@ -576,68 +782,97 @@ impl Db {
 
     pub async fn update_api_key(&self, id: &str, name: &str, is_active: bool) -> Result<bool, String> {
         let active: i64 = if is_active { 1 } else { 0 };
-        let affected = match self {
-            Db::Sqlite(pool) => sqlx::query("UPDATE apiKeys SET name = ?1, isActive = ?2 WHERE id = ?3")
+        let affected = match &self.backend {
+            DbBackend::Sqlite(pool) => sqlx::query("UPDATE apiKeys SET name = ?1, isActive = ?2 WHERE id = ?3")
                 .bind(name).bind(active).bind(id).execute(pool).await.map_err(|e| e.to_string())?.rows_affected(),
-            Db::Postgres(pool) => sqlx::query("UPDATE apiKeys SET name = $1, isActive = $2 WHERE id = $3")
+            DbBackend::Postgres(pool) => sqlx::query("UPDATE apiKeys SET name = $1, isActive = $2 WHERE id = $3")
                 .bind(name).bind(active as i32).bind(id).persistent(false).execute(pool).await.map_err(|_| "Database write error".to_string())?.rows_affected(),
         };
         Ok(affected > 0)
     }
 
     pub async fn delete_api_key(&self, id: &str) -> Result<bool, String> {
-        let affected = match self {
-            Db::Sqlite(pool) => sqlx::query("DELETE FROM apiKeys WHERE id = ?1").bind(id).execute(pool).await.map_err(|e| e.to_string())?.rows_affected(),
-            Db::Postgres(pool) => sqlx::query("DELETE FROM apiKeys WHERE id = $1").bind(id).persistent(false).execute(pool).await.map_err(|_| "Database delete error".to_string())?.rows_affected(),
+        let affected = match &self.backend {
+            DbBackend::Sqlite(pool) => sqlx::query("DELETE FROM apiKeys WHERE id = ?1").bind(id).execute(pool).await.map_err(|e| e.to_string())?.rows_affected(),
+            DbBackend::Postgres(pool) => sqlx::query("DELETE FROM apiKeys WHERE id = $1").bind(id).persistent(false).execute(pool).await.map_err(|_| "Database delete error".to_string())?.rows_affected(),
         };
         Ok(affected > 0)
     }
 
     pub async fn validate_api_key(&self, key: &str) -> Result<bool, String> {
-        let row: Option<i64> = match self {
-            Db::Sqlite(pool) => sqlx::query_scalar("SELECT isActive FROM apiKeys WHERE key = ?1")
-                .bind(key).fetch_optional(pool).await.map_err(|e| e.to_string())?,
-            Db::Postgres(pool) => sqlx::query_scalar::<_, i32>("SELECT isActive FROM apiKeys WHERE key = $1")
-                .bind(key).persistent(false).fetch_optional(pool).await.map_err(|_| "Database read error".to_string())?.map(|v| v as i64),
+        let t0 = Instant::now();
+        let row: Option<i64> = match &self.backend {
+            DbBackend::Sqlite(pool) => sqlx::query_scalar("SELECT isActive FROM apiKeys WHERE key = ?1")
+                .bind(key)
+                .fetch_optional(pool)
+                .await
+                .map_err(|e| {
+                    self.metrics.record_error();
+                    e.to_string()
+                })?,
+            DbBackend::Postgres(pool) => sqlx::query_scalar::<_, i32>("SELECT isActive FROM apiKeys WHERE key = $1")
+                .bind(key)
+                .persistent(false)
+                .fetch_optional(pool)
+                .await
+                .map_err(|_| {
+                    self.metrics.record_error();
+                    "Database read error".to_string()
+                })?
+                .map(|v| v as i64),
         };
+        self.metrics.record_read(usize::from(row.is_some()), 8, t0.elapsed());
         Ok(row == Some(1))
     }
 
     // ─── Provider Connections ──────────────────────────────────────────────
 
     pub async fn list_connections(&self) -> Result<Vec<Value>, String> {
+        let t0 = Instant::now();
         let sql = "SELECT id, provider, authType AS auth_type, name, email, priority, isActive AS is_active, data, createdAt AS created_at, updatedAt AS updated_at FROM providerConnections ORDER BY COALESCE(priority, 999999) ASC, createdAt ASC";
-        match self {
-            Db::Sqlite(pool) => {
-                let rows = sqlx::query(sql).fetch_all(pool).await.map_err(|e| e.to_string())?;
-                Ok(rows.into_iter().map(sqlite_row_to_connection).collect())
+        let out: Vec<Value> = match &self.backend {
+            DbBackend::Sqlite(pool) => {
+                let rows = sqlx::query(sql).fetch_all(pool).await.map_err(|e| {
+                    self.metrics.record_error();
+                    e.to_string()
+                })?;
+                rows.into_iter().map(sqlite_row_to_connection).collect()
             }
-            Db::Postgres(pool) => {
+            DbBackend::Postgres(pool) => {
                 let rows = sqlx::query(sql).persistent(false).fetch_all(pool).await.map_err(|e| {
+                    self.metrics.record_error();
                     tracing::warn!(error = %e, "list_connections postgres error");
                     "Database read error".to_string()
                 })?;
-                Ok(rows.into_iter().map(pg_row_to_connection).collect())
+                rows.into_iter().map(pg_row_to_connection).collect()
             }
-        }
+        };
+        let approx_bytes: usize = out.iter().map(|v| v.to_string().len()).sum();
+        self.metrics.record_read(out.len(), approx_bytes, t0.elapsed());
+        Ok(out)
     }
 
     pub async fn get_connection_by_id(&self, id: &str) -> Result<Option<Value>, String> {
-        match self {
-            Db::Sqlite(pool) => {
+        let t0 = Instant::now();
+        let res = match &self.backend {
+            DbBackend::Sqlite(pool) => {
                 let row = sqlx::query("SELECT id, provider, authType AS auth_type, name, email, priority, isActive AS is_active, data, createdAt AS created_at, updatedAt AS updated_at FROM providerConnections WHERE id = ?1")
-                    .bind(id).fetch_optional(pool).await.map_err(|e| e.to_string())?;
-                Ok(row.map(sqlite_row_to_connection))
+                    .bind(id).fetch_optional(pool).await.map_err(|e| { self.metrics.record_error(); e.to_string() })?;
+                row.map(sqlite_row_to_connection)
             }
-            Db::Postgres(pool) => {
+            DbBackend::Postgres(pool) => {
                 let row = sqlx::query("SELECT id, provider, authType AS auth_type, name, email, priority, isActive AS is_active, data, createdAt AS created_at, updatedAt AS updated_at FROM providerConnections WHERE id = $1")
-                    .bind(id).persistent(false).fetch_optional(pool).await.map_err(|_| "Database read error".to_string())?;
-                Ok(row.map(pg_row_to_connection))
+                    .bind(id).persistent(false).fetch_optional(pool).await.map_err(|_| { self.metrics.record_error(); "Database read error".to_string() })?;
+                row.map(pg_row_to_connection)
             }
-        }
+        };
+        let approx_bytes = res.as_ref().map(|v| v.to_string().len()).unwrap_or(0);
+        self.metrics.record_read(usize::from(res.is_some()), approx_bytes, t0.elapsed());
+        Ok(res)
     }
 
     pub async fn upsert_connection(&self, conn: &Value) -> Result<(), String> {
+        self.metrics.record_write();
         let id = conn.get("id").and_then(|v| v.as_str()).unwrap_or_default();
         let provider = conn.get("provider").and_then(|v| v.as_str()).unwrap_or_default();
         let auth_type = conn.get("authType").and_then(|v| v.as_str()).unwrap_or("apikey");
@@ -655,25 +890,26 @@ impl Db {
         }
         let data = serde_json::to_string(&data_obj).map_err(|e| e.to_string())?;
 
-        match self {
-            Db::Sqlite(pool) => {
+        match &self.backend {
+            DbBackend::Sqlite(pool) => {
                 sqlx::query("INSERT INTO providerConnections(id, provider, authType, name, email, priority, isActive, data, createdAt, updatedAt) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10) ON CONFLICT(id) DO UPDATE SET provider=excluded.provider, authType=excluded.authType, name=excluded.name, email=excluded.email, priority=excluded.priority, isActive=excluded.isActive, data=excluded.data, updatedAt=excluded.updatedAt")
                     .bind(id).bind(provider).bind(auth_type).bind(name).bind(email).bind(priority).bind(is_active).bind(&data).bind(created_at).bind(updated_at)
-                    .execute(pool).await.map_err(|e| e.to_string())?;
+                    .execute(pool).await.map_err(|e| { self.metrics.record_error(); e.to_string() })?;
             }
-            Db::Postgres(pool) => {
+            DbBackend::Postgres(pool) => {
                 sqlx::query("INSERT INTO providerConnections(id, provider, authType, name, email, priority, isActive, data, createdAt, updatedAt) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) ON CONFLICT(id) DO UPDATE SET provider=excluded.provider, authType=excluded.authType, name=excluded.name, email=excluded.email, priority=excluded.priority, isActive=excluded.isActive, data=excluded.data, updatedAt=excluded.updatedAt")
                     .bind(id).bind(provider).bind(auth_type).bind(name).bind(email).bind(priority.map(|v| v as i32)).bind(is_active as i32).bind(&data).bind(created_at).bind(updated_at)
-                    .persistent(false).execute(pool).await.map_err(|_| "Database write error".to_string())?;
+                    .persistent(false).execute(pool).await.map_err(|_| { self.metrics.record_error(); "Database write error".to_string() })?;
             }
         }
         Ok(())
     }
 
     pub async fn delete_connection(&self, id: &str) -> Result<bool, String> {
-        let affected = match self {
-            Db::Sqlite(pool) => sqlx::query("DELETE FROM providerConnections WHERE id = ?1").bind(id).execute(pool).await.map_err(|e| e.to_string())?.rows_affected(),
-            Db::Postgres(pool) => sqlx::query("DELETE FROM providerConnections WHERE id = $1").bind(id).persistent(false).execute(pool).await.map_err(|_| "Database delete error".to_string())?.rows_affected(),
+        self.metrics.record_write();
+        let affected = match &self.backend {
+            DbBackend::Sqlite(pool) => sqlx::query("DELETE FROM providerConnections WHERE id = ?1").bind(id).execute(pool).await.map_err(|e| { self.metrics.record_error(); e.to_string() })?.rows_affected(),
+            DbBackend::Postgres(pool) => sqlx::query("DELETE FROM providerConnections WHERE id = $1").bind(id).persistent(false).execute(pool).await.map_err(|_| { self.metrics.record_error(); "Database delete error".to_string() })?.rows_affected(),
         };
         Ok(affected > 0)
     }
@@ -681,35 +917,44 @@ impl Db {
     // ─── Provider Nodes ────────────────────────────────────────────────────
 
     pub async fn list_provider_nodes(&self) -> Result<Vec<Value>, String> {
+        let t0 = Instant::now();
         let sql = "SELECT id, type, name, data, createdAt AS created_at, updatedAt AS updated_at FROM providerNodes ORDER BY createdAt ASC";
-        match self {
-            Db::Sqlite(pool) => {
-                let rows = sqlx::query(sql).fetch_all(pool).await.map_err(|e| e.to_string())?;
-                Ok(rows.into_iter().map(sqlite_row_to_node).collect())
+        let out: Vec<Value> = match &self.backend {
+            DbBackend::Sqlite(pool) => {
+                let rows = sqlx::query(sql).fetch_all(pool).await.map_err(|e| { self.metrics.record_error(); e.to_string() })?;
+                rows.into_iter().map(sqlite_row_to_node).collect()
             }
-            Db::Postgres(pool) => {
-                let rows = sqlx::query(sql).persistent(false).fetch_all(pool).await.map_err(|_| "Database read error".to_string())?;
-                Ok(rows.into_iter().map(pg_row_to_node).collect())
+            DbBackend::Postgres(pool) => {
+                let rows = sqlx::query(sql).persistent(false).fetch_all(pool).await.map_err(|_| { self.metrics.record_error(); "Database read error".to_string() })?;
+                rows.into_iter().map(pg_row_to_node).collect()
             }
-        }
+        };
+        let approx_bytes: usize = out.iter().map(|v| v.to_string().len()).sum();
+        self.metrics.record_read(out.len(), approx_bytes, t0.elapsed());
+        Ok(out)
     }
 
     pub async fn get_provider_node_by_id(&self, id: &str) -> Result<Option<Value>, String> {
-        match self {
-            Db::Sqlite(pool) => {
+        let t0 = Instant::now();
+        let res = match &self.backend {
+            DbBackend::Sqlite(pool) => {
                 let row = sqlx::query("SELECT id, type, name, data, createdAt AS created_at, updatedAt AS updated_at FROM providerNodes WHERE id = ?1")
-                    .bind(id).fetch_optional(pool).await.map_err(|e| e.to_string())?;
-                Ok(row.map(sqlite_row_to_node))
+                    .bind(id).fetch_optional(pool).await.map_err(|e| { self.metrics.record_error(); e.to_string() })?;
+                row.map(sqlite_row_to_node)
             }
-            Db::Postgres(pool) => {
+            DbBackend::Postgres(pool) => {
                 let row = sqlx::query("SELECT id, type, name, data, createdAt AS created_at, updatedAt AS updated_at FROM providerNodes WHERE id = $1")
-                    .bind(id).persistent(false).fetch_optional(pool).await.map_err(|_| "Database read error".to_string())?;
-                Ok(row.map(pg_row_to_node))
+                    .bind(id).persistent(false).fetch_optional(pool).await.map_err(|_| { self.metrics.record_error(); "Database read error".to_string() })?;
+                row.map(pg_row_to_node)
             }
-        }
+        };
+        let approx_bytes = res.as_ref().map(|v| v.to_string().len()).unwrap_or(0);
+        self.metrics.record_read(usize::from(res.is_some()), approx_bytes, t0.elapsed());
+        Ok(res)
     }
 
     pub async fn upsert_provider_node(&self, node: &Value) -> Result<(), String> {
+        self.metrics.record_write();
         let id = node.get("id").and_then(|v| v.as_str()).unwrap_or_default();
         let node_type = node.get("type").and_then(|v| v.as_str()).unwrap_or("openai-compatible");
         let name = node.get("name").and_then(|v| v.as_str()).unwrap_or_default();
@@ -722,25 +967,26 @@ impl Db {
             }
         }
         let data = serde_json::to_string(&data_obj).map_err(|e| e.to_string())?;
-        match self {
-            Db::Sqlite(pool) => {
+        match &self.backend {
+            DbBackend::Sqlite(pool) => {
                 sqlx::query("INSERT INTO providerNodes(id, type, name, data, createdAt, updatedAt) VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(id) DO UPDATE SET type=excluded.type, name=excluded.name, data=excluded.data, updatedAt=excluded.updatedAt")
                     .bind(id).bind(node_type).bind(name).bind(&data).bind(created_at).bind(updated_at)
-                    .execute(pool).await.map_err(|e| e.to_string())?;
+                    .execute(pool).await.map_err(|e| { self.metrics.record_error(); e.to_string() })?;
             }
-            Db::Postgres(pool) => {
+            DbBackend::Postgres(pool) => {
                 sqlx::query("INSERT INTO providerNodes(id, type, name, data, createdAt, updatedAt) VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT(id) DO UPDATE SET type=excluded.type, name=excluded.name, data=excluded.data, updatedAt=excluded.updatedAt")
                     .bind(id).bind(node_type).bind(name).bind(&data).bind(created_at).bind(updated_at)
-                    .persistent(false).execute(pool).await.map_err(|_| "Database write error".to_string())?;
+                    .persistent(false).execute(pool).await.map_err(|_| { self.metrics.record_error(); "Database write error".to_string() })?;
             }
         }
         Ok(())
     }
 
     pub async fn delete_provider_node(&self, id: &str) -> Result<bool, String> {
-        let affected = match self {
-            Db::Sqlite(pool) => sqlx::query("DELETE FROM providerNodes WHERE id = ?1").bind(id).execute(pool).await.map_err(|e| e.to_string())?.rows_affected(),
-            Db::Postgres(pool) => sqlx::query("DELETE FROM providerNodes WHERE id = $1").bind(id).persistent(false).execute(pool).await.map_err(|_| "Database delete error".to_string())?.rows_affected(),
+        self.metrics.record_write();
+        let affected = match &self.backend {
+            DbBackend::Sqlite(pool) => sqlx::query("DELETE FROM providerNodes WHERE id = ?1").bind(id).execute(pool).await.map_err(|e| { self.metrics.record_error(); e.to_string() })?.rows_affected(),
+            DbBackend::Postgres(pool) => sqlx::query("DELETE FROM providerNodes WHERE id = $1").bind(id).persistent(false).execute(pool).await.map_err(|_| { self.metrics.record_error(); "Database delete error".to_string() })?.rows_affected(),
         };
         Ok(affected > 0)
     }
@@ -748,27 +994,31 @@ impl Db {
     // ─── Combos ────────────────────────────────────────────────────────────
 
     pub async fn list_combos(&self) -> Result<Vec<Value>, String> {
+        let t0 = Instant::now();
         let sql = "SELECT id, name, kind, models, strategy, stepCount AS step_count, createdAt AS created_at, updatedAt AS updated_at FROM combos ORDER BY createdAt ASC";
-        match self {
-            Db::Sqlite(pool) => {
-                let rows = sqlx::query(sql).fetch_all(pool).await.map_err(|e| e.to_string())?;
-                Ok(rows.into_iter().map(sqlite_row_to_combo).collect())
+        let out: Vec<Value> = match &self.backend {
+            DbBackend::Sqlite(pool) => {
+                let rows = sqlx::query(sql).fetch_all(pool).await.map_err(|e| { self.metrics.record_error(); e.to_string() })?;
+                rows.into_iter().map(sqlite_row_to_combo).collect()
             }
-            Db::Postgres(pool) => {
-                let rows = sqlx::query(sql).persistent(false).fetch_all(pool).await.map_err(|_| "Database read error".to_string())?;
-                Ok(rows.into_iter().map(pg_row_to_combo).collect())
+            DbBackend::Postgres(pool) => {
+                let rows = sqlx::query(sql).persistent(false).fetch_all(pool).await.map_err(|_| { self.metrics.record_error(); "Database read error".to_string() })?;
+                rows.into_iter().map(pg_row_to_combo).collect()
             }
-        }
+        };
+        let approx_bytes: usize = out.iter().map(|v| v.to_string().len()).sum();
+        self.metrics.record_read(out.len(), approx_bytes, t0.elapsed());
+        Ok(out)
     }
 
     pub async fn get_combo_by_id(&self, id: &str) -> Result<Option<Value>, String> {
-        match self {
-            Db::Sqlite(pool) => {
+        match &self.backend {
+            DbBackend::Sqlite(pool) => {
                 let row = sqlx::query("SELECT id, name, kind, models, strategy, stepCount AS step_count, createdAt AS created_at, updatedAt AS updated_at FROM combos WHERE id = ?1")
                     .bind(id).fetch_optional(pool).await.map_err(|e| e.to_string())?;
                 Ok(row.map(sqlite_row_to_combo))
             }
-            Db::Postgres(pool) => {
+            DbBackend::Postgres(pool) => {
                 let row = sqlx::query("SELECT id, name, kind, models, strategy, stepCount AS step_count, createdAt AS created_at, updatedAt AS updated_at FROM combos WHERE id = $1")
                     .bind(id).persistent(false).fetch_optional(pool).await.map_err(|_| "Database read error".to_string())?;
                 Ok(row.map(pg_row_to_combo))
@@ -777,13 +1027,13 @@ impl Db {
     }
 
     pub async fn get_combo_by_name(&self, name: &str) -> Result<Option<Value>, String> {
-        match self {
-            Db::Sqlite(pool) => {
+        match &self.backend {
+            DbBackend::Sqlite(pool) => {
                 let row = sqlx::query("SELECT id, name, kind, models, strategy, stepCount AS step_count, createdAt AS created_at, updatedAt AS updated_at FROM combos WHERE name = ?1")
                     .bind(name).fetch_optional(pool).await.map_err(|e| e.to_string())?;
                 Ok(row.map(sqlite_row_to_combo))
             }
-            Db::Postgres(pool) => {
+            DbBackend::Postgres(pool) => {
                 let row = sqlx::query("SELECT id, name, kind, models, strategy, stepCount AS step_count, createdAt AS created_at, updatedAt AS updated_at FROM combos WHERE name = $1")
                     .bind(name).persistent(false).fetch_optional(pool).await.map_err(|_| "Database read error".to_string())?;
                 Ok(row.map(pg_row_to_combo))
@@ -801,13 +1051,13 @@ impl Db {
         let created_at = combo.get("createdAt").and_then(|v| v.as_str()).unwrap_or_default();
         let updated_at = combo.get("updatedAt").and_then(|v| v.as_str()).unwrap_or_default();
 
-        match self {
-            Db::Sqlite(pool) => {
+        match &self.backend {
+            DbBackend::Sqlite(pool) => {
                 sqlx::query("INSERT INTO combos(id, name, kind, models, strategy, stepCount, createdAt, updatedAt) VALUES(?1,?2,?3,?4,?5,?6,?7,?8) ON CONFLICT(id) DO UPDATE SET name=excluded.name, kind=excluded.kind, models=excluded.models, strategy=excluded.strategy, stepCount=excluded.stepCount, updatedAt=excluded.updatedAt")
                     .bind(id).bind(name).bind(kind).bind(&models).bind(strategy).bind(step_count).bind(created_at).bind(updated_at)
                     .execute(pool).await.map_err(|e| e.to_string())?;
             }
-            Db::Postgres(pool) => {
+            DbBackend::Postgres(pool) => {
                 sqlx::query("INSERT INTO combos(id, name, kind, models, strategy, stepCount, createdAt, updatedAt) VALUES($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT(id) DO UPDATE SET name=excluded.name, kind=excluded.kind, models=excluded.models, strategy=excluded.strategy, stepCount=excluded.stepCount, updatedAt=excluded.updatedAt")
                     .bind(id).bind(name).bind(kind).bind(&models).bind(strategy).bind(step_count as i32).bind(created_at).bind(updated_at)
                     .persistent(false).execute(pool).await.map_err(|_| "Database write error".to_string())?;
@@ -817,9 +1067,9 @@ impl Db {
     }
 
     pub async fn delete_combo(&self, id: &str) -> Result<bool, String> {
-        let affected = match self {
-            Db::Sqlite(pool) => sqlx::query("DELETE FROM combos WHERE id = ?1").bind(id).execute(pool).await.map_err(|e| e.to_string())?.rows_affected(),
-            Db::Postgres(pool) => sqlx::query("DELETE FROM combos WHERE id = $1").bind(id).persistent(false).execute(pool).await.map_err(|_| "Database delete error".to_string())?.rows_affected(),
+        let affected = match &self.backend {
+            DbBackend::Sqlite(pool) => sqlx::query("DELETE FROM combos WHERE id = ?1").bind(id).execute(pool).await.map_err(|e| e.to_string())?.rows_affected(),
+            DbBackend::Postgres(pool) => sqlx::query("DELETE FROM combos WHERE id = $1").bind(id).persistent(false).execute(pool).await.map_err(|_| "Database delete error".to_string())?.rows_affected(),
         };
         Ok(affected > 0)
     }
@@ -850,14 +1100,14 @@ impl Db {
                 "***".to_string()
             }
         });
-        match self {
-            Db::Sqlite(pool) => {
+        match &self.backend {
+            DbBackend::Sqlite(pool) => {
                 sqlx::query("INSERT INTO usageHistory(timestamp, provider, model, connectionId, apiKey, endpoint, promptTokens, completionTokens, cost, status, tokens, meta) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)")
                     .bind(timestamp).bind(provider).bind(model).bind(connection_id).bind(masked_key.as_deref()).bind(endpoint)
                     .bind(prompt_tokens).bind(completion_tokens).bind(cost).bind(status).bind(tokens_json).bind(meta_json)
                     .execute(pool).await.map_err(|e| e.to_string())?;
             }
-            Db::Postgres(pool) => {
+            DbBackend::Postgres(pool) => {
                 sqlx::query("INSERT INTO usageHistory(timestamp, provider, model, connectionId, apiKey, endpoint, promptTokens, completionTokens, cost, status, tokens, meta) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)")
                     .bind(timestamp).bind(provider).bind(model).bind(connection_id).bind(masked_key.as_deref()).bind(endpoint)
                     .bind(prompt_tokens as i32).bind(completion_tokens as i32).bind(cost).bind(status).bind(tokens_json).bind(meta_json)
@@ -869,8 +1119,8 @@ impl Db {
 
     pub async fn list_usage_since(&self, since_iso: Option<&str>, limit: i64) -> Result<Vec<Value>, String> {
         let clamped = limit.clamp(1, 5000);
-        match self {
-            Db::Sqlite(pool) => {
+        match &self.backend {
+            DbBackend::Sqlite(pool) => {
                 let rows = if let Some(since) = since_iso {
                     sqlx::query("SELECT id, timestamp, provider, model, connectionId AS connection_id, endpoint, promptTokens AS prompt_tokens, completionTokens AS completion_tokens, cost, status, tokens, meta FROM usageHistory WHERE timestamp >= ?1 ORDER BY timestamp DESC LIMIT ?2")
                         .bind(since).bind(clamped).fetch_all(pool).await.map_err(|e| e.to_string())?
@@ -880,7 +1130,7 @@ impl Db {
                 };
                 Ok(rows.into_iter().map(sqlite_row_to_usage).collect())
             }
-            Db::Postgres(pool) => {
+            DbBackend::Postgres(pool) => {
                 let rows = if let Some(since) = since_iso {
                     sqlx::query("SELECT id, timestamp, provider, model, connectionId AS connection_id, endpoint, promptTokens AS prompt_tokens, completionTokens AS completion_tokens, cost, status, tokens, meta FROM usageHistory WHERE timestamp >= $1 ORDER BY timestamp DESC LIMIT $2")
                         .bind(since).bind(clamped).persistent(false).fetch_all(pool).await.map_err(|_| "Database read error".to_string())?
@@ -898,8 +1148,8 @@ impl Db {
         connection_id: &str,
         since_iso: &str,
     ) -> Result<i64, String> {
-        match self {
-            Db::Sqlite(pool) => {
+        match &self.backend {
+            DbBackend::Sqlite(pool) => {
                 let row = sqlx::query(
                     "SELECT COUNT(*) AS cnt FROM usageHistory WHERE connectionId = ?1 AND timestamp >= ?2",
                 )
@@ -910,7 +1160,7 @@ impl Db {
                 .map_err(|e| e.to_string())?;
                 Ok(row.try_get::<i64, _>("cnt").unwrap_or(0))
             }
-            Db::Postgres(pool) => {
+            DbBackend::Postgres(pool) => {
                 let row = sqlx::query(
                     "SELECT COUNT(*)::BIGINT AS cnt FROM usageHistory WHERE connectionId = $1 AND timestamp >= $2",
                 )
@@ -927,13 +1177,13 @@ impl Db {
 
     pub async fn list_request_details(&self, limit: i64) -> Result<Vec<Value>, String> {
         let clamped = limit.clamp(1, 500);
-        match self {
-            Db::Sqlite(pool) => {
+        match &self.backend {
+            DbBackend::Sqlite(pool) => {
                 let rows = sqlx::query("SELECT id, timestamp, provider, model, connectionId AS connection_id, status, data FROM requestDetails ORDER BY timestamp DESC LIMIT ?1")
                     .bind(clamped).fetch_all(pool).await.map_err(|e| e.to_string())?;
                 Ok(rows.into_iter().map(sqlite_row_to_req_detail).collect())
             }
-            Db::Postgres(pool) => {
+            DbBackend::Postgres(pool) => {
                 let rows = sqlx::query("SELECT id, timestamp, provider, model, connectionId AS connection_id, status, data FROM requestDetails ORDER BY timestamp DESC LIMIT $1")
                     .bind(clamped).persistent(false).fetch_all(pool).await.map_err(|_| "Database read error".to_string())?;
                 Ok(rows.into_iter().map(pg_row_to_req_detail).collect())
@@ -944,8 +1194,8 @@ impl Db {
     // ─── Proxy Pools ──────────────────────────────────────────────────────────
 
     pub async fn list_proxy_pools(&self, is_active: Option<bool>) -> Result<Vec<Value>, String> {
-        let rows: Vec<Value> = match self {
-            Db::Sqlite(pool) => {
+        let rows: Vec<Value> = match &self.backend {
+            DbBackend::Sqlite(pool) => {
                 let rs = sqlx::query("SELECT id, isActive AS is_active, testStatus AS test_status, data, createdAt AS created_at, updatedAt AS updated_at FROM proxyPools ORDER BY createdAt DESC")
                     .fetch_all(pool).await.map_err(|e| e.to_string())?;
                 rs.into_iter().map(|r| {
@@ -960,7 +1210,7 @@ impl Db {
                     }), &data)
                 }).collect()
             }
-            Db::Postgres(pool) => {
+            DbBackend::Postgres(pool) => {
                 let rs = sqlx::query("SELECT id, isActive AS is_active, testStatus AS test_status, data, createdAt AS created_at, updatedAt AS updated_at FROM proxyPools ORDER BY createdAt DESC")
                     .persistent(false).fetch_all(pool).await.map_err(|_| "Database read error".to_string())?;
                 rs.into_iter().map(|r| {
@@ -1001,8 +1251,8 @@ impl Db {
         let created_at = obj.get("createdAt").and_then(|v| v.as_str()).unwrap_or(&now);
         let updated_at = obj.get("updatedAt").and_then(|v| v.as_str()).unwrap_or(&now);
         let data = serde_json::to_string(obj).map_err(|e| e.to_string())?;
-        match self {
-            Db::Sqlite(pool) => {
+        match &self.backend {
+            DbBackend::Sqlite(pool) => {
                 sqlx::query(
                     "INSERT INTO proxyPools(id, isActive, testStatus, data, createdAt, updatedAt) VALUES(?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT(id) DO UPDATE SET isActive = excluded.isActive, testStatus = excluded.testStatus, data = excluded.data, updatedAt = excluded.updatedAt",
                 )
@@ -1016,7 +1266,7 @@ impl Db {
                 .await
                 .map_err(|e| e.to_string())?;
             }
-            Db::Postgres(pool) => {
+            DbBackend::Postgres(pool) => {
                 sqlx::query(
                     "INSERT INTO proxyPools(id, isActive, testStatus, data, createdAt, updatedAt) VALUES($1, $2, $3, $4, $5, $6) ON CONFLICT(id) DO UPDATE SET isActive = excluded.isActive, testStatus = excluded.testStatus, data = excluded.data, updatedAt = excluded.updatedAt",
                 )
@@ -1036,14 +1286,14 @@ impl Db {
     }
 
     pub async fn delete_proxy_pool(&self, id: &str) -> Result<bool, String> {
-        let affected = match self {
-            Db::Sqlite(pool) => sqlx::query("DELETE FROM proxyPools WHERE id = ?1")
+        let affected = match &self.backend {
+            DbBackend::Sqlite(pool) => sqlx::query("DELETE FROM proxyPools WHERE id = ?1")
                 .bind(id)
                 .execute(pool)
                 .await
                 .map_err(|e| e.to_string())?
                 .rows_affected(),
-            Db::Postgres(pool) => sqlx::query("DELETE FROM proxyPools WHERE id = $1")
+            DbBackend::Postgres(pool) => sqlx::query("DELETE FROM proxyPools WHERE id = $1")
                 .bind(id)
                 .persistent(false)
                 .execute(pool)
@@ -1073,8 +1323,8 @@ impl Db {
     ) -> Result<(), String> {
         let received_at = chrono::Utc::now().timestamp();
         let raw_truncated: String = raw_event_json.chars().take(32000).collect();
-        match self {
-            Db::Sqlite(pool) => {
+        match &self.backend {
+            DbBackend::Sqlite(pool) => {
                 sqlx::query(
                     "INSERT INTO ammailOtps (address, alias, domain, sender, subject, otpCode, verifyUrl, bodyText, bodyHtml, messageShortId, rawEventJson, receivedAt, usedAt) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 0)",
                 )
@@ -1094,7 +1344,7 @@ impl Db {
                 .await
                 .map_err(|e| e.to_string())?;
             }
-            Db::Postgres(pool) => {
+            DbBackend::Postgres(pool) => {
                 sqlx::query(
                     "INSERT INTO ammailOtps (address, alias, domain, sender, subject, otpCode, verifyUrl, bodyText, bodyHtml, messageShortId, rawEventJson, receivedAt, usedAt) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, 0)",
                 )
@@ -1121,8 +1371,8 @@ impl Db {
 
     pub async fn list_ammail_otps(&self, limit: i64) -> Result<Vec<Value>, String> {
         let clamped = limit.clamp(1, 500);
-        match self {
-            Db::Sqlite(pool) => {
+        match &self.backend {
+            DbBackend::Sqlite(pool) => {
                 let rows = sqlx::query(
                     "SELECT id, address, alias, domain, sender, subject, otpCode AS otp_code, verifyUrl AS verify_url, bodyText AS body_text, bodyHtml AS body_html, messageShortId AS message_short_id, receivedAt AS received_at, usedAt AS used_at FROM ammailOtps ORDER BY receivedAt DESC LIMIT ?1",
                 )
@@ -1151,7 +1401,7 @@ impl Db {
                     })
                     .collect())
             }
-            Db::Postgres(pool) => {
+            DbBackend::Postgres(pool) => {
                 let rows = sqlx::query(
                     "SELECT id, address, alias, domain, sender, subject, otpCode AS otp_code, verifyUrl AS verify_url, bodyText AS body_text, bodyHtml AS body_html, messageShortId AS message_short_id, receivedAt AS received_at, usedAt AS used_at FROM ammailOtps ORDER BY receivedAt DESC LIMIT $1",
                 )
@@ -1185,8 +1435,8 @@ impl Db {
     }
 
     pub async fn get_ammail_otp(&self, id: i64) -> Result<Option<Value>, String> {
-        match self {
-            Db::Sqlite(pool) => {
+        match &self.backend {
+            DbBackend::Sqlite(pool) => {
                 let row = sqlx::query(
                     "SELECT id, address, alias, domain, sender, subject, otpCode AS otp_code, verifyUrl AS verify_url, bodyText AS body_text, bodyHtml AS body_html, messageShortId AS message_short_id, receivedAt AS received_at, usedAt AS used_at FROM ammailOtps WHERE id = ?1",
                 )
@@ -1212,7 +1462,7 @@ impl Db {
                     })
                 }))
             }
-            Db::Postgres(pool) => {
+            DbBackend::Postgres(pool) => {
                 let row = sqlx::query(
                     "SELECT id, address, alias, domain, sender, subject, otpCode AS otp_code, verifyUrl AS verify_url, bodyText AS body_text, bodyHtml AS body_html, messageShortId AS message_short_id, receivedAt AS received_at, usedAt AS used_at FROM ammailOtps WHERE id = $1",
                 )
@@ -1244,8 +1494,8 @@ impl Db {
 
     pub async fn mark_ammail_otp_used(&self, id: i64) -> Result<i64, String> {
         let now = chrono::Utc::now().timestamp();
-        match self {
-            Db::Sqlite(pool) => {
+        match &self.backend {
+            DbBackend::Sqlite(pool) => {
                 sqlx::query("UPDATE ammailOtps SET usedAt = ?1 WHERE id = ?2")
                     .bind(now)
                     .bind(id)
@@ -1253,7 +1503,7 @@ impl Db {
                     .await
                     .map_err(|e| e.to_string())?;
             }
-            Db::Postgres(pool) => {
+            DbBackend::Postgres(pool) => {
                 sqlx::query("UPDATE ammailOtps SET usedAt = $1 WHERE id = $2")
                     .bind(now as i32)
                     .bind(id as i32)
@@ -1267,15 +1517,15 @@ impl Db {
     }
 
     pub async fn delete_ammail_otp(&self, id: i64) -> Result<(), String> {
-        match self {
-            Db::Sqlite(pool) => {
+        match &self.backend {
+            DbBackend::Sqlite(pool) => {
                 sqlx::query("DELETE FROM ammailOtps WHERE id = ?1")
                     .bind(id)
                     .execute(pool)
                     .await
                     .map_err(|e| e.to_string())?;
             }
-            Db::Postgres(pool) => {
+            DbBackend::Postgres(pool) => {
                 sqlx::query("DELETE FROM ammailOtps WHERE id = $1")
                     .bind(id as i32)
                     .persistent(false)
@@ -1301,8 +1551,8 @@ impl Db {
             "otp" => Some("otpCode IS NOT NULL AND otpCode != ''"),
             _ => None,
         };
-        match self {
-            Db::Sqlite(pool) => {
+        match &self.backend {
+            DbBackend::Sqlite(pool) => {
                 let mut conds: Vec<String> = Vec::new();
                 let mut idx = 1usize;
                 if addr_lc.is_some() {
@@ -1329,7 +1579,7 @@ impl Db {
                 }
                 q.execute(pool).await.map_err(|e| e.to_string())?;
             }
-            Db::Postgres(pool) => {
+            DbBackend::Postgres(pool) => {
                 let mut conds: Vec<String> = Vec::new();
                 let mut idx = 1usize;
                 if addr_lc.is_some() {
@@ -1374,8 +1624,8 @@ impl Db {
         if email_lc.is_empty() || provider.trim().is_empty() {
             return Ok(());
         }
-        match self {
-            Db::Sqlite(pool) => {
+        match &self.backend {
+            DbBackend::Sqlite(pool) => {
                 sqlx::query("DELETE FROM providerConnections WHERE LOWER(email) = ?1 AND provider = ?2")
                     .bind(&email_lc)
                     .bind(provider.trim())
@@ -1383,7 +1633,7 @@ impl Db {
                     .await
                     .map_err(|e| e.to_string())?;
             }
-            Db::Postgres(pool) => {
+            DbBackend::Postgres(pool) => {
                 sqlx::query("DELETE FROM providerConnections WHERE LOWER(email) = $1 AND provider = $2")
                     .bind(&email_lc)
                     .bind(provider.trim())
@@ -1398,8 +1648,8 @@ impl Db {
 
     pub async fn list_codebuddy_accounts(&self) -> Result<Vec<Value>, String> {
         let sql = "SELECT id, email, password, profileDir AS profile_dir, ammailAlias AS ammail_alias, signupMethod AS signup_method, apiKey AS api_key, apiKeyStatus AS api_key_status, lastError AS last_error, lastRunAt AS last_run_at, createdAt AS created_at, provider, canvaEnrolled AS canva_enrolled FROM codebuddyAccounts ORDER BY id DESC";
-        match self {
-            Db::Sqlite(pool) => {
+        match &self.backend {
+            DbBackend::Sqlite(pool) => {
                 let rows = sqlx::query(sql).fetch_all(pool).await.map_err(|e| e.to_string())?;
                 Ok(rows
                     .into_iter()
@@ -1422,7 +1672,7 @@ impl Db {
                     })
                     .collect())
             }
-            Db::Postgres(pool) => {
+            DbBackend::Postgres(pool) => {
                 let rows = sqlx::query(sql)
                     .persistent(false)
                     .fetch_all(pool)
@@ -1470,8 +1720,8 @@ impl Db {
     ) -> Result<i64, String> {
         let now = chrono::Utc::now().to_rfc3339();
         let email_lc = email.trim().to_ascii_lowercase();
-        match self {
-            Db::Sqlite(pool) => {
+        match &self.backend {
+            DbBackend::Sqlite(pool) => {
                 let res = sqlx::query(
                     "INSERT INTO codebuddyAccounts (email, password, profileDir, ammailAlias, signupMethod, apiKeyStatus, createdAt, provider, canvaEnrolled) VALUES (?1, ?2, ?3, ?4, ?5, 'pending', ?6, ?7, 0)",
                 )
@@ -1487,7 +1737,7 @@ impl Db {
                 .map_err(|e| e.to_string())?;
                 Ok(res.last_insert_rowid())
             }
-            Db::Postgres(pool) => {
+            DbBackend::Postgres(pool) => {
                 let row: (i32,) = sqlx::query_as(
                     "INSERT INTO codebuddyAccounts (email, password, profileDir, ammailAlias, signupMethod, apiKeyStatus, createdAt, provider, canvaEnrolled) VALUES ($1, $2, $3, $4, $5, 'pending', $6, $7, 0) RETURNING id",
                 )
@@ -1508,15 +1758,15 @@ impl Db {
     }
 
     pub async fn delete_codebuddy_account(&self, id: i64) -> Result<(), String> {
-        match self {
-            Db::Sqlite(pool) => {
+        match &self.backend {
+            DbBackend::Sqlite(pool) => {
                 sqlx::query("DELETE FROM codebuddyAccounts WHERE id = ?1")
                     .bind(id)
                     .execute(pool)
                     .await
                     .map_err(|e| e.to_string())?;
             }
-            Db::Postgres(pool) => {
+            DbBackend::Postgres(pool) => {
                 sqlx::query("DELETE FROM codebuddyAccounts WHERE id = $1")
                     .bind(id as i32)
                     .persistent(false)
@@ -1529,8 +1779,8 @@ impl Db {
     }
 
     pub async fn heal_dangling_codebuddy_state(&self) -> Result<(), String> {
-        match self {
-            Db::Sqlite(pool) => {
+        match &self.backend {
+            DbBackend::Sqlite(pool) => {
                 sqlx::query(
                     "UPDATE codebuddyAccounts SET apiKeyStatus = 'failed', lastError = 'Job stopped or was interrupted.' WHERE apiKeyStatus = 'running'",
                 )
@@ -1538,7 +1788,7 @@ impl Db {
                 .await
                 .map_err(|e| e.to_string())?;
             }
-            Db::Postgres(pool) => {
+            DbBackend::Postgres(pool) => {
                 sqlx::query(
                     "UPDATE codebuddyAccounts SET apiKeyStatus = 'failed', lastError = 'Job stopped or was interrupted.' WHERE apiKeyStatus = 'running'",
                 )
@@ -1574,8 +1824,8 @@ impl Db {
             if !job_id.is_empty() && (status == "running" || modified) {
                 let new_status = if status == "running" { "stopped" } else { status };
                 let results_json = serde_json::to_string(&results).unwrap_or_else(|_| "[]".into());
-                match self {
-                    Db::Sqlite(pool) => {
+                match &self.backend {
+                    DbBackend::Sqlite(pool) => {
                         sqlx::query("UPDATE codebuddyJobs SET status = ?1, resultsJson = ?2 WHERE id = ?3")
                             .bind(new_status)
                             .bind(&results_json)
@@ -1584,7 +1834,7 @@ impl Db {
                             .await
                             .map_err(|e| e.to_string())?;
                     }
-                    Db::Postgres(pool) => {
+                    DbBackend::Postgres(pool) => {
                         sqlx::query("UPDATE codebuddyJobs SET status = $1, resultsJson = $2 WHERE id = $3")
                             .bind(new_status)
                             .bind(&results_json)
@@ -1609,8 +1859,8 @@ impl Db {
         } else {
             "SELECT id, status, count, completed, success, failed, progress, resultsJson AS results_json, createdAt AS created_at FROM codebuddyJobs WHERE status != 'dismissed' ORDER BY createdAt DESC LIMIT 1"
         };
-        match self {
-            Db::Sqlite(pool) => {
+        match &self.backend {
+            DbBackend::Sqlite(pool) => {
                 let row = sqlx::query(sql)
                     .fetch_optional(pool)
                     .await
@@ -1635,7 +1885,7 @@ impl Db {
                     })
                 }))
             }
-            Db::Postgres(pool) => {
+            DbBackend::Postgres(pool) => {
                 let row = sqlx::query(sql)
                     .persistent(false)
                     .fetch_optional(pool)
@@ -1666,11 +1916,11 @@ impl Db {
 
     pub async fn dismiss_finished_codebuddy_jobs(&self) -> Result<(), String> {
         let sql = "UPDATE codebuddyJobs SET status = 'dismissed' WHERE status IN ('completed', 'failed', 'stopped', 'error')";
-        match self {
-            Db::Sqlite(pool) => {
+        match &self.backend {
+            DbBackend::Sqlite(pool) => {
                 sqlx::query(sql).execute(pool).await.map_err(|e| e.to_string())?;
             }
-            Db::Postgres(pool) => {
+            DbBackend::Postgres(pool) => {
                 sqlx::query(sql)
                     .persistent(false)
                     .execute(pool)

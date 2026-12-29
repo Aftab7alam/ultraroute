@@ -286,7 +286,7 @@ pub async fn bulk_create(State(state): State<AppState>, Json(body): Json<Value>)
     }
 
     if !created.is_empty() {
-        state.emit_connection_event("bulk-created", None, Some(&provider));
+        state.notify_connection_change("bulk-created", None, Some(&provider)).await;
     }
     let status = if !created.is_empty() {
         StatusCode::CREATED
@@ -591,7 +591,7 @@ pub async fn test_connection(State(state): State<AppState>, Path(id): Path<Strin
     conn["lastErrorAt"] = if ok { Value::Null } else { Value::String(chrono::Utc::now().to_rfc3339()) };
     conn["updatedAt"] = Value::String(chrono::Utc::now().to_rfc3339());
     let _ = state.db.upsert_connection(&conn).await;
-    state.emit_connection_event("tested", Some(&id), Some(&provider));
+    state.notify_connection_change("tested", Some(&id), Some(&provider)).await;
 
     Json(json!({ "ok": ok, "valid": ok, "error": err_msg, "connectionId": id })).into_response()
 }

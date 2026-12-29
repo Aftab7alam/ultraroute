@@ -122,6 +122,9 @@ export default function ProvidersPage() {
   const [providerNodes, setProviderNodes] = useState([]);
   const [healthByProvider, setHealthByProvider] = useState({});
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState("");
+  const [staleError, setStaleError] = useState("");
+  const hasLoadedRef = useRef(false);
   const [showAllApikey, setShowAllApikey] = useState(false);
   const [statusFilter, setStatusFilter] = useState("all"); // "all" | "connected" | "unconnected"
   const [categoryFilter, setCategoryFilter] = useState("all"); // "all" | "free" | "paid" | "oauth" | "cookie" | "custom"
@@ -177,31 +180,50 @@ export default function ProvidersPage() {
       .catch(() => {});
   }, []);
 
-  useEffect(() => {
-    let cancelled = false;
-    const fetchData = async () => {
-      try {
-        const [connectionsRes, nodesRes] = await Promise.all([
-          cachedJson("/api/providers"),
-          cachedJson("/api/provider-nodes"),
-        ]);
-        if (cancelled) return;
-        if (connectionsRes.ok) setConnections(connectionsRes.data.connections || []);
-        if (nodesRes.ok) setProviderNodes(nodesRes.data.nodes || []);
-        loadHealth(() => cancelled);
-      } catch (error) {
-        if (!cancelled) console.log("Error fetching data:", error);
-      } finally {
-        // Clear the skeleton even on failure — the provider grid renders from
-        // static config either way, so an empty list is a valid state.
-        if (!cancelled) setLoading(false);
+  const fetchProvidersData = useCallback(async ({ force = false } = {}) => {
+    const isInitial = !hasLoadedRef.current;
+    if (isInitial) {
+      setLoading(true);
+      setLoadError("");
+    }
+    try {
+      const [connectionsRes, nodesRes] = await Promise.all([
+        cachedJson("/api/providers", { force }),
+        cachedJson("/api/provider-nodes", { force }),
+      ]);
+      if (!connectionsRes.ok && !nodesRes.ok) {
+        const msg = connectionsRes.data?.error || nodesRes.data?.error || `Failed to load providers (HTTP ${connectionsRes.status || nodesRes.status})`;
+        if (isInitial) setLoadError(msg);
+        else setStaleError(msg);
+        return;
       }
-    };
-    fetchData();
-    // Hard ceiling on the skeleton: never let a stalled request block the page.
-    const t = setTimeout(() => { if (!cancelled) setLoading(false); }, 1500);
-    return () => { cancelled = true; clearTimeout(t); };
+      if (connectionsRes.ok) {
+        setConnections(connectionsRes.data.connections || []);
+      }
+      if (nodesRes.ok) {
+        setProviderNodes(nodesRes.data.nodes || []);
+      }
+      if (!connectionsRes.ok || !nodesRes.ok) {
+        const failed = !connectionsRes.ok ? "connections" : "custom providers";
+        setStaleError(`Could not refresh ${failed}; showing last loaded data.`);
+      } else {
+        setStaleError("");
+        setLoadError("");
+      }
+      hasLoadedRef.current = true;
+      loadHealth();
+    } catch (error) {
+      const msg = error?.message || "Failed to load providers.";
+      if (isInitial) setLoadError(msg);
+      else setStaleError(`Could not refresh providers (${msg}); showing last loaded data.`);
+    } finally {
+      setLoading(false);
+    }
   }, [loadHealth]);
+
+  useEffect(() => {
+    fetchProvidersData();
+  }, [fetchProvidersData]);
 
   // Live status: any connection change (test result, runtime error, OAuth
   // refresh, CRUD) refetches the list — no navigation or reload needed.
@@ -210,8 +232,19 @@ export default function ProvidersPage() {
     clearTimeout(refetchTimer.current);
     refetchTimer.current = setTimeout(() => {
       cachedJson("/api/providers", { force: true })
-        .then((res) => { if (res.ok) setConnections(res.data.connections || []); })
-        .catch(() => {});
+        .then((res) => {
+          if (res.ok) {
+            setConnections(res.data.connections || []);
+            setStaleError("");
+          } else if (hasLoadedRef.current) {
+            setStaleError(res.data?.error || `Refresh failed (HTTP ${res.status}); showing last loaded data.`);
+          }
+        })
+        .catch(() => {
+          if (hasLoadedRef.current) {
+            setStaleError("Could not refresh providers; showing last loaded data.");
+          }
+        });
       loadHealth();
     }, 150); // coalesce bursts of events into one fetch
   }, [loadHealth]);
@@ -270,6 +303,7 @@ export default function ProvidersPage() {
   // Toggle all connections for a provider on/off (cascades to associated models server-side)
   const handleToggleProvider = async (providerId, authType, newActive) => {
     const dual = isDualAuthProvider(providerId);
+    const prevConnections = connections;
     const providerConns = connections.filter(
       (c) => c.provider === providerId && (dual || c.authType === authType),
     );
@@ -293,11 +327,14 @@ export default function ProvidersPage() {
     );
     invalidateCache("/api/providers");
     invalidateCache("/api/models/disabled");
+    invalidateCache("/api/models/");
     invalidateCache("/api/combos");
 
     const failedCount = results.filter((r) => r.status === "rejected").length;
     if (failedCount > 0) {
+      setConnections(prevConnections);
       notify.error(`Failed to update ${failedCount} connection(s)`);
+      fetchProvidersData({ force: true });
       return;
     }
     const lastCascade = [...results]
@@ -473,6 +510,22 @@ export default function ProvidersPage() {
     );
   }
 
+  if (loadError && !hasLoadedRef.current) {
+    return (
+      <div className="flex min-w-0 flex-col gap-4 px-1 sm:px-0">
+        <div className="flex items-center justify-between gap-3 rounded-xl border border-red-500/40 bg-red-500/10 px-4 py-3 text-sm text-red-500">
+          <div className="flex items-center gap-2 min-w-0">
+            <span className="material-symbols-outlined text-[18px] shrink-0">error</span>
+            <span className="truncate">{loadError}</span>
+          </div>
+          <Button size="sm" variant="secondary" onClick={() => fetchProvidersData({ force: true })}>
+            Retry
+          </Button>
+        </div>
+      </div>
+    );
+  }
+
   const hasAnyResult =
     oauthEntries.length > 0 ||
     freeEntries.length > 0 ||
@@ -499,6 +552,21 @@ export default function ProvidersPage() {
 
   return (
     <div className="flex min-w-0 flex-col gap-6 px-1 sm:px-0">
+      {staleError && (
+        <div className="flex items-center justify-between gap-3 rounded-xl border border-amber-500/40 bg-amber-500/10 px-4 py-2.5 text-xs text-amber-500">
+          <div className="flex items-center gap-2 min-w-0">
+            <span className="material-symbols-outlined text-[16px] shrink-0">warning</span>
+            <span className="truncate">{staleError}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => fetchProvidersData({ force: true })}
+            className="shrink-0 rounded-md border border-amber-500/40 px-2.5 py-1 text-xs font-medium hover:bg-amber-500/10"
+          >
+            Retry
+          </button>
+        </div>
+      )}
       <div className="flex flex-col gap-3 rounded-xl border border-border bg-surface/60 p-3 sm:flex-row sm:items-center sm:justify-between">
         <div className="flex flex-wrap items-center gap-2">
           <div

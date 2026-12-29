@@ -97,49 +97,79 @@ fn ipv6_to_ipv4_compatible(v6: Ipv6Addr) -> Option<Ipv4Addr> {
 }
 
 fn is_sensitive_connection_key(key: &str) -> bool {
-    matches!(
-        key.trim().to_ascii_lowercase().as_str(),
+    let lower: String = key
+        .trim()
+        .to_ascii_lowercase()
+        .chars()
+        .filter(|c| *c != '_' && *c != '-')
+        .collect();
+    if matches!(
+        lower.as_str(),
         "apikey"
-            | "api_key"
+            | "apikeys"
+            | "xapikey"
+            | "authorization"
             | "accesstoken"
-            | "access_token"
             | "refreshtoken"
-            | "refresh_token"
             | "idtoken"
-            | "id_token"
             | "cookie"
+            | "cookies"
             | "password"
+            | "passwd"
             | "clientsecret"
-            | "client_secret"
             | "privatekey"
-            | "private_key"
+            | "privkey"
             | "secretkey"
-            | "secret_key"
+            | "seckey"
             | "accesskeysecret"
-            | "access_key_secret"
             | "sessiontoken"
-            | "session_token"
             | "sessionkey"
-            | "session_key"
             | "authtoken"
-            | "auth_token"
             | "signingsecret"
-            | "signing_secret"
+            | "signingkey"
+            | "encryptionkey"
+            | "masterkey"
+            | "hmackey"
+            | "webhooksecret"
             | "secret"
             | "token"
             | "bearertoken"
-            | "bearer_token"
             | "globalapikey"
-            | "global_api_key"
             | "apitoken"
-            | "api_token"
+            | "csrftoken"
+            | "xsrftoken"
+            | "oauthtoken"
+            | "oauthsecret"
             | "oidcclientsecret"
             | "serviceaccount"
-            | "service_account"
             | "serviceaccountjson"
-            | "service_account_json"
             | "credentials"
-    )
+            | "credential"
+    ) {
+        return true;
+    }
+    if lower.ends_with("secret")
+        || lower.ends_with("password")
+        || lower.ends_with("passwd")
+        || lower.ends_with("apikey")
+        || lower.ends_with("privatekey")
+        || lower.ends_with("secretkey")
+        || lower.ends_with("cookie")
+        || lower.ends_with("cookies")
+        || lower.ends_with("credential")
+        || lower.ends_with("credentials")
+    {
+        return true;
+    }
+    if lower.ends_with("token")
+        && !matches!(
+            lower.as_str(),
+            "maxtoken" | "mintoken" | "budgettoken" | "limittoken"
+        )
+    {
+        return true;
+    }
+    false
 }
 
 fn strip_sensitive_recursive(val: serde_json::Value) -> serde_json::Value {
@@ -263,9 +293,15 @@ mod tests {
                 "chatgptAccountId": "acct-123",
                 "idToken": "nested-jwt-secret",
                 "clientSecret": "nested-client-secret",
+                "nestedToken": "nested-custom-token",
+                "authCookie": "nested-cookie-secret",
+                "maxTokens": 4096,
+                "tokenType": "Bearer",
+                "tokenExpiresAt": "2027-01-01T00:00:00Z",
                 "nested": {
                     "refresh_token": "deep-rt-secret",
-                    "nonSecret": "keep-me"
+                    "custom-secret": "deep-custom-secret",
+                    "displayLabel": "keep-me"
                 }
             }
         });
@@ -278,12 +314,18 @@ mod tests {
             "id-secret",
             "nested-jwt-secret",
             "nested-client-secret",
+            "nested-custom-token",
+            "nested-cookie-secret",
             "deep-rt-secret",
+            "deep-custom-secret",
         ] {
             assert!(!serialized.contains(leaked), "leaked secret: {leaked}");
         }
         assert_eq!(safe["providerSpecificData"]["baseUrl"], "https://example.com/v1");
         assert_eq!(safe["providerSpecificData"]["chatgptAccountId"], "acct-123");
-        assert_eq!(safe["providerSpecificData"]["nested"]["nonSecret"], "keep-me");
+        assert_eq!(safe["providerSpecificData"]["maxTokens"], 4096);
+        assert_eq!(safe["providerSpecificData"]["tokenType"], "Bearer");
+        assert_eq!(safe["providerSpecificData"]["tokenExpiresAt"], "2027-01-01T00:00:00Z");
+        assert_eq!(safe["providerSpecificData"]["nested"]["displayLabel"], "keep-me");
     }
 }

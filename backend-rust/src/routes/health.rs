@@ -74,3 +74,21 @@ pub async fn database_status(State(state): State<AppState>) -> Json<Value> {
     let val = serde_json::to_value(diag).unwrap_or_else(|_| json!({ "status": "unavailable" }));
     Json(val)
 }
+
+pub async fn benchmark_metrics(State(state): State<AppState>) -> axum::response::Response {
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+    let enabled = std::env::var("ENABLE_BENCHMARK_METRICS")
+        .map(|v| v == "true" || v == "1")
+        .unwrap_or(false);
+    if !enabled {
+        return (StatusCode::NOT_FOUND, Json(json!({ "error": "Not found" }))).into_response();
+    }
+    let cache = state.cache.stats_snapshot().await;
+    let db = state.db.metrics_snapshot();
+    Json(json!({
+        "db": db,
+        "cache": cache,
+    }))
+    .into_response()
+}

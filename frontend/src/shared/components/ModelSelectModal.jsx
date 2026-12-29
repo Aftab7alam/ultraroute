@@ -74,133 +74,53 @@ export default function ModelSelectModal({
   const [restrictionsLoaded, setRestrictionsLoaded] = useState(false);
   const [restrictionsFailed, setRestrictionsFailed] = useState(false);
   const [testResults, setTestResults] = useState({});
+  const [catalogError, setCatalogError] = useState("");
   const [statusFilter, setStatusFilter] = useState("working");
   const [categoryFilter, setCategoryFilter] = useState("chat");
   const [providerFilter, setProviderFilter] = useState("connected");
   const [freeOnly, setFreeOnly] = useState(false);
   const [visibleLimit, setVisibleLimit] = useState(50);
 
-  const fetchCombos = async () => {
+  const loadModalCatalog = async ({ force = false } = {}) => {
+    setCatalogError("");
+    setRestrictionsFailed(false);
     try {
-      const res = await fetch("/api/combos");
-      if (!res.ok) throw new Error(`Failed to fetch combos: ${res.status}`);
-      const data = await res.json();
-      setCombos(data.combos || []);
+      const [combosRes, bootRes] = await Promise.all([
+        cachedJson("/api/combos", { force }),
+        cachedJson("/api/models/bootstrap", { force }),
+      ]);
+      if (combosRes.ok) {
+        setCombos(combosRes.data?.combos || []);
+      }
+      if (bootRes.ok) {
+        const data = bootRes.data || {};
+        setProviderNodes(data.nodes || []);
+        setCustomModels(data.customModels || []);
+        setSyncedModels(data.syncedModels || []);
+        setDisabledModels(data.disabled || {});
+        setBlockedModels(data.blocked || {});
+        if (comboPicker) setTestResults(data.testResults || {});
+        setRestrictionsFailed(false);
+      } else {
+        setRestrictionsFailed(true);
+        setCatalogError(bootRes.data?.error || `Failed to load models (${bootRes.status})`);
+      }
     } catch (error) {
-      console.error("Error fetching combos:", error);
-      setCombos([]);
-    }
-  };
-
-  useEffect(() => {
-    if (isOpen) fetchCombos();
-  }, [isOpen]);
-
-  const fetchProviderNodes = async () => {
-    try {
-      const res = await fetch("/api/provider-nodes");
-      if (!res.ok) throw new Error(`Failed to fetch provider nodes: ${res.status}`);
-      const data = await res.json();
-      setProviderNodes(data.nodes || []);
-    } catch (error) {
-      console.error("Error fetching provider nodes:", error);
-      setProviderNodes([]);
-    }
-  };
-
-  useEffect(() => {
-    if (isOpen) fetchProviderNodes();
-  }, [isOpen]);
-
-  const fetchCustomModels = async () => {
-    try {
-      const res = await fetch("/api/models/custom");
-      if (!res.ok) throw new Error(`Failed to fetch custom models: ${res.status}`);
-      const data = await res.json();
-      setCustomModels(data.models || []);
-    } catch (error) {
-      console.error("Error fetching custom models:", error);
-      setCustomModels([]);
-    }
-  };
-
-  useEffect(() => {
-    if (isOpen) fetchCustomModels();
-  }, [isOpen]);
-
-  const fetchSyncedModels = async () => {
-    try {
-      const res = await fetch("/api/models/synced");
-      if (!res.ok) throw new Error(`Failed to fetch synced models: ${res.status}`);
-      const data = await res.json();
-      setSyncedModels(data.models || []);
-    } catch (error) {
-      console.error("Error fetching synced models:", error);
-      setSyncedModels([]);
-    }
-  };
-
-  useEffect(() => {
-    if (isOpen) fetchSyncedModels();
-  }, [isOpen]);
-
-  const fetchDisabledModels = async () => {
-    try {
-      const res = await fetch("/api/models/disabled");
-      if (!res.ok) throw new Error(`Failed to fetch disabled models: ${res.status}`);
-      const data = await res.json();
-      setDisabledModels(data.disabled || {});
-      return true;
-    } catch (error) {
-      console.error("Error fetching disabled models:", error);
-      setDisabledModels({});
-      return false;
-    }
-  };
-
-  const fetchBlockedModels = async () => {
-    try {
-      const res = await fetch("/api/models/blocks");
-      if (!res.ok) throw new Error(`Failed to fetch blocked models: ${res.status}`);
-      const data = await res.json();
-      setBlockedModels(data.blocked || {});
-      return true;
-    } catch (error) {
-      console.error("Error fetching blocked models:", error);
-      setBlockedModels({});
-      return false;
+      console.error("Error loading modal catalog:", error);
+      setRestrictionsFailed(true);
+      setCatalogError(error?.message || "Failed to load models");
+    } finally {
+      setRestrictionsLoaded(true);
     }
   };
 
   useEffect(() => {
     if (!isOpen) return undefined;
-    let active = true;
     setHiddenModels(readHiddenModelMap());
     setRestrictionsLoaded(false);
-    setRestrictionsFailed(false);
-    Promise.all([fetchDisabledModels(), fetchBlockedModels()]).then((results) => {
-      if (!active || !comboPicker) return;
-      setRestrictionsFailed(results.some((loaded) => !loaded));
-      setRestrictionsLoaded(true);
-    });
-    return () => { active = false; };
-  }, [isOpen, comboPicker]);
-
-  const fetchTestResults = async () => {
-    try {
-      const res = await fetch("/api/models/test-results");
-      if (!res.ok) throw new Error(`Failed to fetch model test results: ${res.status}`);
-      const data = await res.json();
-      setTestResults(data.results || {});
-    } catch (error) {
-      console.error("Error fetching model test results:", error);
-      setTestResults({});
-    }
-  };
-
-  useEffect(() => {
-    if (isOpen && comboPicker) fetchTestResults();
-  }, [isOpen, comboPicker]);
+    loadModalCatalog();
+    return undefined;
+  }, [isOpen, comboPicker]); // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => {
     setVisibleLimit(50);
@@ -521,8 +441,17 @@ export default function ModelSelectModal({
         {comboPicker && !restrictionsLoaded && (
           <p className="py-3 text-center text-xs text-text-muted">Checking disabled model restrictions...</p>
         )}
-        {comboPicker && restrictionsLoaded && restrictionsFailed && (
-          <p className="py-3 text-center text-xs text-red-500">Could not verify disabled models. Close and reopen this picker to retry.</p>
+        {(catalogError || (comboPicker && restrictionsLoaded && restrictionsFailed)) && (
+          <div className="flex items-center justify-between gap-2 rounded-lg border border-red-500/40 bg-red-500/10 px-3 py-2 text-xs text-red-500">
+            <span>{catalogError || "Could not verify disabled models."}</span>
+            <button
+              type="button"
+              onClick={() => loadModalCatalog({ force: true })}
+              className="shrink-0 rounded border border-red-500/40 px-2 py-0.5 font-medium hover:bg-red-500/10"
+            >
+              Retry
+            </button>
+          </div>
         )}
         {/* Combos section - always first */}
         {filteredCombos.length > 0 && (

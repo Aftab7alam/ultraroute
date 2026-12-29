@@ -67,6 +67,7 @@ export default function ProviderDetailPage() {
   const [suggestedModels, setSuggestedModels] = useState([]);
   const [kiloFreeModels, setKiloFreeModels] = useState([]);
   const [syncedModels, setSyncedModels] = useState([]);
+  const [syncedModelsError, setSyncedModelsError] = useState("");
   const [disabledModelIds, setDisabledModelIds] = useState([]);
   const [confirmState, setConfirmState] = useState(null);
   const [showAgRiskModal, setShowAgRiskModal] = useState(false);
@@ -291,15 +292,19 @@ export default function ProviderDetailPage() {
   // ModelSyncPanel owns these; the Added list below must NOT merge them in,
   // otherwise added models render twice and sync looks like it duplicates.
   const fetchSyncedModels = useCallback(async (alias) => {
-    if (!alias) { setSyncedModels([]); return; }
+    if (!alias) { setSyncedModels([]); setSyncedModelsError(""); return; }
     try {
-      const res = await fetch(`/api/models/synced?storageAlias=${encodeURIComponent(alias)}`);
-      const data = await res.json();
-      if (res.ok) setSyncedModels(data.models || []);
-      else setSyncedModels([]);
+      const res = await fetch(`/api/models/synced?storageAlias=${encodeURIComponent(alias)}`, { cache: "no-store" });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok) {
+        setSyncedModels(data.models || []);
+        setSyncedModelsError("");
+      } else {
+        setSyncedModelsError(data?.error || `Failed to load synced models (HTTP ${res.status})`);
+      }
     } catch (error) {
       console.log("Error fetching synced models:", error);
-      setSyncedModels([]);
+      setSyncedModelsError(error?.message || "Failed to load synced models");
     }
   }, []);
 
@@ -1485,6 +1490,22 @@ export default function ProviderDetailPage() {
           </div>
         </div>
       </div>
+
+      {syncedModelsError && (
+        <div className="flex items-center justify-between gap-3 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-500">
+          <div className="flex items-center gap-2 min-w-0">
+            <span className="material-symbols-outlined text-[16px] shrink-0">warning</span>
+            <span className="truncate">{syncedModelsError}; showing last loaded models.</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => fetchSyncedModels(providerStorageAlias)}
+            className="shrink-0 rounded border border-amber-500/40 px-2 py-0.5 font-medium hover:bg-amber-500/10"
+          >
+            Retry
+          </button>
+        </div>
+      )}
 
       {providerInfo.deprecated && (
         <div className="flex items-center gap-2 px-3 py-2 rounded-lg bg-yellow-500/10 border border-yellow-500/30">

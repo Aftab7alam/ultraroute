@@ -23,30 +23,53 @@ struct ResolvedTarget {
     project_id: Option<String>,
 }
 
-async fn check_proxy_auth(state: &AppState, headers: &HeaderMap) -> bool {
+pub(crate) async fn check_proxy_auth(state: &AppState, headers: &HeaderMap) -> Result<bool, StatusCode> {
     // Allow internal probe traffic authenticated with the machine CLI token
     if let Some(cli) = headers.get("x-9r-cli-token").and_then(|v| v.to_str().ok()) {
         if crate::auth::constant_time_eq_str(cli, &state.cli_token) {
-            return true;
+            return Ok(true);
         }
     }
     let require_key = std::env::var("REQUIRE_API_KEY")
         .map(|v| v == "true" || v == "1")
         .unwrap_or(false);
     if !require_key {
-        let settings = state.db.get_settings().await.unwrap_or_else(|_| json!({}));
+        let settings = state
+            .db
+            .get_settings()
+            .await
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
         let settings_require = settings
             .get("requireApiKey")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
         if !settings_require {
-            return true;
+            return Ok(true);
         }
     }
     if let Some(key) = extract_api_key(headers) {
-        return matches!(state.db.validate_api_key(&key).await, Ok(true));
+        return state
+            .db
+            .validate_api_key(&key)
+            .await
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE);
     }
-    false
+    Ok(false)
+}
+
+pub(crate) fn proxy_auth_error_response(status: StatusCode) -> Response {
+    if status == StatusCode::SERVICE_UNAVAILABLE {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "error": { "message": "Authentication service temporarily unavailable", "type": "server_error" } })),
+        )
+            .into_response();
+    }
+    (
+        StatusCode::UNAUTHORIZED,
+        Json(json!({ "error": { "message": "Invalid API key", "type": "authentication_error" } })),
+    )
+        .into_response()
 }
 
 /// Normalize a provider baseUrl down to an OpenAI-style root (`.../v1`) without
@@ -78,9 +101,20 @@ async fn resolve_targets(
     suffix: &str,
 ) -> Result<(Vec<ResolvedTarget>, Option<String>), (StatusCode, String)> {
     let mut visited = HashSet::new();
-    let combos = state.db.list_combos().await.unwrap_or_default();
-    let connections = state.db.list_connections().await.unwrap_or_default();
-    let nodes = state.db.list_provider_nodes().await.unwrap_or_default();
+    let (combos_res, connections_res, nodes_res, aliases_res) = tokio::join!(
+        state.db.list_combos(),
+        state.db.list_connections(),
+        state.db.list_provider_nodes(),
+        state.db.kv_get_all("modelAliases"),
+    );
+    let combos = combos_res
+        .map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "Database unavailable".to_string()))?;
+    let connections = connections_res
+        .map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "Database unavailable".to_string()))?;
+    let nodes = nodes_res
+        .map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "Database unavailable".to_string()))?;
+    let aliases_rows = aliases_res
+        .map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "Database unavailable".to_string()))?;
 
     let mut targets = Vec::new();
     let mut matched_combo_name = None;
@@ -135,12 +169,8 @@ async fn resolve_targets(
     let mut refs = Vec::new();
     expand_combo(state, raw_model, &combos, &mut visited, &mut refs, &mut matched_combo_name);
 
-    // Resolve aliases from kv
-    let aliases: std::collections::HashMap<String, String> = state
-        .db
-        .kv_get_all("modelAliases")
-        .await
-        .unwrap_or_default()
+    // Resolve aliases loaded alongside routing tables
+    let aliases: std::collections::HashMap<String, String> = aliases_rows
         .into_iter()
         .filter_map(|(k, v)| v.as_str().map(|s| (k, s.to_string())))
         .collect();
@@ -267,64 +297,315 @@ fn apply_auth(
     req
 }
 
-/// GET /v1/models
-pub async fn list_models(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    if !check_proxy_auth(&state, &headers).await {
-        return (
-            StatusCode::UNAUTHORIZED,
-            Json(json!({ "error": { "message": "Invalid API key", "type": "authentication_error" } })),
-        )
-            .into_response();
-    }
-
-    let combos = state.db.list_combos().await.unwrap_or_default();
-    let custom = state.db.kv_get_all("customModels").await.unwrap_or_default();
-    let aliases = state.db.kv_get_all("modelAliases").await.unwrap_or_default();
-    let synced = state.db.kv_get_all("syncedModels").await.unwrap_or_default();
-
-    let mut seen = HashSet::new();
-    let mut data = Vec::new();
-    let created = chrono::Utc::now().timestamp();
-
-    let mut push_model = |id: String, owned_by: String| {
-        if !id.is_empty() && seen.insert(id.clone()) {
-            data.push(json!({
-                "id": id,
-                "object": "model",
-                "created": created,
-                "owned_by": owned_by,
-            }));
+fn build_disabled_or_blocked_set(rows: Vec<(String, Value)>) -> HashSet<String> {
+    let mut set = HashSet::new();
+    for (k, v) in rows {
+        if let Some((alias, mid)) = k.split_once('/') {
+            let a = alias.trim();
+            let m = mid.trim();
+            if !a.is_empty() && !m.is_empty() && (v.as_bool() == Some(true) || v.is_object()) {
+                set.insert(format!("{a}/{m}"));
+                continue;
+            }
         }
-    };
-
-    for c in combos {
-        if let Some(name) = c.get("name").and_then(|v| v.as_str()) {
-            push_model(name.to_string(), "ultraroute-combo".to_string());
+        let alias = k.trim();
+        if alias.is_empty() {
+            continue;
         }
-    }
-    for (alias, _) in aliases {
-        push_model(alias, "ultraroute-alias".to_string());
-    }
-    for (key, val) in custom {
-        let id = val.get("id").and_then(|v| v.as_str()).unwrap_or(&key);
-        push_model(id.to_string(), "custom".to_string());
-    }
-    for (provider, val) in synced {
-        if let Some(arr) = val.as_array() {
-            for m in arr {
-                if let Some(id) = m.get("id").and_then(|v| v.as_str()).or_else(|| m.as_str()) {
-                    let full = if id.contains('/') {
-                        id.to_string()
+        if let Some(arr) = v.as_array() {
+            for item in arr {
+                if let Some(mid) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    if mid.contains('/') {
+                        set.insert(mid.to_string());
                     } else {
-                        format!("{provider}/{id}")
-                    };
-                    push_model(full, provider.clone());
+                        set.insert(format!("{alias}/{mid}"));
+                    }
+                }
+            }
+        } else if let Some(obj) = v.as_object() {
+            for (mk, mv) in obj {
+                let m = mk.trim();
+                if !m.is_empty() && (mv.as_bool() == Some(true) || mv.is_object()) {
+                    set.insert(format!("{alias}/{m}"));
                 }
             }
         }
     }
+    set
+}
 
-    Json(json!({ "object": "list", "data": data })).into_response()
+fn infer_catalog_kind(id: &str) -> &'static str {
+    let lower = id.to_ascii_lowercase();
+    if lower.contains("embed") {
+        "embedding"
+    } else if lower.contains("dall-e")
+        || lower.contains("imagen")
+        || lower.contains("flux")
+        || lower.contains("sdxl")
+    {
+        "image"
+    } else if lower.contains("sora")
+        || lower.contains("veo")
+        || lower.contains("kling")
+        || lower.contains("video")
+    {
+        "video"
+    } else if lower.contains("whisper") || lower.contains("transcrib") || lower.contains("stt") {
+        "stt"
+    } else if lower.contains("tts") || lower.contains("speech") {
+        "tts"
+    } else {
+        "llm"
+    }
+}
+
+pub(crate) async fn get_cached_v1_catalog(
+    state: &AppState,
+) -> Result<std::sync::Arc<crate::cache::CachedItem>, String> {
+    let db = state.db.clone();
+    let registry = state.registry.clone();
+    let ttl = state.cache.config.catalog_ttl;
+
+    state
+        .cache
+        .get_or_load(&state.db, "v1:catalog", "v1_models", ttl, || async move {
+            const SCOPES: [&str; 5] = [
+                "customModels",
+                "modelAliases",
+                "syncedModels",
+                "disabledModels",
+                "modelBlocks",
+            ];
+            let (combos_res, conns_res, nodes_res, scopes_res) = tokio::join!(
+                db.list_combos(),
+                db.list_connections(),
+                db.list_provider_nodes(),
+                db.kv_get_scopes(&SCOPES),
+            );
+            let combos = combos_res.map_err(|e| format!("Failed to load combos: {e}"))?;
+            let connections =
+                conns_res.map_err(|e| format!("Failed to load connections: {e}"))?;
+            let nodes = nodes_res.map_err(|e| format!("Failed to load nodes: {e}"))?;
+            let mut scopes = scopes_res.map_err(|e| format!("Failed to load scopes: {e}"))?;
+
+            let custom_rows = scopes.remove("customModels").unwrap_or_default();
+            let alias_rows = scopes.remove("modelAliases").unwrap_or_default();
+            let synced_rows = scopes.remove("syncedModels").unwrap_or_default();
+            let disabled_set =
+                build_disabled_or_blocked_set(scopes.remove("disabledModels").unwrap_or_default());
+            let blocked_set =
+                build_disabled_or_blocked_set(scopes.remove("modelBlocks").unwrap_or_default());
+
+            let mut label_by_alias: std::collections::HashMap<String, String> =
+                std::collections::HashMap::new();
+            for n in &nodes {
+                let id = n.get("id").and_then(|v| v.as_str()).unwrap_or("");
+                let name = n.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                let prefix = n.get("prefix").and_then(|v| v.as_str()).unwrap_or("");
+                if !name.is_empty() {
+                    if !id.is_empty() {
+                        label_by_alias.insert(id.to_string(), name.to_string());
+                    }
+                    if !prefix.is_empty() {
+                        label_by_alias.insert(prefix.to_string(), name.to_string());
+                    }
+                }
+            }
+            for c in &connections {
+                let prov = c.get("provider").and_then(|v| v.as_str()).unwrap_or("");
+                let pfx = c
+                    .get("providerSpecificData")
+                    .and_then(|p| p.get("prefix"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let nname = c
+                    .get("providerSpecificData")
+                    .and_then(|p| p.get("nodeName"))
+                    .and_then(|v| v.as_str())
+                    .or_else(|| registry.get(prov).map(|m| m.name.as_str()))
+                    .unwrap_or("");
+                if !nname.is_empty() {
+                    if !prov.is_empty() {
+                        label_by_alias
+                            .entry(prov.to_string())
+                            .or_insert_with(|| nname.to_string());
+                    }
+                    if !pfx.is_empty() {
+                        label_by_alias
+                            .entry(pfx.to_string())
+                            .or_insert_with(|| nname.to_string());
+                    }
+                }
+            }
+
+            let is_hidden_model = |alias: &str, model_id: &str| -> bool {
+                let norm_prov = registry.normalize_id(alias);
+                let canon_alias = registry
+                    .get(&norm_prov)
+                    .map(|m| m.alias.as_str())
+                    .unwrap_or(alias);
+                let keys = [
+                    format!("{alias}/{model_id}"),
+                    format!("{norm_prov}/{model_id}"),
+                    format!("{canon_alias}/{model_id}"),
+                ];
+                keys.iter()
+                    .any(|k| disabled_set.contains(k) || blocked_set.contains(k))
+            };
+
+            let created = chrono::Utc::now().timestamp();
+            let mut seen = HashSet::new();
+            let mut data: Vec<Value> = Vec::new();
+
+            let mut push_entry = |id: String, owned_by: String, kind: String| {
+                if !id.is_empty() && seen.insert(id.clone()) {
+                    data.push(json!({
+                        "id": id,
+                        "object": "model",
+                        "created": created,
+                        "owned_by": owned_by,
+                        "kind": kind,
+                    }));
+                }
+            };
+
+            for c in combos {
+                if let Some(name) = c.get("name").and_then(|v| v.as_str()) {
+                    let kind = c
+                        .get("kind")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("llm")
+                        .to_string();
+                    push_entry(name.to_string(), "ultraroute-combo".to_string(), kind);
+                }
+            }
+
+            for (alias, target) in alias_rows {
+                let target_str = target.as_str().unwrap_or(&alias);
+                let kind = infer_catalog_kind(target_str).to_string();
+                push_entry(alias, "ultraroute-alias".to_string(), kind);
+            }
+
+            for (key, val) in custom_rows {
+                let Some(norm) = crate::routes::models_extra::normalize_custom_entry(&key, val)
+                else {
+                    continue;
+                };
+                let alias = norm
+                    .get("providerAlias")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let model_id = norm.get("id").and_then(|v| v.as_str()).unwrap_or("");
+                if alias.is_empty() || model_id.is_empty() || is_hidden_model(alias, model_id) {
+                    continue;
+                }
+                let kind = norm
+                    .get("type")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty() && *s != "llm")
+                    .map(str::to_string)
+                    .unwrap_or_else(|| infer_catalog_kind(model_id).to_string());
+                let full = if model_id.starts_with(&format!("{alias}/")) {
+                    model_id.to_string()
+                } else {
+                    format!("{alias}/{model_id}")
+                };
+                let owned_by = label_by_alias
+                    .get(alias)
+                    .cloned()
+                    .unwrap_or_else(|| "custom".to_string());
+                push_entry(full, owned_by, kind);
+            }
+
+            for (kv_key, kv_val) in synced_rows {
+                let mut handle_item = |raw: &Value, fallback_alias: &str| {
+                    let Some(entry) =
+                        crate::routes::models_extra::normalize_synced_entry(raw, fallback_alias)
+                    else {
+                        return;
+                    };
+                    let alias = entry
+                        .get("storageAlias")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    let model_id = entry.get("id").and_then(|v| v.as_str()).unwrap_or("");
+                    let full = entry
+                        .get("fullModel")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    if alias.is_empty()
+                        || model_id.is_empty()
+                        || full.is_empty()
+                        || is_hidden_model(alias, model_id)
+                    {
+                        return;
+                    }
+                    let explicit_type = entry
+                        .get("type")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("llm");
+                    let kind = if explicit_type == "llm" {
+                        infer_catalog_kind(model_id).to_string()
+                    } else {
+                        explicit_type.to_string()
+                    };
+                    let owned_by = label_by_alias
+                        .get(alias)
+                        .cloned()
+                        .unwrap_or_else(|| alias.to_string());
+                    push_entry(full.to_string(), owned_by, kind);
+                };
+
+                match &kv_val {
+                    Value::Array(arr) => {
+                        for item in arr {
+                            handle_item(item, &kv_key);
+                        }
+                    }
+                    Value::Object(map) => {
+                        if map.get("id").and_then(|v| v.as_str()).is_some() {
+                            let alias = kv_key.split_once('|').map(|(a, _)| a).unwrap_or(&kv_key);
+                            handle_item(&kv_val, alias);
+                        } else if let Some(Value::Array(arr)) = map.get("models") {
+                            for item in arr {
+                                handle_item(item, &kv_key);
+                            }
+                        } else {
+                            for item in map.values() {
+                                handle_item(item, &kv_key);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+
+            Ok(json!({ "object": "list", "data": data }))
+        })
+        .await
+}
+
+/// GET /v1/models
+pub async fn list_models(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    match check_proxy_auth(&state, &headers).await {
+        Ok(true) => {}
+        Ok(false) => return proxy_auth_error_response(StatusCode::UNAUTHORIZED),
+        Err(st) => return proxy_auth_error_response(st),
+    }
+
+    match get_cached_v1_catalog(&state).await {
+        Ok(item) => item.to_json_response(),
+        Err(err) => {
+            tracing::warn!(error = %err, "GET /v1/models failed");
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({ "error": { "message": "Models catalog temporarily unavailable", "type": "server_error" } })),
+            )
+                .into_response()
+        }
+    }
 }
 
 /// POST /v1/chat/completions — supports true SSE streaming, cancellation,
@@ -334,12 +615,10 @@ pub async fn chat_completions(
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Response {
-    if !check_proxy_auth(&state, &headers).await {
-        return (
-            StatusCode::UNAUTHORIZED,
-            Json(json!({ "error": { "message": "Invalid API key", "type": "authentication_error" } })),
-        )
-            .into_response();
+    match check_proxy_auth(&state, &headers).await {
+        Ok(true) => {}
+        Ok(false) => return proxy_auth_error_response(StatusCode::UNAUTHORIZED),
+        Err(st) => return proxy_auth_error_response(st),
     }
 
     let raw_model = body
@@ -802,12 +1081,10 @@ async fn proxy_simple(
     suffix: &str,
     endpoint_label: &str,
 ) -> Response {
-    if !check_proxy_auth(&state, &headers).await {
-        return (
-            StatusCode::UNAUTHORIZED,
-            Json(json!({ "error": { "message": "Invalid API key", "type": "authentication_error" } })),
-        )
-            .into_response();
+    match check_proxy_auth(&state, &headers).await {
+        Ok(true) => {}
+        Ok(false) => return proxy_auth_error_response(StatusCode::UNAUTHORIZED),
+        Err(st) => return proxy_auth_error_response(st),
     }
     let raw_model = body
         .get("model")
@@ -922,12 +1199,10 @@ pub async fn audio_transcriptions(
     headers: HeaderMap,
     mut multipart: axum::extract::Multipart,
 ) -> Response {
-    if !check_proxy_auth(&state, &headers).await {
-        return (
-            StatusCode::UNAUTHORIZED,
-            Json(json!({ "error": { "message": "Invalid API key", "type": "authentication_error" } })),
-        )
-            .into_response();
+    match check_proxy_auth(&state, &headers).await {
+        Ok(true) => {}
+        Ok(false) => return proxy_auth_error_response(StatusCode::UNAUTHORIZED),
+        Err(st) => return proxy_auth_error_response(st),
     }
 
     let mut model = String::new();

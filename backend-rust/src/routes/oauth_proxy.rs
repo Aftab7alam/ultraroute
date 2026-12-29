@@ -357,7 +357,7 @@ async fn exchange_codex(
         "updatedAt": now,
     });
     state.db.upsert_connection(&conn).await?;
-    state.emit_connection_event("created", Some(&conn_id), Some("codex"));
+    state.notify_connection_change("created", Some(&conn_id), Some("codex")).await;
     Ok((conn_id, email))
 }
 
@@ -441,7 +441,7 @@ async fn exchange_xai(
         "updatedAt": now,
     });
     state.db.upsert_connection(&conn).await?;
-    state.emit_connection_event("created", Some(&conn_id), Some("xai"));
+    state.notify_connection_change("created", Some(&conn_id), Some("xai")).await;
     Ok((conn_id, email))
 }
 
@@ -611,7 +611,7 @@ async fn exchange_antigravity(
         "updatedAt": now,
     });
     state.db.upsert_connection(&conn).await?;
-    state.emit_connection_event("created", Some(&conn_id), Some("antigravity"));
+    state.notify_connection_change("created", Some(&conn_id), Some("antigravity")).await;
     Ok((conn_id, email_str))
 }
 

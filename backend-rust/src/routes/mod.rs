@@ -27,6 +27,9 @@ pub mod system_tools;
 pub mod usage;
 pub mod usage_quota;
 
+#[cfg(test)]
+mod tests_loading_cache;
+
 use crate::auth::auth_middleware;
 use crate::state::AppState;
 use axum::body::Body;
@@ -49,6 +52,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/locale", get(health::locale))
         .route("/api/init", get(health::init))
         .route("/api/settings/database", get(health::database_status))
+        .route("/api/diagnostics/metrics", get(health::benchmark_metrics))
         // Auth
         .route("/api/auth/status", get(auth::status))
         .route("/api/auth/login", post(auth::login))
@@ -125,7 +129,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/models/test-batch/{jobId}/cancel", post(models_extra::cancel_test_batch_job))
         .route("/api/models/test-batch/{jobId}/stream", get(models_extra::stream_test_batch_job))
         .route("/api/models/working", get(models::get_working))
-        .route("/api/models/availability", get(models::get_availability))
+        .route("/api/models/availability", get(models::get_availability).post(models::availability_action))
         .route("/api/models/test", post(model_test::test_model))
         // Usage, pricing, tags, console logs, CLI tools, TTS voices, OAuth
         .route("/api/usage/stats", get(usage::usage_stats))

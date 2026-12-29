@@ -224,6 +224,7 @@ pub async fn create_combo(State(state): State<AppState>, Json(body): Json<Value>
             .into_response();
     }
 
+    state.invalidate_domains(&["combos", "v1_models"]).await;
     (StatusCode::CREATED, Json(combo)).into_response()
 }
 
@@ -316,12 +317,16 @@ pub async fn update_combo(
         )
             .into_response();
     }
+    state.invalidate_domains(&["combos", "v1_models"]).await;
     Json(existing).into_response()
 }
 
 pub async fn delete_combo(State(state): State<AppState>, Path(id): Path<String>) -> Response {
     match state.db.delete_combo(&id).await {
-        Ok(true) => Json(json!({ "success": true })).into_response(),
+        Ok(true) => {
+            state.invalidate_domains(&["combos", "v1_models"]).await;
+            Json(json!({ "success": true })).into_response()
+        }
         Ok(false) => (
             StatusCode::NOT_FOUND,
             Json(json!({ "error": "Combo not found" })),
@@ -524,6 +529,7 @@ pub async fn remove_targets(
     // Mark saved combo test result stale so reviewers must re-test before another removal.
     last_test["isStale"] = Value::Bool(true);
     let _ = state.db.kv_set("comboTestResults", &id, &last_test).await;
+    state.invalidate_domains(&["combos", "v1_models"]).await;
 
     Json(json!({
         "combo": combo,

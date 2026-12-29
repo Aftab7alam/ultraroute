@@ -138,6 +138,7 @@ export default function ModelTesterPage() {
 
   const [activeTab, setActiveTab] = useState(initialKind);
   const [catalogLoading, setCatalogLoading] = useState(true);
+  const [catalogError, setCatalogError] = useState("");
   const [connections, setConnections] = useState([]);
   const [providerNodes, setProviderNodes] = useState([]);
   const [customModels, setCustomModels] = useState([]);
@@ -252,29 +253,27 @@ export default function ModelTesterPage() {
     if (qModel) setSelectedModel(qModel);
   }, [searchParams]);
 
-  const loadCatalog = useCallback(async () => {
+  const loadCatalog = useCallback(async ({ force = false } = {}) => {
     setCatalogLoading(true);
+    setCatalogError("");
     try {
-      const [provRes, nodesRes, customRes, syncedRes, aliasRes, disabledRes, blocksRes, resultsRes] = await Promise.all([
-        cachedJson("/api/providers"),
-        cachedJson("/api/provider-nodes"),
-        cachedJson("/api/models/custom"),
-        cachedJson("/api/models/synced"),
-        cachedJson("/api/models/alias"),
-        cachedJson("/api/models/disabled"),
-        cachedJson("/api/models/blocks"),
-        cachedJson("/api/models/test-results"),
-      ]);
-      if (provRes.ok) setConnections(provRes.data?.connections || []);
-      if (nodesRes.ok) setProviderNodes(nodesRes.data?.nodes || []);
-      if (customRes.ok) setCustomModels(customRes.data?.models || []);
-      if (syncedRes.ok) setSyncedModels(syncedRes.data?.models || []);
-      if (aliasRes.ok) setModelAliases(aliasRes.data?.aliases || {});
-      if (disabledRes.ok) setDisabledMap(disabledRes.data?.disabled || {});
-      if (blocksRes.ok) setBlocksMap(blocksRes.data?.blocks || {});
-      if (resultsRes.ok) setTestResults(resultsRes.data?.results || {});
+      const bootRes = await cachedJson("/api/models/bootstrap", { force });
+      if (!bootRes.ok) {
+        setCatalogError(bootRes.data?.error || `Failed to load models catalog (HTTP ${bootRes.status})`);
+        return;
+      }
+      const data = bootRes.data || {};
+      setConnections(data.connections || []);
+      setProviderNodes(data.nodes || []);
+      setCustomModels(data.customModels || []);
+      setSyncedModels(data.syncedModels || []);
+      setModelAliases(data.aliases || {});
+      setDisabledMap(data.disabled || {});
+      setBlocksMap(data.blocked || {});
+      setTestResults(data.testResults || {});
     } catch (e) {
       console.log("ModelTester load error:", e);
+      setCatalogError(e?.message || "Failed to load models catalog");
     } finally {
       setCatalogLoading(false);
     }
@@ -289,8 +288,9 @@ export default function ModelTesterPage() {
       })
       .catch(() => {});
     const onChanged = () => {
+      invalidateCache("/api/models/bootstrap");
       invalidateCache("/api/models/custom");
-      loadCatalog();
+      loadCatalog({ force: true });
     };
     window.addEventListener("customModelChanged", onChanged);
     return () => window.removeEventListener("customModelChanged", onChanged);
@@ -874,6 +874,22 @@ export default function ModelTesterPage() {
           </Link>
         </div>
       </div>
+
+      {catalogError && (
+        <div className="flex items-center justify-between gap-3 rounded-xl border border-amber-500/40 bg-amber-500/10 px-4 py-2.5 text-xs text-amber-500">
+          <div className="flex items-center gap-2 min-w-0">
+            <span className="material-symbols-outlined text-[16px] shrink-0">warning</span>
+            <span className="truncate">{catalogError}{allEntries.length > 0 ? "; showing last loaded catalog." : ""}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => loadCatalog({ force: true })}
+            className="shrink-0 rounded-md border border-amber-500/40 px-2.5 py-1 font-medium hover:bg-amber-500/10"
+          >
+            Retry
+          </button>
+        </div>
+      )}
 
       {/* Mode Tabs */}
       <div className="flex flex-wrap gap-1.5">

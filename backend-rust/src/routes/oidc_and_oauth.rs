@@ -366,7 +366,7 @@ async fn save_imported_connection(state: &AppState, provider: &str, name: &str, 
     });
     match state.db.upsert_connection(&obj).await {
         Ok(()) => {
-            state.emit_connection_event("connection_created", Some(&conn_id), Some(provider));
+            state.notify_connection_change("connection_created", Some(&conn_id), Some(provider)).await;
             (StatusCode::CREATED, Json(sanitize_connection_json(obj))).into_response()
         }
         Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": "Failed to save imported connection" }))).into_response(),

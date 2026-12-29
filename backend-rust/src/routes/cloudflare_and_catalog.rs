@@ -327,7 +327,7 @@ pub async fn cloudflare_ai_setup(
         )
             .into_response();
     }
-    state.emit_connection_event(event_kind, Some(&conn_id), Some("cloudflare-ai"));
+    state.notify_connection_change(event_kind, Some(&conn_id), Some("cloudflare-ai")).await;
 
     // Never echo secrets (globalApiKey or newly created token value) in response.
     Json(json!({
@@ -1167,6 +1167,10 @@ pub async fn metadata_refresh(
             "checkedAt": cached.as_ref().and_then(|c| c.get("checkedAt")).cloned().unwrap_or(Value::Null),
             "enabled": true,
         }));
+    }
+
+    if enriched > 0 {
+        state.invalidate_domains(&["models", "metadata"]).await;
     }
 
     Json(json!({

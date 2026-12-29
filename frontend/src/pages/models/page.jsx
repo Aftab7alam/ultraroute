@@ -518,6 +518,7 @@ export default function ModelsPage() {
   const [notice, setNotice] = useState(null); // { type: "success" | "error", text }
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState("");
+  const [staleError, setStaleError] = useState("");
   const hasLoadedRef = useRef(false);
 
   const [providerFilter, setProviderFilter] = useState("connected");
@@ -589,9 +590,12 @@ export default function ModelsPage() {
       }
       setTestResults(mapped);
       setTestDetails(details);
+      setStaleError("");
       hasLoadedRef.current = true;
     } catch (err) {
-      if (isInitial) setLoadError(err?.message || "Could not load models.");
+      const msg = err?.message || "Could not load models.";
+      if (isInitial) setLoadError(msg);
+      else setStaleError(`Could not refresh models (${msg}); showing last loaded data.`);
     } finally {
       setLoading(false);
     }
@@ -1038,30 +1042,33 @@ export default function ModelsPage() {
   }, [refresh]);
 
   const providerOptions = useMemo(() => {
-    // Count what the user would actually see for each provider: static models
-    // plus the synced catalog and custom/alias models registered under its
-    // alias. Counting only the static table hid OpenCode entirely.
-    const extraByAlias = new Map();
-    const bump = (alias, n = 1) => {
-      if (!alias) return;
-      extraByAlias.set(alias, (extraByAlias.get(alias) || 0) + n);
-    };
-    for (const m of syncedModels) bump(m.storageAlias || m.providerAlias);
-    for (const m of customModels) bump(m.providerAlias);
-    for (const fullModel of Object.values(modelAliases)) {
-      if (typeof fullModel === "string" && fullModel.includes("/")) {
-        bump(fullModel.slice(0, fullModel.indexOf("/")));
+    // Derive counts strictly from the deduplicated catalogEntries so custom
+    // providerNodes and providers with duplicate synced/static IDs are counted
+    // accurately and never double-counted or dropped.
+    const byKey = new Map();
+    for (const entry of catalogEntries) {
+      const key = entry.providerKey || entry.providerId;
+      if (!key) continue;
+      let group = byKey.get(key);
+      if (!group) {
+        group = {
+          id: key,
+          alias: entry.providerAlias || entry.providerId || key,
+          label: entry.providerName || entry.providerAlias || key,
+          count: 0,
+          connected: false,
+        };
+        byKey.set(key, group);
+      }
+      group.count += 1;
+      if (entry.hasConnection || connectedProviders.has(entry.providerId) || connectedProviders.has(key)) {
+        group.connected = true;
       }
     }
-
-    const withCounts = providerIds.map((id) => {
-      const alias = getProviderAlias(id);
-      let n = 0;
-      try { n = (getModelsByProviderId(id) || []).length; } catch { n = 0; }
-      return { id, alias, count: n + (extraByAlias.get(alias) || 0), connected: connectedProviders.has(id) };
-    }).filter((p) => p.count > 0);
-    return withCounts;
-  }, [providerIds, connectedProviders, syncedModels, customModels, modelAliases]);
+    return [...byKey.values()]
+      .filter((p) => p.count > 0)
+      .sort((a, b) => a.label.localeCompare(b.label));
+  }, [catalogEntries, connectedProviders]);
 
   if (loading) {
     return (
@@ -1117,7 +1124,9 @@ export default function ModelsPage() {
     <div className="flex flex-col gap-4">
       <div className="flex flex-wrap items-center gap-2">
         <h1 className="text-xl font-semibold mr-auto">Available Models</h1>
-        <span className="text-xs text-text-muted">{visibleCount}/{allEntries.length} active</span>
+        <span className="text-xs text-text-muted">
+          {filtered.length} matching · {visibleCount}/{allEntries.length} active · {catalogEntries.length} total
+        </span>
         <button onClick={handleShowAll} className="flex items-center gap-1.5 px-3 py-1.5 text-xs rounded-lg border border-border text-text-muted hover:text-primary hover:border-primary/40 transition-colors" title="Show all models">
           <span className="material-symbols-outlined text-sm">visibility</span> All
         </button>
@@ -1125,6 +1134,20 @@ export default function ModelsPage() {
           <span className="material-symbols-outlined text-sm">visibility_off</span> Hide all
         </button>
       </div>
+
+      {staleError && (
+        <div className="rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs flex items-center gap-2 text-amber-500">
+          <span className="material-symbols-outlined text-sm shrink-0">warning</span>
+          <span className="mr-auto">{staleError}</span>
+          <button
+            type="button"
+            onClick={() => refresh({ force: true })}
+            className="shrink-0 rounded border border-amber-500/40 px-2 py-0.5 font-medium hover:bg-amber-500/10"
+          >
+            Retry
+          </button>
+        </div>
+      )}
 
       {notice ? (
         <div className={`rounded-lg border px-3 py-2 text-xs flex items-center gap-2 ${notice.type === "success" ? "border-green-500/40 bg-green-500/10 text-green-500" : "border-red-500/40 bg-red-500/10 text-red-500"}`}>
@@ -1157,7 +1180,7 @@ export default function ModelsPage() {
           <option value="connected">Connected providers</option>
           <option value="all">All providers</option>
           {providerOptions.map((p) => (
-            <option key={p.id} value={p.id}>{p.alias} ({p.count}){p.connected ? "" : " — no connection"}</option>
+            <option key={p.id} value={p.id}>{p.label} ({p.count}){p.connected ? "" : " — no connection"}</option>
           ))}
         </select>
         {[

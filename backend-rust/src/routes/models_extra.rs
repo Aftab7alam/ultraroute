@@ -16,6 +16,42 @@ pub struct MetadataQuery {
     id: Option<String>,
 }
 
+#[derive(Deserialize, Default)]
+pub struct CompatibilityQuery {
+    #[serde(rename = "fullModel")]
+    full_model: Option<String>,
+    kind: Option<String>,
+    hidden: Option<String>,
+}
+
+fn extract_metadata_sources(rec: &Value) -> serde_json::Map<String, Value> {
+    let mut src_map = serde_json::Map::new();
+    let Some(obj) = rec.as_object() else {
+        return src_map;
+    };
+    for map_key in ["sources", "_sources"] {
+        if let Some(m) = obj.get(map_key).and_then(|v| v.as_object()) {
+            for (k, v) in m {
+                src_map.insert(k.clone(), v.clone());
+            }
+        }
+    }
+    for (k, v) in obj {
+        if k == "capabilities" {
+            if let Some(caps) = v.as_object() {
+                for (ck, cv) in caps {
+                    if let Some(s) = cv.get("source").filter(|x| !x.is_null()) {
+                        src_map.insert(format!("capabilities.{ck}"), s.clone());
+                    }
+                }
+            }
+        } else if let Some(s) = v.get("source").filter(|x| !x.is_null()) {
+            src_map.insert(k.clone(), s.clone());
+        }
+    }
+    src_map
+}
+
 /// GET /api/models/metadata?ids=alias/model,alias/model
 pub async fn get_metadata(State(state): State<AppState>, Query(q): Query<MetadataQuery>) -> Response {
     let raw = q.ids.or(q.id).unwrap_or_default();
@@ -31,40 +67,622 @@ pub async fn get_metadata(State(state): State<AppState>, Query(q): Query<Metadat
     if ids.is_empty() {
         return Json(json!({ "metadata": {}, "sources": {} })).into_response();
     }
-    let all = state.db.kv_get_all("modelMetadata").await.unwrap_or_default();
-    let map: HashMap<String, Value> = all.into_iter().collect();
+    let map = match state.cache.get_metadata_by_ids(&state.db, &ids).await {
+        Ok(m) => m,
+        Err(err) => {
+            tracing::warn!(error = %err, "GET /api/models/metadata failed");
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({ "error": "Failed to fetch model metadata" })),
+            )
+                .into_response();
+        }
+    };
     let mut metadata = serde_json::Map::new();
     let mut sources = serde_json::Map::new();
     for id in ids {
         let rec = map.get(&id).cloned().unwrap_or(Value::Null);
-        let mut src_map = serde_json::Map::new();
-        if let Some(obj) = rec.as_object() {
-            for (k, v) in obj {
-                if let Some(s) = v.get("source") {
-                    src_map.insert(k.clone(), s.clone());
-                }
-            }
-        }
+        let src_map = extract_metadata_sources(&rec);
         metadata.insert(id.clone(), rec);
         sources.insert(id, Value::Object(src_map));
     }
     Json(json!({ "metadata": metadata, "sources": sources })).into_response()
 }
 
-/// GET /api/models/compatibility
-pub async fn get_compatibility(State(state): State<AppState>) -> Response {
-    let results = state.db.kv_get_all("modelTestResults").await.unwrap_or_default();
-    let mut compat = serde_json::Map::new();
-    for (k, v) in results {
-        compat.insert(k, v);
+pub(crate) fn mask_secret(secret: &str) -> Option<String> {
+    let value = secret.trim();
+    if value.is_empty() {
+        return None;
     }
-    Json(json!({ "compatibility": compat })).into_response()
+    let chars: Vec<char> = value.chars().collect();
+    if chars.len() <= 12 {
+        return Some("••••••••".to_string());
+    }
+    let head: String = chars.iter().take(6).collect();
+    let tail: String = chars.iter().skip(chars.len() - 4).collect();
+    Some(format!("{head}…{tail}"))
+}
+
+pub(crate) fn active_model_locks(conn: &Value, model_id: &str) -> Vec<Value> {
+    let Some(obj) = conn.as_object() else {
+        return Vec::new();
+    };
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let mut out = Vec::new();
+    for (k, v) in obj {
+        let Some(locked_model) = k.strip_prefix("modelLock_") else {
+            continue;
+        };
+        if locked_model != model_id && locked_model != "__all" {
+            continue;
+        }
+        let Some(until_str) = v.as_str() else {
+            continue;
+        };
+        if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(until_str) {
+            if dt.timestamp_millis() > now_ms {
+                out.push(json!({ "model": locked_model, "until": until_str }));
+            }
+        }
+    }
+    out
+}
+
+pub(crate) fn is_model_in_kv_scope(
+    rows: &[(String, Value)],
+    alias: &str,
+    provider_id: &str,
+    model_id: &str,
+) -> bool {
+    let full_alias = format!("{alias}/{model_id}");
+    let full_prov = format!("{provider_id}/{model_id}");
+    for (k, v) in rows {
+        if k == &full_alias || k == &full_prov {
+            if v.as_bool() == Some(true) || v.is_object() {
+                return true;
+            }
+        }
+        if k == alias || k == provider_id {
+            if let Some(arr) = v.as_array() {
+                if arr.iter().any(|item| {
+                    item.as_str() == Some(model_id)
+                        || item.as_str() == Some(&full_alias)
+                        || item.as_str() == Some(&full_prov)
+                }) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn connection_failure_kind(conn: &Value) -> Option<&'static str> {
+    if conn.get("testStatus").and_then(|v| v.as_str()) != Some("unavailable") {
+        return None;
+    }
+    let status = conn
+        .get("lastErrorStatus")
+        .and_then(|v| v.as_u64())
+        .map(|n| n as u16);
+    let err = conn
+        .get("lastError")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let (code, _) = crate::routes::model_test::classify_http_status(status, err);
+    match code {
+        "auth" => Some("auth"),
+        "billing" => Some("billing"),
+        _ => Some("unavailable"),
+    }
+}
+
+fn build_readiness(
+    hidden: bool,
+    blocked: bool,
+    disabled: bool,
+    connections: &[&Value],
+    model_id: &str,
+    provider_name: &str,
+    no_auth: bool,
+) -> Value {
+    let mut checks = Vec::new();
+    let mut add = |name: &str, ok: bool, detail: String| {
+        checks.push(json!({ "name": name, "ok": ok, "detail": detail }));
+    };
+
+    add(
+        "Not blocked",
+        !blocked,
+        if blocked {
+            "This model is blocked and rejected at request time.".to_string()
+        } else {
+            "Not blocked.".to_string()
+        },
+    );
+    add(
+        "Not disabled",
+        !disabled,
+        if disabled {
+            "This model is disabled in settings.".to_string()
+        } else {
+            "Not disabled.".to_string()
+        },
+    );
+    if blocked {
+        return json!({
+            "status": "blocked",
+            "reason": "This model is blocked: requests to it are rejected.",
+            "checks": checks,
+        });
+    }
+    if disabled {
+        return json!({
+            "status": "disabled",
+            "reason": "This model is disabled: it is excluded from selectors and tests.",
+            "checks": checks,
+        });
+    }
+
+    let failures: Vec<&'static str> = connections
+        .iter()
+        .filter_map(|c| connection_failure_kind(c))
+        .collect();
+    let usable = connections.len().saturating_sub(failures.len());
+    add(
+        "Connection usable",
+        connections.is_empty() || usable > 0,
+        if connections.is_empty() {
+            "No connection is configured.".to_string()
+        } else if usable > 0 {
+            format!("{usable} connection(s) can serve requests.")
+        } else {
+            format!("{} connection(s) are unavailable.", failures.len())
+        },
+    );
+    if !connections.is_empty() && usable == 0 {
+        let has_billing = failures.contains(&"billing");
+        let has_auth = failures.contains(&"auth");
+        let reason = if has_billing {
+            "Every connection for this provider is out of credit or on an unsupported plan; reconnect or upgrade it."
+        } else if has_auth {
+            "Every connection for this provider failed authentication; reconnect an account."
+        } else {
+            "Every connection for this provider is currently unavailable; reconnect it."
+        };
+        return json!({
+            "status": "needs_connection",
+            "reason": reason,
+            "checks": checks,
+        });
+    }
+
+    let mut first_lock_until: Option<String> = None;
+    for c in connections {
+        let locks = active_model_locks(c, model_id);
+        if let Some(until) = locks.first().and_then(|l| l.get("until")).and_then(|v| v.as_str()) {
+            first_lock_until = Some(until.to_string());
+            break;
+        }
+    }
+    add(
+        "No active cooldown",
+        first_lock_until.is_none(),
+        match &first_lock_until {
+            None => "No cooldown is active.".to_string(),
+            Some(u) => format!("Cooldown active until {u}."),
+        },
+    );
+    if let Some(u) = first_lock_until {
+        return json!({
+            "status": "cooldown",
+            "reason": format!("This model is cooling down after repeated provider errors (until {u})."),
+            "checks": checks,
+        });
+    }
+
+    let has_connections = !connections.is_empty();
+    add(
+        "Connection available",
+        no_auth || has_connections,
+        if no_auth {
+            "This provider works without a connection.".to_string()
+        } else if has_connections {
+            "A connection is configured.".to_string()
+        } else {
+            "No connection is configured.".to_string()
+        },
+    );
+    if !no_auth && !has_connections {
+        return json!({
+            "status": "needs_connection",
+            "reason": format!("No connection is configured for {provider_name}; add one to use this model."),
+            "checks": checks,
+        });
+    }
+
+    add(
+        "Visible",
+        !hidden,
+        if hidden {
+            "This model is hidden in your local view.".to_string()
+        } else {
+            "Visible in the model list.".to_string()
+        },
+    );
+    if hidden {
+        return json!({
+            "status": "hidden",
+            "reason": "This model is hidden locally; unhide it to use it in selectors.",
+            "checks": checks,
+        });
+    }
+    json!({
+        "status": "ready",
+        "reason": "This model is connected and ready to use.",
+        "checks": checks,
+    })
+}
+
+fn build_probe_curl(base_url: &str, kind: &str, full_model: &str, masked_secret: Option<&str>) -> String {
+    let origin = base_url.trim_end_matches('/');
+    let auth = match masked_secret {
+        Some(m) => format!("Bearer {m}"),
+        None => "Bearer $ULTRAROUTE_API_KEY".to_string(),
+    };
+    let headers = format!("-H 'Content-Type: application/json' -H 'Authorization: {auth}'");
+    match kind {
+        "image" => format!(
+            "curl -s {origin}/api/v1/images/generations {headers} -d '{}'",
+            json!({ "model": full_model, "prompt": "a solid red square", "n": 1, "response_format": "url" })
+        ),
+        "tts" => format!(
+            "curl -s {origin}/api/v1/audio/speech {headers} -d '{}' --output speech.mp3",
+            json!({ "model": full_model, "input": "Hello, this is a test.", "voice": "alloy", "response_format": "mp3" })
+        ),
+        "stt" => format!(
+            "curl -s {origin}/api/v1/audio/transcriptions -H 'Authorization: {auth}' -F 'file=@tone.wav' -F 'model={full_model}' -F 'language=en' -F 'response_format=json'"
+        ),
+        "embedding" => format!(
+            "curl -s {origin}/api/v1/embeddings {headers} -d '{}'",
+            json!({ "model": full_model, "input": "hello" })
+        ),
+        "video" => format!(
+            "curl -s {origin}/api/v1/video/generations {headers} -d '{}'",
+            json!({ "model": full_model, "prompt": "a red dot", "size": "512x512" })
+        ),
+        "search" | "webSearch" => format!(
+            "curl -s {origin}/api/v1/search {headers} -d '{}'",
+            json!({ "model": full_model, "query": "test", "max_results": 3 })
+        ),
+        _ => format!(
+            "curl -s {origin}/api/v1/chat/completions {headers} -d '{}'",
+            json!({ "model": full_model, "messages": [{ "role": "user", "content": "Reply with exactly: ok" }], "max_tokens": 32, "temperature": 0 })
+        ),
+    }
+}
+
+fn infer_compat_kind(model_id: &str) -> &'static str {
+    let lower = model_id.to_ascii_lowercase();
+    if lower.contains("embed") {
+        "embedding"
+    } else if lower.contains("dall-e") || lower.contains("imagen") || lower.contains("flux") || lower.contains("sdxl") {
+        "image"
+    } else if lower.contains("sora") || lower.contains("veo") || lower.contains("kling") || lower.contains("video") {
+        "video"
+    } else if lower.contains("whisper") || lower.contains("transcrib") || lower.contains("stt") {
+        "stt"
+    } else if lower.contains("tts") || lower.contains("speech") {
+        "tts"
+    } else {
+        "llm"
+    }
+}
+
+/// GET /api/models/compatibility?fullModel=alias/model&kind=&hidden=
+pub async fn get_compatibility(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+    Query(q): Query<CompatibilityQuery>,
+) -> Response {
+    let full_model = q.full_model.unwrap_or_default().trim().to_string();
+    let Some((alias, model_id)) = full_model.split_once('/').filter(|(a, m)| !a.is_empty() && !m.is_empty()) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "fullModel is required as alias/model" })),
+        )
+            .into_response();
+    };
+
+    let provider_id = state.registry.normalize_id(alias);
+    let kind = q
+        .kind
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| infer_compat_kind(model_id).to_string());
+    let hidden = matches!(q.hidden.as_deref(), Some("1") | Some("true"));
+
+    const SCOPES: [&str; 3] = ["disabledModels", "modelBlocks", "modelTestResults"];
+    let meta_ids = [full_model.clone()];
+    let db_for_scopes = state.db.clone();
+    let ttl = state.cache.config.catalog_ttl;
+    let (conn_res, nodes_res, scopes_res, meta_res) = tokio::join!(
+        state.db.list_connections(),
+        state.cache.get_or_load(
+            &state.db,
+            "providers:nodes",
+            "providers",
+            ttl,
+            {
+                let db = state.db.clone();
+                move || async move {
+                    let nodes = db
+                        .list_provider_nodes()
+                        .await
+                        .map_err(|e| format!("Failed to fetch provider nodes: {e}"))?;
+                    let safe_nodes: Vec<Value> = nodes
+                        .into_iter()
+                        .map(crate::safety::sanitize_connection_json)
+                        .collect();
+                    Ok(json!({ "nodes": safe_nodes }))
+                }
+            },
+        ),
+        state.cache.get_or_load(
+            &state.db,
+            "models:compat-scopes",
+            "models",
+            ttl,
+            move || async move {
+                let mut scopes = db_for_scopes
+                    .kv_get_scopes(&SCOPES)
+                    .await
+                    .map_err(|e| format!("Failed to fetch compat scopes: {e}"))?;
+                let to_obj = |m: Vec<(String, Value)>| -> Value {
+                    Value::Object(m.into_iter().collect())
+                };
+                Ok(json!({
+                    "disabledModels": to_obj(scopes.remove("disabledModels").unwrap_or_default()),
+                    "modelBlocks": to_obj(scopes.remove("modelBlocks").unwrap_or_default()),
+                    "modelTestResults": to_obj(scopes.remove("modelTestResults").unwrap_or_default()),
+                }))
+            },
+        ),
+        state.cache.get_metadata_by_ids(&state.db, &meta_ids),
+    );
+
+    let all_connections = match conn_res {
+        Ok(c) => c,
+        Err(err) => {
+            tracing::warn!(error = %err, "GET /api/models/compatibility failed to load connections");
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({ "error": "Compatibility lookup failed" })),
+            )
+                .into_response();
+        }
+    };
+    let nodes = match nodes_res {
+        Ok(item) => item
+            .value
+            .get("nodes")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default(),
+        Err(err) => {
+            tracing::warn!(error = %err, "GET /api/models/compatibility failed to load nodes");
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({ "error": "Compatibility lookup failed" })),
+            )
+                .into_response();
+        }
+    };
+    let scopes_item = match scopes_res {
+        Ok(item) => item,
+        Err(err) => {
+            tracing::warn!(error = %err, "GET /api/models/compatibility failed to load kv scopes");
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({ "error": "Compatibility lookup failed" })),
+            )
+                .into_response();
+        }
+    };
+    let meta_map = match meta_res {
+        Ok(m) => m,
+        Err(err) => {
+            tracing::warn!(error = %err, "GET /api/models/compatibility failed to load metadata");
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({ "error": "Compatibility lookup failed" })),
+            )
+                .into_response();
+        }
+    };
+
+    let scope_map = |name: &str| -> Vec<(String, Value)> {
+        scopes_item
+            .value
+            .get(name)
+            .and_then(|v| v.as_object())
+            .map(|o| o.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+            .unwrap_or_default()
+    };
+    let disabled_rows = scope_map("disabledModels");
+    let blocked_rows = scope_map("modelBlocks");
+    let test_rows = scope_map("modelTestResults");
+
+    let matching_conns: Vec<&Value> = all_connections
+        .iter()
+        .filter(|c| {
+            let p = c.get("provider").and_then(|v| v.as_str()).unwrap_or("");
+            let active = c.get("isActive").and_then(|v| v.as_bool()).unwrap_or(true);
+            active && (p == provider_id || p == alias || state.registry.normalize_id(p) == provider_id)
+        })
+        .collect();
+
+    let meta_entry = state.registry.get(&provider_id);
+    let node_match = nodes
+        .iter()
+        .find(|n| n.get("id").and_then(|v| v.as_str()) == Some(&provider_id));
+    let provider_name = meta_entry
+        .map(|m| m.name.as_str())
+        .or_else(|| node_match.and_then(|n| n.get("name").and_then(|v| v.as_str())))
+        .unwrap_or(&provider_id);
+    let no_auth = meta_entry.map(|m| m.no_auth).unwrap_or(false);
+
+    let blocked = is_model_in_kv_scope(&blocked_rows, alias, &provider_id, model_id);
+    let disabled = is_model_in_kv_scope(&disabled_rows, alias, &provider_id, model_id);
+    let readiness = build_readiness(
+        hidden,
+        blocked,
+        disabled,
+        &matching_conns,
+        model_id,
+        provider_name,
+        no_auth,
+    );
+
+    let prefix_colon = format!("{full_model}::");
+    let mut results_map: HashMap<String, Value> = HashMap::new();
+    let mut history: Vec<Value> = Vec::new();
+    for (k, v) in test_rows {
+        if k == full_model || k.starts_with(&prefix_colon) {
+            if let Some(mut obj) = v.as_object().cloned() {
+                obj.insert("key".to_string(), Value::String(k.clone()));
+                history.push(Value::Object(obj));
+            }
+        }
+        results_map.insert(k, v);
+    }
+    history.sort_by(|a, b| {
+        let ta = a.get("testedAt").and_then(|v| v.as_str()).unwrap_or("");
+        let tb = b.get("testedAt").and_then(|v| v.as_str()).unwrap_or("");
+        tb.cmp(ta)
+    });
+    history.truncate(5);
+
+    let kind_key = format!("{full_model}::{kind}");
+    let llm_key = format!("{full_model}::llm");
+    let last_probe = results_map
+        .get(&kind_key)
+        .or_else(|| results_map.get(&llm_key))
+        .or_else(|| results_map.get(&full_model))
+        .or_else(|| history.first())
+        .cloned()
+        .unwrap_or(Value::Null);
+
+    let mut locks_flat = Vec::new();
+    let mut safe_connections = Vec::with_capacity(matching_conns.len());
+    for conn in &matching_conns {
+        let cid = conn.get("id").and_then(|v| v.as_str()).unwrap_or("");
+        let cname = conn
+            .get("name")
+            .or_else(|| conn.get("email"))
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(cid);
+        let conn_locks = active_model_locks(conn, model_id);
+        for l in &conn_locks {
+            locks_flat.push(json!({
+                "model": l.get("model").cloned().unwrap_or(Value::Null),
+                "until": l.get("until").cloned().unwrap_or(Value::Null),
+                "connectionId": cid,
+                "connectionName": cname,
+            }));
+        }
+        let secret = conn
+            .get("apiKey")
+            .or_else(|| conn.get("accessToken"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        safe_connections.push(json!({
+            "id": conn.get("id").cloned().unwrap_or(Value::Null),
+            "name": cname,
+            "authType": conn.get("authType").cloned().unwrap_or(Value::Null),
+            "isActive": conn.get("isActive").and_then(|v| v.as_bool()).unwrap_or(true),
+            "testStatus": conn.get("testStatus").cloned().unwrap_or(Value::Null),
+            "lastError": conn.get("lastError").cloned().unwrap_or(Value::Null),
+            "lastTested": conn.get("lastTested").cloned().unwrap_or(Value::Null),
+            "maskedKey": mask_secret(secret),
+            "usage": {
+                "lastBalance": conn.get("last_balance").cloned().unwrap_or(Value::Null),
+                "rateLimitedUntil": conn.get("rateLimitedUntil").cloned().unwrap_or(Value::Null),
+                "coolingUntil": conn.get("cooling_until").cloned().unwrap_or(Value::Null),
+                "consecutiveUseCount": conn.get("consecutiveUseCount").cloned().unwrap_or(Value::Null),
+            },
+            "locks": conn_locks,
+        }));
+    }
+
+    let primary = matching_conns.first().copied();
+    let masked_primary = primary
+        .and_then(|c| c.get("apiKey").or_else(|| c.get("accessToken")).and_then(|v| v.as_str()))
+        .and_then(mask_secret);
+    let host = headers
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .map(String::from)
+        .unwrap_or_else(|| format!("127.0.0.1:{}", state.config.port));
+    let proto = headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("http");
+    let origin = format!("{proto}://{host}");
+
+    let metadata_rec = meta_map.get(&full_model).cloned().unwrap_or(Value::Null);
+    let metadata_sources = Value::Object(extract_metadata_sources(&metadata_rec));
+
+    let provider_obj = json!({
+        "id": provider_id,
+        "alias": meta_entry.map(|m| m.alias.as_str()).unwrap_or(alias),
+        "name": provider_name,
+        "noAuth": no_auth,
+        "website": Value::Null,
+        "notice": Value::Null,
+    });
+
+    let usage_summary = primary.map(|p| {
+        json!({
+            "connections": matching_conns.len(),
+            "lastBalance": p.get("last_balance").cloned().unwrap_or(Value::Null),
+            "rateLimitedUntil": p.get("rateLimitedUntil").cloned().unwrap_or(Value::Null),
+        })
+    });
+
+    Json(json!({
+        "model": {
+            "fullModel": full_model,
+            "providerAlias": alias,
+            "providerId": provider_id,
+            "id": model_id,
+            "name": model_id,
+            "kind": kind,
+        },
+        "metadata": metadata_rec,
+        "metadataSources": metadata_sources,
+        "provider": provider_obj,
+        "readiness": readiness,
+        "lastProbe": last_probe,
+        "probeHistory": history,
+        "connections": safe_connections,
+        "locks": locks_flat,
+        "usage": usage_summary,
+        "probe": {
+            "kind": kind,
+            "curl": build_probe_curl(&origin, &kind, &full_model, masked_primary.as_deref()),
+        },
+    }))
+    .into_response()
 }
 
 const BOOTSTRAP_CAPABILITY_NAMES: &[&str] =
     &["tools", "vision", "jsonSchema", "reasoning", "streaming"];
 
-fn normalize_synced_entry(raw: &Value, fallback_alias: &str) -> Option<Value> {
+pub(crate) fn normalize_synced_entry(raw: &Value, fallback_alias: &str) -> Option<Value> {
     let obj = raw.as_object()?;
     let id = obj
         .get("id")
@@ -100,6 +718,7 @@ fn normalize_synced_entry(raw: &Value, fallback_alias: &str) -> Option<Value> {
         .unwrap_or(id);
     let m_type = obj
         .get("type")
+        .or_else(|| obj.get("kind"))
         .and_then(|v| v.as_str())
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -112,7 +731,11 @@ fn normalize_synced_entry(raw: &Value, fallback_alias: &str) -> Option<Value> {
         .map(|s| s.to_string())
         .unwrap_or_else(|| format!("{storage_alias}/{id}"));
     let is_free = obj.get("isFree").and_then(|v| v.as_bool()).unwrap_or(false);
-    let context_length = obj.get("contextLength").cloned().unwrap_or(Value::Null);
+    let context_length = obj
+        .get("contextLength")
+        .or_else(|| obj.get("context_length"))
+        .cloned()
+        .unwrap_or(Value::Null);
     let manual = obj.get("manual").and_then(|v| v.as_bool()).unwrap_or(false);
     let source = obj
         .get("source")
@@ -135,7 +758,7 @@ fn normalize_synced_entry(raw: &Value, fallback_alias: &str) -> Option<Value> {
     }))
 }
 
-fn normalize_custom_entry(key: &str, raw: Value) -> Option<Value> {
+pub(crate) fn normalize_custom_entry(key: &str, raw: Value) -> Option<Value> {
     let mut obj = match raw {
         Value::Object(m) => m,
         _ => return None,
@@ -391,59 +1014,57 @@ pub fn build_bootstrap_payload(
     })
 }
 
-/// GET /api/models/bootstrap — Single catalog payload matching Node's contract.
+/// GET /api/models/bootstrap — Single cached catalog payload matching Node's contract.
 pub async fn get_bootstrap(State(state): State<AppState>) -> Response {
-    const SCOPES: [&str; 7] = [
-        "customModels",
-        "syncedModels",
-        "modelAliases",
-        "disabledModels",
-        "modelBlocks",
-        "modelTestResults",
-        "modelMetadata",
-    ];
-    let (connections_res, nodes_res, scopes_res) = tokio::join!(
-        state.db.list_connections(),
-        state.db.list_provider_nodes(),
-        state.db.kv_get_scopes(&SCOPES),
-    );
+    let db = state.db.clone();
+    let ttl = state.cache.config.catalog_ttl;
+    match state
+        .cache
+        .get_or_load(&state.db, "models:bootstrap", "models", ttl, || async move {
+            const SCOPES: [&str; 7] = [
+                "customModels",
+                "syncedModels",
+                "modelAliases",
+                "disabledModels",
+                "modelBlocks",
+                "modelTestResults",
+                "modelMetadata",
+            ];
+            let (connections_res, nodes_res, scopes_res) = tokio::join!(
+                db.list_connections(),
+                db.list_provider_nodes(),
+                db.kv_get_scopes(&SCOPES),
+            );
+            let connections =
+                connections_res.map_err(|e| format!("Failed to load connections: {e}"))?;
+            let nodes = nodes_res.map_err(|e| format!("Failed to load nodes: {e}"))?;
+            let mut scopes_map =
+                scopes_res.map_err(|e| format!("Failed to load kv scopes: {e}"))?;
 
-    let connections = match connections_res {
-        Ok(c) => c,
+            Ok(build_bootstrap_payload(
+                connections,
+                nodes,
+                scopes_map.remove("customModels").unwrap_or_default(),
+                scopes_map.remove("syncedModels").unwrap_or_default(),
+                scopes_map.remove("modelAliases").unwrap_or_default(),
+                scopes_map.remove("disabledModels").unwrap_or_default(),
+                scopes_map.remove("modelBlocks").unwrap_or_default(),
+                scopes_map.remove("modelTestResults").unwrap_or_default(),
+                scopes_map.remove("modelMetadata").unwrap_or_default(),
+            ))
+        })
+        .await
+    {
+        Ok(item) => item.to_json_response(),
         Err(err) => {
-            tracing::warn!(error = %err, "GET /api/models/bootstrap failed to load connections");
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
+            tracing::warn!(error = %err, "GET /api/models/bootstrap failed");
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
                 Json(json!({ "error": "Failed to load models catalog" })),
             )
-                .into_response();
+                .into_response()
         }
-    };
-
-    let mut scopes_map = match scopes_res {
-        Ok(m) => m,
-        Err(err) => {
-            tracing::warn!(error = %err, "GET /api/models/bootstrap failed to load kv scopes");
-            std::collections::HashMap::new()
-        }
-    };
-    let nodes = nodes_res.unwrap_or_else(|err| {
-        tracing::warn!(error = %err, "GET /api/models/bootstrap failed to load nodes");
-        Vec::new()
-    });
-
-    let payload = build_bootstrap_payload(
-        connections,
-        nodes,
-        scopes_map.remove("customModels").unwrap_or_default(),
-        scopes_map.remove("syncedModels").unwrap_or_default(),
-        scopes_map.remove("modelAliases").unwrap_or_default(),
-        scopes_map.remove("disabledModels").unwrap_or_default(),
-        scopes_map.remove("modelBlocks").unwrap_or_default(),
-        scopes_map.remove("modelTestResults").unwrap_or_default(),
-        scopes_map.remove("modelMetadata").unwrap_or_default(),
-    );
-    Json(payload).into_response()
+    }
 }
 
 /// POST /api/models/bootstrap
@@ -731,6 +1352,7 @@ async fn start_batch_job(state: AppState, targets: Vec<(String, String)>, trigge
             "finishedAt": chrono::Utc::now().to_rfc3339(),
         });
         let _ = st.db.kv_set("modelTestBatch", "lastReport", &report).await;
+        st.invalidate_domains(&["models"]).await;
         store_job_snapshot(&st, &jid, report.clone()).await;
         let _ = st.batch_events_tx.send((jid.clone(), "done".to_string(), report));
         *st.active_batch.write().await = None;

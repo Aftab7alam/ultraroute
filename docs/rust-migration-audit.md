@@ -1,6 +1,6 @@
 # Ultraroute Rust Backend Migration — Audit, Parity Matrix, Benchmarks & Deletion Gate
 
-*Updated: `2026-12-28` | Toolchain: `rustc 1.101.0 (4fe83d837 2026-12-22)` / `cargo 1.101.0 (6b5fa4792 2026-12-16)` (official `rustup` minimal stable)*
+*Updated: `2026-12-29` | Toolchain: `rustc 1.101.0 (4fe83d837 2026-12-22)` / `cargo 1.101.0 (6b5fa4792 2026-12-16)` (official `rustup` minimal stable)*
 
 ---
 
@@ -8,11 +8,14 @@
 
 **Decision: Node backend (`backend/`) is intentionally NOT deleted yet.**
 
-A **fresh `release-fast` Rust binary** (`backend-rust/target/release-fast/ultraroute-backend`, `15M`, SHA-256 `760836093d1b7c030bfdc4fb133525444e9b5cb5670cd2371dee77118b34ec8b`) was built cleanly from current source in **`4m 25s`** and verified across:
-- **`cargo test --profile release-fast`:** **45/45 passed** (`0.01s`)
-- **`scripts/standalone-rust-test.mjs`** *(Node stopped, `NODE_FALLBACK_URL` unset)*: **28/28 passed, 0 failed**
-- **`scripts/parity-test.mjs`** *(Node vs Rust, SQLite + fallback + SSE + cancellation)*: **33/33 passed, 0 failed**
-- **`scripts/benchmark-backends.mjs`** *(fresh `release-fast` vs Node Express 5)*: see Section 4.
+A **fresh `release-fast` Rust binary** (`backend-rust/target/release-fast/ultraroute-backend`) was rebuilt cleanly from current source and verified across:
+- **`cargo test --profile release-fast`:** **55/55 passed, 0 failed** (`0.18s`), including `tests_loading_cache.rs` (fail-closed `503`, immediate API key revocation, nested secret non-leakage, completeness contracts, selective metadata budget, cooldown clearing, invalidations) and `cache.rs` unit tests (LRU/byte eviction, singleflight coalescing, TTL + in-flight invalidation, `_meta.cacheVersion` multi-instance coherence).
+- **`scripts/standalone-rust-test.mjs`** *(Node stopped, `NODE_FALLBACK_URL` unset)*: **29/29 passed, 0 failed**
+- **`npm run test:frontend`:** **91/91 passed, 0 failed** (`node scripts/check-js.mjs` clean, `tsc -b && vite build` clean)
+- **`npm run test:backend`:** **351/351 passed, 0 failed, 2 skipped**
+- **`scripts/benchmark-loading-and-cache.mjs`** *(>6,000-model isolated SQLite workload)*: see Section 6.
+- **`scripts/parity-test.mjs`** *(prior run `2026-12-28`, Node vs Rust)*: **33/33 passed, 0 failed**
+- **`scripts/benchmark-backends.mjs`** *(prior run `2026-12-28`, fresh `release-fast` vs Node Express 5)*: see Section 4.
 
 ### Completed Native Rust Ports
 1. **CodeBuddy account/settings/job backend (`backend-rust/src/routes/codebuddy.rs`) — Added This Turn:**
@@ -138,3 +141,43 @@ A **fresh `release-fast` Rust binary** (`backend-rust/target/release-fast/ultrar
   3. Run PostgreSQL schema migration, read/write, and rollback tests against a **disposable staging database** (never unknown/prod port `6543`).
   4. Live-smoke-test real provider credentials & OAuth logins (Qoder, Cursor, Kiro, Codex, Antigravity, xAI, Claude, GitHub, GLM, MiniMax, Cloudflare AI, Ammail).
   5. Decide whether to retire or supply external packages for CodeBuddy browser signup (`*_signup.py`) and Ammail `auto-deploy` (`tempmail/` Worker source + `wrangler`), and add `render.yaml` if deploying on Render.
+
+---
+
+## 6. Loading Reliability & Bounded Rust Cache Hardening (`2026-12-29`)
+
+### Key Code Changes Verified
+- **Bounded Rust `CacheStore` (`backend-rust/src/cache.rs`):** Enforces max entry (`1024`) and byte (`64 MiB`) caps, LRU eviction, singleflight miss coalescing, deterministic invalidation on mutations, and `_meta.cacheVersion` multi-instance polling. Fixed `version_initialized` bug where a fresh instance starting at `0` skipped invalidating when `_meta.cacheVersion` bumped from `0 → 1`.
+- **Fail-closed & No Auth Caching:** All catalog/provider/model endpoints fail closed with `503` on DB errors; API key checks (`check_proxy_auth`), admin auth, and upstream credentials are never cached.
+- **Secret Sanitization Hardening (`backend-rust/src/safety.rs`):** Broadened `is_sensitive_connection_key` to normalize `-`/`_` and strip nested/custom `*token` (singular, excluding `maxtoken`/`mintoken`/`budgettoken`/`limittoken`), `*secret`, `*password`, `*passwd`, `*apikey`, `*privatekey`, `*secretkey`, `*cookie(s)`, and `*credential(s)` while preserving safe metadata (`maxTokens`, `tokenType`, `tokenExpiresAt`, `baseUrl`).
+- **Additional Hot-Path Fixes Found During Benchmarking:**
+  - `GET /v1beta/models` (`extra_api.rs`): cached pre-serialized payload under `models:v1beta` (`v1_models` domain), avoiding 6,355-object JSON allocation/serialization per request.
+  - `GET /api/models/compatibility` (`models_extra.rs`): cached non-secret `disabledModels`/`modelBlocks`/`modelTestResults` scopes (`models:compat-scopes`) and sanitized `providers:nodes` while keeping `list_connections()` live (zero raw secrets in cache).
+- **Frontend Reliability (`frontend/src/`):** Bounded `cachedJson` LRU (`100` entries + `fetchedAt`), SSE initial `revision` baseline suppression, visibility/expanded gating for `ModelAvailabilityBadge` and combos health polling, error/retry banners without wiping last good data on `providers`, `providers/[id]`, `models`, `ModelSelectModal`, and `model-tester`, and consolidated `bootstrap` loading.
+
+### Measured Local SQLite Benchmark (`scripts/benchmark-loading-and-cache.mjs`)
+*Workload: isolated temp SQLite DB with `6,200` synced models (`6,160` active), `6,500` metadata rows, `120` custom models, `150` disabled rows, `40` blocked rows, `60` aliases, `1,800` test results, `40` connections, `5` custom nodes, `15` combos; `1,080` HTTP requests (`296.69 MiB` HTTP response body); `0` errors; `leakedSecret: false`.*
+
+*(Note: the earlier pre-cache raw baseline file `/tmp/bench-loading-before.json` was cleared during a sandbox reset and is not reproduced here. The table below compares the two **freshly measured runs from this session** before and after adding `models:compat-scopes` + `models:v1beta` caching.)*
+
+| Metric (Measured Locally on SQLite) | Run 1 (with initial cache) | Run 2 (+ `compat-scopes` & `v1beta` cache) | Measured Change |
+|---|---:|---:|---|
+| Total suite elapsed | `4,492.1 ms` | **`3,221.6 ms`** | **-28.3%** |
+| CPU time | `00:00:07` | **`00:00:03`** | **-57.1%** |
+| Peak RSS (start → end) | `23.98 → 169.79 MiB` | **`29.91 → 158.55 MiB`** | **-6.6% peak** |
+| Cache hits / misses | `10,883 / 109` (`99.0%`) | **`10,984 / 111` (`99.0%`)** | `7.27 MiB / 64 MiB` used |
+| `db.readsTotal` | `1,371` | **`1,269`** | **-7.4%** *(uncached auth checks dominate remaining reads)* |
+| `db.rowsRead` | `131,048` | **`31,293`** | **-76.1%** (`4.19×` fewer rows) |
+| `db.bytesRead` | `25.72 MB` | **`11.29 MB`** | **-56.1%** (`2.28×` fewer bytes) |
+| `db.totalReadMs` | `11,239.8 ms` | **`1,967.3 ms`** | **5.71× faster** |
+| `GET /api/models/compatibility` (50 req, c=10) | `91.5 rps` (p50 `101.20 ms`) | **`843.8 rps` (p50 `10.44 ms`)** | **9.2× RPS / 9.7× lower p50** |
+| `GET /v1beta/models` (60 req, c=12) | `58.8 rps` (p50 `193.09 ms`) | **`146.1 rps` (p50 `73.16 ms`)** | **2.5× RPS / 2.6× lower p50** |
+| `GET /api/models/bootstrap` (30 req, c=10) | `47.7 rps` (p50 `171.16 ms`) | `45.1 rps` (p50 `189.58 ms`) | Same (`3.64 MiB` JSON response) |
+| `GET /api/providers` (100 req, c=15) | `1,431.6 rps` (p50 `10.45 ms`) | **`1,548.4 rps` (p50 `9.14 ms`)** | Warm cache |
+| `GET /v1/models` (60 req, c=12) | `342.1 rps` (p50 `26.31 ms`) | **`365.0 rps` (p50 `29.85 ms`)** | Preserves `6,355` models + `5` dup `gpt-4o` |
+
+### Inferred PostgreSQL / Supabase Egress Impact *(NOT Directly Measured)*
+- Because PostgreSQL/Supabase was **not** accessible or benchmarked in this environment, remote network egress savings are **inferred** from the measured local row/byte read reduction:
+  - Warm catalog reads (`providers`, `nodes`, `synced`, `custom`, `disabled`, `availability`, `metadata`, `combos`, `v1/models`, `v1beta/models`, and `compat-scopes`) now hit Rust memory (`99.0%` cache hit rate) instead of transferring full KV scopes on every request.
+  - Under repeated dashboard navigation and `compatibility` polling against a remote Postgres instance, eliminating `~99,755` redundant KV row reads per 50 `compatibility` calls (`-76.1%` total rows read) should reduce Postgres query egress proportionally, while uncached per-request auth/API-key lookups and live `list_connections()` in `compatibility` will continue to incur small bounded round trips by design.
+

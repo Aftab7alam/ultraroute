@@ -154,6 +154,9 @@ pub async fn delete_sync_models(
             }
         }
     }
+    if removed > 0 {
+        state.invalidate_domains(&["models", "v1_models"]).await;
+    }
     Json(json!({ "providerId": id, "storageAlias": storage_alias, "removed": removed })).into_response()
 }
 

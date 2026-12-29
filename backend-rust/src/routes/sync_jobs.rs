@@ -236,7 +236,7 @@ pub async fn start_sync_job(
         let is_cancelled = cancel.load(Ordering::Relaxed);
         if !is_cancelled && added > 0 {
             let _ = state_bg.db.kv_set("syncedModels", &alias_bg, &Value::Array(final_list)).await;
-            state_bg.emit_connection_event("models_synced", None, Some(&id_bg));
+            state_bg.notify_connection_change("models_synced", None, Some(&id_bg)).await;
         }
 
         let status_str = if is_cancelled {

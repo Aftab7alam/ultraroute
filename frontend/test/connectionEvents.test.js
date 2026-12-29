@@ -66,7 +66,7 @@ test("subscribers share one EventSource and all receive events", async () => {
   unsubB();
 });
 
-test("stale or duplicate revisions do not re-notify; a newer revision does", async () => {
+test("initial revision sets baseline silently; stale/dup are dropped; newer revision notifies", async () => {
   MockEventSource.instances = [];
   globalThis.EventSource = MockEventSource;
   globalThis.document = { visibilityState: "visible", addEventListener() {} };
@@ -76,12 +76,12 @@ test("stale or duplicate revisions do not re-notify; a newer revision does", asy
   const revisions = [];
   const unsub = subscribeConnectionEvents({ onRevision: (rev) => revisions.push(rev) });
   const es = MockEventSource.instances[0];
-  es.emit("revision", sseEvent({ revision: 5 }, "revision"));
+  es.emit("revision", sseEvent({ revision: 5 }, "revision")); // baseline — no spurious mount refetch
   es.emit("revision", sseEvent({ revision: 5 }, "revision")); // duplicate
   es.emit("revision", sseEvent({ revision: 3 }, "revision")); // stale
   es.emit("revision", sseEvent({ revision: 7 }, "revision")); // progress
 
-  assert.deepEqual(revisions, [5, 7]);
+  assert.deepEqual(revisions, [7]);
   unsub();
 });
 

@@ -89,7 +89,17 @@ pub async fn model_info(State(state): State<AppState>, Query(q): Query<ModelInfo
 }
 
 /// GET /v1/models/{kind} — OpenAI-compatible models list filtered by capability kind.
-pub async fn models_by_kind(State(state): State<AppState>, Path(kind): Path<String>) -> Response {
+pub async fn models_by_kind(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+    Path(kind): Path<String>,
+) -> Response {
+    match crate::routes::proxy::check_proxy_auth(&state, &headers).await {
+        Ok(true) => {}
+        Ok(false) => return crate::routes::proxy::proxy_auth_error_response(StatusCode::UNAUTHORIZED),
+        Err(st) => return crate::routes::proxy::proxy_auth_error_response(st),
+    }
+
     let valid_kinds = ["image", "video", "tts", "stt", "embedding", "image-to-text", "web"];
     if !valid_kinds.contains(&kind.as_str()) {
         return (
@@ -104,41 +114,35 @@ pub async fn models_by_kind(State(state): State<AppState>, Path(kind): Path<Stri
             .into_response();
     }
 
-    let synced = state.db.kv_get_all("syncedModels").await.unwrap_or_default();
-    let custom = state.db.kv_get_all("customModels").await.unwrap_or_default();
-    let created = chrono::Utc::now().timestamp();
-    let mut data = Vec::new();
-    let mut seen = std::collections::HashSet::new();
-
-    let mut consider = |id: String, owned_by: String| {
-        let inferred = infer_model_kind(&id);
-        let matches = match kind.as_str() {
-            "web" => inferred == "webSearch" || inferred == "webFetch",
-            "image-to-text" => inferred == "imageToText",
-            other => inferred == other,
-        };
-        if matches && seen.insert(id.clone()) {
-            data.push(json!({
-                "id": id,
-                "object": "model",
-                "created": created,
-                "owned_by": owned_by,
-                "kind": inferred,
-            }));
+    let catalog = match crate::routes::proxy::get_cached_v1_catalog(&state).await {
+        Ok(c) => c,
+        Err(err) => {
+            tracing::warn!(error = %err, kind = %kind, "GET /v1/models/{kind} failed");
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({ "error": { "message": "Models catalog temporarily unavailable", "type": "server_error" } })),
+            )
+                .into_response();
         }
     };
 
-    for (key, val) in custom {
-        let id = val.get("id").and_then(|v| v.as_str()).unwrap_or(&key).to_string();
-        consider(id, "custom".into());
-    }
-    for (prov, val) in synced {
-        if let Some(arr) = val.as_array() {
-            for m in arr {
-                if let Some(id) = m.get("id").and_then(|v| v.as_str()).or_else(|| m.as_str()) {
-                    let full = if id.contains('/') { id.to_string() } else { format!("{prov}/{id}") };
-                    consider(full, prov.clone());
-                }
+    let mut data = Vec::new();
+    if let Some(items) = catalog.value.get("data").and_then(|v| v.as_array()) {
+        for item in items {
+            let id = item.get("id").and_then(|v| v.as_str()).unwrap_or("");
+            let explicit_kind = item.get("kind").and_then(|v| v.as_str()).unwrap_or("");
+            let inferred = if !explicit_kind.is_empty() && explicit_kind != "llm" {
+                explicit_kind
+            } else {
+                infer_model_kind(id)
+            };
+            let matches = match kind.as_str() {
+                "web" => inferred == "webSearch" || inferred == "webFetch" || inferred == "search",
+                "image-to-text" => inferred == "imageToText",
+                other => inferred == other,
+            };
+            if matches {
+                data.push(item.clone());
             }
         }
     }
@@ -147,39 +151,50 @@ pub async fn models_by_kind(State(state): State<AppState>, Path(kind): Path<Stri
 }
 
 /// GET /v1beta/models — Gemini-compatible model list.
-pub async fn gemini_list_models(State(state): State<AppState>) -> Response {
-    let synced = state.db.kv_get_all("syncedModels").await.unwrap_or_default();
-    let custom = state.db.kv_get_all("customModels").await.unwrap_or_default();
-    let mut models = Vec::new();
-    let mut seen = std::collections::HashSet::new();
-
-    let mut push = |full: String| {
-        if !full.is_empty() && seen.insert(full.clone()) {
-            models.push(json!({
-                "name": format!("models/{full}"),
-                "displayName": full,
-                "description": format!("Ultraroute model: {full}"),
-                "supportedGenerationMethods": ["generateContent", "streamGenerateContent"],
-            }));
-        }
-    };
-
-    for (key, val) in custom {
-        let id = val.get("id").and_then(|v| v.as_str()).unwrap_or(&key).to_string();
-        push(id);
+pub async fn gemini_list_models(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+) -> Response {
+    match crate::routes::proxy::check_proxy_auth(&state, &headers).await {
+        Ok(true) => {}
+        Ok(false) => return crate::routes::proxy::proxy_auth_error_response(StatusCode::UNAUTHORIZED),
+        Err(st) => return crate::routes::proxy::proxy_auth_error_response(st),
     }
-    for (prov, val) in synced {
-        if let Some(arr) = val.as_array() {
-            for m in arr {
-                if let Some(id) = m.get("id").and_then(|v| v.as_str()).or_else(|| m.as_str()) {
-                    let full = if id.contains('/') { id.to_string() } else { format!("{prov}/{id}") };
-                    push(full);
+
+    let st = state.clone();
+    let ttl = state.cache.config.catalog_ttl;
+    match state
+        .cache
+        .get_or_load(&state.db, "models:v1beta", "v1_models", ttl, || async move {
+            let catalog = crate::routes::proxy::get_cached_v1_catalog(&st).await?;
+            let mut models = Vec::new();
+            if let Some(items) = catalog.value.get("data").and_then(|v| v.as_array()) {
+                for item in items {
+                    let full = item.get("id").and_then(|v| v.as_str()).unwrap_or("");
+                    if !full.is_empty() {
+                        models.push(json!({
+                            "name": format!("models/{full}"),
+                            "displayName": full,
+                            "description": format!("Ultraroute model: {full}"),
+                            "supportedGenerationMethods": ["generateContent", "streamGenerateContent"],
+                        }));
+                    }
                 }
             }
+            Ok(json!({ "models": models }))
+        })
+        .await
+    {
+        Ok(item) => item.to_json_response(),
+        Err(err) => {
+            tracing::warn!(error = %err, "GET /v1beta/models failed");
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({ "error": { "message": "Models catalog temporarily unavailable", "type": "server_error" } })),
+            )
+                .into_response()
         }
     }
-
-    Json(json!({ "models": models })).into_response()
 }
 
 /// POST /v1beta/models/{*path} — Gemini `generateContent` / `streamGenerateContent` adapter.
@@ -521,6 +536,7 @@ pub async fn probe_capabilities(State(state): State<AppState>, Json(body): Json<
         results.insert(full_id, Value::Object(caps));
     }
 
+    state.invalidate_domains(&["models", "metadata"]).await;
     Json(json!({ "results": results })).into_response()
 }
 

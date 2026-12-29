@@ -13,6 +13,7 @@
 const listeners = new Map(); // handle -> { onEvent, onRevision, onError }
 let source = null;
 let lastRevision = 0;
+let hasBaselineRevision = false;
 let currentHandle = 0;
 let connecting = false;
 let wantConnected = false;
@@ -22,8 +23,14 @@ let reconnectTimer = null;
 const MAX_SILENT_RETRIES = 3;
 let consecutiveFailures = 0;
 
-function shouldNotifyRevision(rev) {
-  const isNew = typeof rev === "number" && rev > lastRevision;
+function shouldNotifyRevision(rev, { allowBaseline = false } = {}) {
+  if (typeof rev !== "number") return false;
+  if (!hasBaselineRevision) {
+    hasBaselineRevision = true;
+    lastRevision = rev;
+    return allowBaseline;
+  }
+  const isNew = rev > lastRevision;
   if (isNew) lastRevision = rev;
   return isNew;
 }
@@ -45,19 +52,19 @@ function open() {
     let event = null;
     try { event = JSON.parse(e.data); } catch { return; }
     if (event && typeof event.revision === "number") {
-      if (!shouldNotifyRevision(event.revision)) return; // duplicate/old
+      if (!shouldNotifyRevision(event.revision, { allowBaseline: true })) return; // duplicate/old
     }
     for (const { onEvent } of listeners.values()) {
       try { onEvent?.(event); } catch (err) { console.log("[connectionEvents] listener error:", err); }
     }
   };
 
-  // Server sends a periodic `revision` event; if it's ahead of us we missed
-  // something (reconnect to a different worker) — let subscribers refetch.
+  // Server sends an initial + periodic `revision` event; record the first as
+  // baseline (avoiding a spurious mount refetch) and notify only when it moves ahead.
   es.addEventListener("revision", (e) => {
     let payload = {};
     try { payload = JSON.parse(e.data); } catch { /* ignore */ }
-    if (!shouldNotifyRevision(payload.revision)) return;
+    if (!shouldNotifyRevision(payload.revision, { allowBaseline: false })) return;
     for (const { onRevision } of listeners.values()) {
       try { onRevision?.(payload.revision); } catch (err) { console.log("[connectionEvents] listener error:", err); }
     }

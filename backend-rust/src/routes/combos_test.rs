@@ -504,6 +504,7 @@ pub async fn run_combo_test(
     });
 
     let _ = state.db.kv_set("comboTestResults", &id, &result).await;
+    state.invalidate_domains(&["combos"]).await;
     Json(result).into_response()
 }
 

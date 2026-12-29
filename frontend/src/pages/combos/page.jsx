@@ -984,7 +984,11 @@ function ComboFormModal({ isOpen, combo, onClose, onSave, activeProviders, kindF
   useEffect(() => {
     if (!isOpen) return undefined;
     let active = true;
+    let inflight = false;
     const fetchHealth = async () => {
+      if (inflight) return;
+      if (typeof document !== "undefined" && document.visibilityState !== "visible") return;
+      inflight = true;
       try {
         const response = await fetch("/api/combos/health", { cache: "no-store" });
         if (!response.ok) throw new Error(`Failed to fetch combo health: ${response.status}`);
@@ -992,13 +996,20 @@ function ComboFormModal({ isOpen, combo, onClose, onSave, activeProviders, kindF
         if (active) setTargetHealth(data.targets || {});
       } catch (error) {
         console.error("Error fetching combo health:", error);
+      } finally {
+        inflight = false;
       }
     };
     fetchHealth();
     const timer = setInterval(fetchHealth, 5000);
+    const onVisibility = () => {
+      if (document.visibilityState === "visible") fetchHealth();
+    };
+    document.addEventListener("visibilitychange", onVisibility);
     return () => {
       active = false;
       clearInterval(timer);
+      document.removeEventListener("visibilitychange", onVisibility);
     };
   }, [isOpen]);
 

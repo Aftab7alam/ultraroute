@@ -40,10 +40,14 @@ export default function ModelAvailabilityBadge() {
   }, []);
 
   useEffect(() => {
+    if (!expanded) return undefined;
     fetchStatus();
-    const interval = setInterval(fetchStatus, 30000);
+    const interval = setInterval(() => {
+      if (typeof document !== "undefined" && document.visibilityState !== "visible") return;
+      fetchStatus();
+    }, 30000);
     return () => clearInterval(interval);
-  }, [fetchStatus]);
+  }, [expanded, fetchStatus]);
 
   // Close popover on outside click
   useEffect(() => {

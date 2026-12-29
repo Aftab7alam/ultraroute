@@ -357,7 +357,7 @@ pub async fn kiro_social_exchange(
     if state.db.upsert_connection(&conn).await.is_err() {
         return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": "Failed to save Kiro connection" }))).into_response();
     }
-    state.emit_connection_event("created", conn["id"].as_str(), Some("kiro"));
+    state.notify_connection_change("created", conn["id"].as_str(), Some("kiro")).await;
     // Never echo secrets back
     Json(json!({
         "success": true,

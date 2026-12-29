@@ -572,7 +572,7 @@ pub async fn oauth_post_action(
             )
                 .into_response();
         }
-        state.emit_connection_event("created", conn["id"].as_str(), Some(&provider));
+        state.notify_connection_change("created", conn["id"].as_str(), Some(&provider)).await;
         // Never echo tokens back in API response
         return Json(json!({
             "success": true,
@@ -664,7 +664,7 @@ pub async fn oauth_post_action(
         if let Ok(mut map) = state.oauth_sessions.lock() {
             map.remove(nonce);
         }
-        state.emit_connection_event("created", conn["id"].as_str(), Some("qoder"));
+        state.notify_connection_change("created", conn["id"].as_str(), Some("qoder")).await;
         return Json(json!({
             "success": true,
             "connection": {
@@ -751,7 +751,7 @@ pub async fn oauth_post_action(
         if let Ok(mut map) = state.oauth_sessions.lock() {
             map.remove(device_code);
         }
-        state.emit_connection_event("created", conn["id"].as_str(), Some("kiro"));
+        state.notify_connection_change("created", conn["id"].as_str(), Some("kiro")).await;
         return Json(json!({
             "success": true,
             "connection": {
@@ -858,7 +858,7 @@ pub async fn gitlab_pat(State(state): State<AppState>, Json(body): Json<Value>) 
         )
             .into_response();
     }
-    state.emit_connection_event("created", conn["id"].as_str(), Some("gitlab"));
+    state.notify_connection_change("created", conn["id"].as_str(), Some("gitlab")).await;
     Json(json!({
         "success": true,
         "connection": {
@@ -945,7 +945,7 @@ pub async fn iflow_cookie(State(state): State<AppState>, Json(body): Json<Value>
         )
             .into_response();
     }
-    state.emit_connection_event("created", conn["id"].as_str(), Some("iflow"));
+    state.notify_connection_change("created", conn["id"].as_str(), Some("iflow")).await;
     Json(json!({
         "success": true,
         "connection": {

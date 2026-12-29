@@ -1,4 +1,5 @@
 use crate::auth::{derive_machine_id, LoginLimiter};
+use crate::cache::{CacheConfig, CacheStore};
 use crate::config::AppConfig;
 use crate::db::{Db, DbDiagnostics};
 use crate::registry::ProviderRegistry;
@@ -13,6 +14,7 @@ use tokio::sync::{broadcast, RwLock};
 pub struct AppState {
     pub config: Arc<AppConfig>,
     pub db: Db,
+    pub cache: Arc<CacheStore>,
     pub registry: Arc<ProviderRegistry>,
     pub http_client: reqwest::Client,
     pub stream_client: reqwest::Client,
@@ -55,6 +57,7 @@ impl AppState {
         Ok(Self {
             config: Arc::new(config),
             db,
+            cache: Arc::new(CacheStore::new(CacheConfig::from_env())),
             registry: Arc::new(ProviderRegistry::load_embedded()),
             http_client,
             stream_client,
@@ -74,6 +77,22 @@ impl AppState {
             combo_test_cancels: Arc::new(Mutex::new(HashMap::new())),
             oauth_sessions: Arc::new(Mutex::new(HashMap::new())),
         })
+    }
+
+    pub async fn invalidate_domains(&self, domains: &[&str]) {
+        self.cache.notify_mutation(&self.db, domains).await;
+    }
+
+    pub async fn notify_connection_change(
+        &self,
+        event_type: &str,
+        connection_id: Option<&str>,
+        provider: Option<&str>,
+    ) {
+        self.cache
+            .notify_mutation(&self.db, &["providers", "models", "v1_models", "combos", "availability"])
+            .await;
+        self.emit_connection_event(event_type, connection_id, provider);
     }
 
     pub fn next_rr_index(&self, key: &str, len: usize) -> usize {

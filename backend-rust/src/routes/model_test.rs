@@ -898,6 +898,7 @@ async fn save_result(
         "testedAt": chrono::Utc::now().to_rfc3339(),
     });
     let _ = state.db.kv_set("modelTestResults", &key, &record).await;
+    state.invalidate_domains(&["models"]).await;
 }
 
 #[cfg(test)]
