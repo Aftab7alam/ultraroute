@@ -21,6 +21,25 @@ struct ResolvedTarget {
     auth_header: String,
     provider_specific_data: Option<Value>,
     project_id: Option<String>,
+    connection_name: Option<String>,
+}
+
+pub(crate) fn internal_probe_timeout(
+    headers: &HeaderMap,
+    state: &AppState,
+    default_secs: u64,
+) -> std::time::Duration {
+    if let (Some(cli), Some(ms_hdr)) = (
+        headers.get("x-9r-cli-token").and_then(|v| v.to_str().ok()),
+        headers.get("x-9r-probe-timeout-ms").and_then(|v| v.to_str().ok()),
+    ) {
+        if crate::auth::constant_time_eq_str(cli, &state.cli_token) {
+            if let Ok(ms) = ms_hdr.trim().parse::<u64>() {
+                return std::time::Duration::from_millis(ms.clamp(5_000, 120_000));
+            }
+        }
+    }
+    std::time::Duration::from_secs(default_secs)
 }
 
 pub(crate) async fn check_proxy_auth(state: &AppState, headers: &HeaderMap) -> Result<bool, StatusCode> {
@@ -101,20 +120,51 @@ async fn resolve_targets(
     suffix: &str,
 ) -> Result<(Vec<ResolvedTarget>, Option<String>), (StatusCode, String)> {
     let mut visited = HashSet::new();
-    let (combos_res, connections_res, nodes_res, aliases_res) = tokio::join!(
-        state.db.list_combos(),
-        state.db.list_connections(),
-        state.db.list_provider_nodes(),
-        state.db.kv_get_all("modelAliases"),
-    );
-    let combos = combos_res
+    let db = state.db.clone();
+    let ttl = state.cache.config.catalog_ttl;
+    let routing_item = state
+        .cache
+        .get_or_load(&state.db, "proxy:routing_inputs", "v1_models", ttl, || async move {
+            let (combos_res, connections_res, nodes_res, aliases_res) = tokio::join!(
+                db.list_combos(),
+                db.list_connections(),
+                db.list_provider_nodes(),
+                db.kv_get_all("modelAliases"),
+            );
+            let combos = combos_res.map_err(|e| format!("combos: {e}"))?;
+            let connections = connections_res.map_err(|e| format!("connections: {e}"))?;
+            let nodes = nodes_res.map_err(|e| format!("nodes: {e}"))?;
+            let aliases_map: serde_json::Map<String, Value> = aliases_res
+                .map_err(|e| format!("aliases: {e}"))?
+                .into_iter()
+                .filter(|(_, v)| v.is_string())
+                .collect();
+            Ok(json!({
+                "combos": combos,
+                "connections": connections,
+                "nodes": nodes,
+                "aliases": aliases_map,
+            }))
+        })
+        .await
         .map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "Database unavailable".to_string()))?;
-    let connections = connections_res
-        .map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "Database unavailable".to_string()))?;
-    let nodes = nodes_res
-        .map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "Database unavailable".to_string()))?;
-    let aliases_rows = aliases_res
-        .map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "Database unavailable".to_string()))?;
+
+    let empty_arr = Vec::new();
+    let combos = routing_item
+        .value
+        .get("combos")
+        .and_then(|v| v.as_array())
+        .unwrap_or(&empty_arr);
+    let connections = routing_item
+        .value
+        .get("connections")
+        .and_then(|v| v.as_array())
+        .unwrap_or(&empty_arr);
+    let nodes = routing_item
+        .value
+        .get("nodes")
+        .and_then(|v| v.as_array())
+        .unwrap_or(&empty_arr);
 
     let mut targets = Vec::new();
     let mut matched_combo_name = None;
@@ -167,20 +217,54 @@ async fn resolve_targets(
     }
 
     let mut refs = Vec::new();
-    expand_combo(state, raw_model, &combos, &mut visited, &mut refs, &mut matched_combo_name);
+    expand_combo(state, raw_model, combos, &mut visited, &mut refs, &mut matched_combo_name);
 
     // Resolve aliases loaded alongside routing tables
-    let aliases: std::collections::HashMap<String, String> = aliases_rows
-        .into_iter()
-        .filter_map(|(k, v)| v.as_str().map(|s| (k, s.to_string())))
-        .collect();
+    let aliases: std::collections::HashMap<String, String> = routing_item
+        .value
+        .get("aliases")
+        .and_then(|v| v.as_object())
+        .map(|m| {
+            m.iter()
+                .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
+                .collect()
+        })
+        .unwrap_or_default();
 
     for r in refs {
         let resolved_ref = aliases.get(&r).cloned().unwrap_or(r);
         let Some((alias, model_id)) = resolved_ref.split_once('/') else {
             continue;
         };
-        let provider_id = state.registry.normalize_id(alias);
+        let mut provider_id = state.registry.normalize_id(alias);
+        if provider_id == alias && !is_custom_node_provider(&provider_id) {
+            if let Some(node_id) = nodes.iter().find_map(|n| {
+                let pfx = n.get("prefix").and_then(|v| v.as_str()).unwrap_or("").trim();
+                let id = n.get("id").and_then(|v| v.as_str()).unwrap_or("").trim();
+                if !pfx.is_empty() && !id.is_empty() && pfx.eq_ignore_ascii_case(alias) {
+                    Some(id.to_string())
+                } else {
+                    None
+                }
+            }).or_else(|| {
+                connections.iter().find_map(|c| {
+                    let pfx = c
+                        .get("providerSpecificData")
+                        .and_then(|p| p.get("prefix"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .trim();
+                    let p = c.get("provider").and_then(|v| v.as_str()).unwrap_or("").trim();
+                    if !pfx.is_empty() && !p.is_empty() && pfx.eq_ignore_ascii_case(alias) {
+                        Some(p.to_string())
+                    } else {
+                        None
+                    }
+                })
+            }) {
+                provider_id = node_id;
+            }
+        }
         let is_custom = is_custom_node_provider(&provider_id);
 
         let mut matching_conns: Vec<&Value> = connections
@@ -226,6 +310,7 @@ async fn resolve_targets(
                             auth_header,
                             provider_specific_data: None,
                             project_id: None,
+                            connection_name: None,
                         });
                     }
                 }
@@ -256,6 +341,12 @@ async fn resolve_targets(
                 .get("id")
                 .and_then(|v| v.as_str())
                 .map(|s| s.to_string());
+            let conn_name = conn
+                .get("name")
+                .or_else(|| conn.get("email"))
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string());
             let psd = conn.get("providerSpecificData").cloned();
             let project_id = conn
                 .get("projectId")
@@ -270,6 +361,7 @@ async fn resolve_targets(
                 auth_header: auth_header.clone(),
                 provider_specific_data: psd,
                 project_id,
+                connection_name: conn_name,
             });
         }
     }
@@ -786,12 +878,6 @@ pub async fn chat_completions(
             continue;
         }
 
-        let client = if is_stream {
-            &state.stream_client
-        } else {
-            &state.http_client
-        };
-
         let mut req = if let Some(raw_bytes) = prepared.raw_body.take() {
             let ct = prepared
                 .headers
@@ -799,10 +885,13 @@ pub async fn chat_completions(
                 .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
                 .map(|(_, v)| v.as_str())
                 .unwrap_or("application/octet-stream");
-            client.post(&prepared.url).header("content-type", ct).body(raw_bytes)
+            state.stream_client.post(&prepared.url).header("content-type", ct).body(raw_bytes)
         } else {
-            client.post(&prepared.url).json(&prepared.body)
+            state.stream_client.post(&prepared.url).json(&prepared.body)
         };
+        if !is_stream {
+            req = req.timeout(internal_probe_timeout(&headers, &state, 120));
+        }
         for (k, v) in &prepared.headers {
             if !k.eq_ignore_ascii_case("content-type") {
                 req = req.header(k.as_str(), v.as_str());
@@ -811,8 +900,16 @@ pub async fn chat_completions(
         let upstream_resp = match req.send().await {
             Ok(r) => r,
             Err(err) => {
-                last_status = StatusCode::BAD_GATEWAY;
-                last_err = redact_secrets(&err.to_string());
+                last_status = if err.is_timeout() {
+                    StatusCode::GATEWAY_TIMEOUT
+                } else {
+                    StatusCode::BAD_GATEWAY
+                };
+                last_err = if err.is_timeout() {
+                    format!("Upstream request timed out: {}", redact_secrets(&err.to_string()))
+                } else {
+                    redact_secrets(&err.to_string())
+                };
                 state.push_console_log(
                     "warn",
                     &format!("Upstream error for {}/{}: {}", target.provider_id, target.model_id, last_err),
@@ -1063,6 +1160,14 @@ pub async fn chat_completions(
                 resp.headers_mut().insert("x-9r-connection-id", v);
             }
         }
+        if let Some(cname) = target.connection_name.as_deref() {
+            if let Ok(v) = HeaderValue::from_str(cname) {
+                resp.headers_mut().insert("x-9r-connection-name", v);
+            }
+        }
+        if let Ok(v) = HeaderValue::from_str(&target.model_id) {
+            resp.headers_mut().insert("x-9r-upstream-model", v);
+        }
         return resp;
     }
 
@@ -1080,6 +1185,7 @@ async fn proxy_simple(
     body: Value,
     suffix: &str,
     endpoint_label: &str,
+    default_timeout_secs: u64,
 ) -> Response {
     match check_proxy_auth(&state, &headers).await {
         Ok(true) => {}
@@ -1113,6 +1219,7 @@ async fn proxy_simple(
         }
     };
 
+    let req_timeout = internal_probe_timeout(&headers, &state, default_timeout_secs);
     let mut last_status = StatusCode::BAD_GATEWAY;
     let mut last_err = "Upstream request failed".to_string();
 
@@ -1121,7 +1228,14 @@ async fn proxy_simple(
         if let Some(m) = upstream_body.as_object_mut() {
             m.insert("model".into(), Value::String(target.model_id.clone()));
         }
-        let req = apply_auth(state.http_client.post(&target.base_url).json(&upstream_body), &target);
+        let req = apply_auth(
+            state
+                .stream_client
+                .post(&target.base_url)
+                .timeout(req_timeout)
+                .json(&upstream_body),
+            &target,
+        );
         match req.send().await {
             Ok(resp) => {
                 let status_u16 = resp.status().as_u16();
@@ -1163,10 +1277,24 @@ async fn proxy_simple(
                         out.headers_mut().insert("x-9r-connection-id", v);
                     }
                 }
+                if let Some(cname) = target.connection_name.as_deref() {
+                    if let Ok(v) = HeaderValue::from_str(cname) {
+                        out.headers_mut().insert("x-9r-connection-name", v);
+                    }
+                }
+                if let Ok(v) = HeaderValue::from_str(&target.model_id) {
+                    out.headers_mut().insert("x-9r-upstream-model", v);
+                }
                 return out;
             }
             Err(err) => {
-                last_err = redact_secrets(&err.to_string());
+                if err.is_timeout() {
+                    last_status = StatusCode::GATEWAY_TIMEOUT;
+                    last_err = format!("Upstream request timed out: {}", redact_secrets(&err.to_string()));
+                } else {
+                    last_status = StatusCode::BAD_GATEWAY;
+                    last_err = redact_secrets(&err.to_string());
+                }
             }
         }
     }
@@ -1179,19 +1307,19 @@ async fn proxy_simple(
 }
 
 pub async fn embeddings(State(state): State<AppState>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
-    proxy_simple(state, headers, body, "/embeddings", "/v1/embeddings").await
+    proxy_simple(state, headers, body, "/embeddings", "/v1/embeddings", 60).await
 }
 
 pub async fn image_generations(State(state): State<AppState>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
-    proxy_simple(state, headers, body, "/images/generations", "/v1/images/generations").await
+    proxy_simple(state, headers, body, "/images/generations", "/v1/images/generations", 60).await
 }
 
 pub async fn audio_speech(State(state): State<AppState>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
-    proxy_simple(state, headers, body, "/audio/speech", "/v1/audio/speech").await
+    proxy_simple(state, headers, body, "/audio/speech", "/v1/audio/speech", 60).await
 }
 
 pub async fn video_generations(State(state): State<AppState>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
-    proxy_simple(state, headers, body, "/video/generations", "/v1/video/generations").await
+    proxy_simple(state, headers, body, "/video/generations", "/v1/video/generations", 120).await
 }
 
 pub async fn audio_transcriptions(
@@ -1242,6 +1370,7 @@ pub async fn audio_transcriptions(
     };
 
     let target = &targets[0];
+    let req_timeout = internal_probe_timeout(&headers, &state, 60);
     let mut form = reqwest::multipart::Form::new();
     for (name, filename, ct, data) in parts {
         if name == "model" {
@@ -1264,7 +1393,17 @@ pub async fn audio_transcriptions(
         form = form.part(name, part);
     }
 
-    match apply_auth(state.http_client.post(&target.base_url).multipart(form), target).send().await {
+    match apply_auth(
+        state
+            .stream_client
+            .post(&target.base_url)
+            .timeout(req_timeout)
+            .multipart(form),
+        target,
+    )
+    .send()
+    .await
+    {
         Ok(resp) => {
             let status = StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
             let ct = resp
@@ -1284,12 +1423,26 @@ pub async fn audio_transcriptions(
                     out.headers_mut().insert("x-9r-connection-id", v);
                 }
             }
+            if let Some(cname) = target.connection_name.as_deref() {
+                if let Ok(v) = HeaderValue::from_str(cname) {
+                    out.headers_mut().insert("x-9r-connection-name", v);
+                }
+            }
+            if let Ok(v) = HeaderValue::from_str(&target.model_id) {
+                out.headers_mut().insert("x-9r-upstream-model", v);
+            }
             out
         }
-        Err(err) => (
-            StatusCode::BAD_GATEWAY,
-            Json(json!({ "error": { "message": redact_secrets(&err.to_string()) } })),
-        )
-            .into_response(),
+        Err(err) => {
+            let (st, msg) = if err.is_timeout() {
+                (
+                    StatusCode::GATEWAY_TIMEOUT,
+                    format!("Upstream request timed out: {}", redact_secrets(&err.to_string())),
+                )
+            } else {
+                (StatusCode::BAD_GATEWAY, redact_secrets(&err.to_string()))
+            };
+            (st, Json(json!({ "error": { "message": msg } }))).into_response()
+        }
     }
 }

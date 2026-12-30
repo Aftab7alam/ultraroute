@@ -482,11 +482,16 @@ export default function ModelBatchTest({
           </div>
           <div className="mt-2 flex flex-wrap gap-2">
             {onShowWorking && <Button onClick={onShowWorking} variant="ghost">Show Working ({lastReport.workingCount})</Button>}
-            {onDisableFailed && (
-              <Button onClick={() => onDisableFailed(lastReport)} disabled={!lastReport.failedCount} variant="ghost">
-                Disable Failed ({lastReport.failedCount})
-              </Button>
-            )}
+            {onDisableFailed && (() => {
+              const confirmedFailedCount = Array.isArray(lastReport.failedModels)
+                ? lastReport.failedModels.length
+                : (lastReport.failedCount || 0);
+              return (
+                <Button onClick={() => onDisableFailed(lastReport)} disabled={!confirmedFailedCount} variant="ghost">
+                  Disable Failed ({confirmedFailedCount})
+                </Button>
+              );
+            })()}
             {retryableTimeoutModels.length > 0 && (
               <Button
                 onClick={() => startBatch(retryableTimeoutModels)}

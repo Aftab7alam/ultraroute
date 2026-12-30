@@ -320,6 +320,7 @@ fn search_provider_default_url(provider: &str) -> Option<&'static str> {
 /// POST /v1/search — native Rust web search across all 10 dedicated providers.
 pub async fn web_search(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Response {
     let provider_raw = body
@@ -401,10 +402,8 @@ pub async fn web_search(
 
     let tok = token.as_deref().unwrap_or("");
     let start = Instant::now();
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(12))
-        .build()
-        .unwrap_or_else(|_| state.http_client.clone());
+    let req_timeout = crate::routes::proxy::internal_probe_timeout(&headers, &state, 20);
+    let client = &state.stream_client;
 
     let req = match provider_id.as_str() {
         "serper" => {
@@ -476,7 +475,7 @@ pub async fn web_search(
         _ => unreachable!(),
     };
 
-    match req.send().await {
+    match req.timeout(req_timeout).send().await {
         Ok(resp) => {
             let st = resp.status().as_u16();
             if !(200..300).contains(&st) {
@@ -504,11 +503,26 @@ pub async fn web_search(
             }))
             .into_response()
         }
-        Err(e) => (
-            StatusCode::BAD_GATEWAY,
-            Json(json!({ "error": { "message": format!("{provider_id} error: {}", redact_secrets(&e.to_string())), "code": 502 } })),
-        )
-            .into_response(),
+        Err(e) => {
+            let (st, code_num, msg) = if e.is_timeout() {
+                (
+                    StatusCode::GATEWAY_TIMEOUT,
+                    504,
+                    format!("{provider_id} request timed out: {}", redact_secrets(&e.to_string())),
+                )
+            } else {
+                (
+                    StatusCode::BAD_GATEWAY,
+                    502,
+                    format!("{provider_id} error: {}", redact_secrets(&e.to_string())),
+                )
+            };
+            (
+                st,
+                Json(json!({ "error": { "message": msg, "code": code_num } })),
+            )
+                .into_response()
+        }
     }
 }
 
@@ -1033,25 +1047,26 @@ pub async fn test_provider_models(
             .into_response();
     }
     models.truncate(25);
-    let base = format!("http://127.0.0.1:{}", state.config.port);
     let mut results = Vec::new();
     for (mid, kind) in models {
-        let res = state
-            .http_client
-            .post(format!("{base}/api/models/test"))
-            .header("x-9r-cli-token", &state.cli_token)
-            .json(&json!({ "model": format!("{alias}/{mid}"), "kind": kind }))
-            .send()
-            .await;
-        match res {
-            Ok(r) => {
-                let body: Value = r.json().await.unwrap_or_else(|_| json!({ "ok": false, "error": "Invalid response" }));
-                results.push(json!({ "modelId": mid, "name": mid, "result": body }));
-            }
-            Err(e) => {
-                results.push(json!({ "modelId": mid, "name": mid, "ok": false, "error": redact_secrets(&e.to_string()) }));
-            }
-        }
+        let outcome = crate::routes::model_test::execute_probe(
+            &state,
+            crate::routes::model_test::ProbeRequest {
+                model: format!("{alias}/{mid}"),
+                kind,
+                connection_id: Some(id.clone()),
+                timeout_ms: None,
+                attempt: 0,
+                include_preview: false,
+                save_to_db: true,
+            },
+        )
+        .await;
+        results.push(json!({
+            "modelId": mid,
+            "name": mid,
+            "result": outcome.to_api_json(),
+        }));
     }
     Json(json!({ "provider": provider_id, "connectionId": id, "results": results })).into_response()
 }

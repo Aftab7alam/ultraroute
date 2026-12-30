@@ -25,11 +25,7 @@ pub struct AppState {
     pub conn_events_tx: broadcast::Sender<Value>,
     pub conn_events_rev: Arc<AtomicUsize>,
     pub usage_events_tx: broadcast::Sender<Value>,
-    pub active_batch: Arc<RwLock<Option<Value>>>,
-    pub batch_cancel: Arc<RwLock<Option<Arc<AtomicBool>>>>,
-    pub batch_paused: Arc<RwLock<Option<Arc<AtomicBool>>>>,
-    pub batch_jobs: Arc<RwLock<HashMap<String, Value>>>,
-    pub batch_events_tx: broadcast::Sender<(String, String, Value)>,
+    pub batch_manager: Arc<crate::routes::batch_test::BatchManager>,
     pub console_logs: Arc<Mutex<VecDeque<Value>>>,
     pub combo_test_cancels: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
     pub oauth_sessions: Arc<Mutex<HashMap<String, Value>>>,
@@ -52,7 +48,6 @@ impl AppState {
         let cli_token = derive_machine_id("9r-cli-auth");
         let (conn_events_tx, _) = broadcast::channel(256);
         let (usage_events_tx, _) = broadcast::channel(256);
-        let (batch_events_tx, _) = broadcast::channel(256);
 
         Ok(Self {
             config: Arc::new(config),
@@ -68,11 +63,7 @@ impl AppState {
             conn_events_tx,
             conn_events_rev: Arc::new(AtomicUsize::new(1)),
             usage_events_tx,
-            active_batch: Arc::new(RwLock::new(None)),
-            batch_cancel: Arc::new(RwLock::new(None)),
-            batch_paused: Arc::new(RwLock::new(None)),
-            batch_jobs: Arc::new(RwLock::new(HashMap::new())),
-            batch_events_tx,
+            batch_manager: Arc::new(crate::routes::batch_test::BatchManager::default()),
             console_logs: Arc::new(Mutex::new(VecDeque::with_capacity(200))),
             combo_test_cancels: Arc::new(Mutex::new(HashMap::new())),
             oauth_sessions: Arc::new(Mutex::new(HashMap::new())),

@@ -29,6 +29,18 @@ pub struct ProviderMeta {
     pub auth_header: Option<String>,
 }
 
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StaticModelMeta {
+    pub id: String,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default, rename = "type")]
+    pub kind_type: Option<String>,
+    #[serde(default)]
+    pub is_free: bool,
+}
+
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProviderRegistry {
@@ -36,12 +48,18 @@ pub struct ProviderRegistry {
     #[allow(dead_code)]
     pub id_to_alias: HashMap<String, String>,
     pub providers: HashMap<String, ProviderMeta>,
+    #[serde(skip)]
+    pub provider_models: HashMap<String, Vec<StaticModelMeta>>,
 }
 
 impl ProviderRegistry {
     pub fn load_embedded() -> Self {
         const RAW: &str = include_str!("../config/providers.json");
-        serde_json::from_str(RAW).expect("embedded providers.json must be valid")
+        const MODELS_RAW: &str = include_str!("../config/provider_models.json");
+        let mut reg: Self = serde_json::from_str(RAW).expect("embedded providers.json must be valid");
+        reg.provider_models = serde_json::from_str(MODELS_RAW)
+            .expect("embedded provider_models.json must be valid");
+        reg
     }
 
     pub fn normalize_id(&self, raw: &str) -> String {
@@ -73,6 +91,14 @@ impl ProviderRegistry {
             .get(id)
             .cloned()
             .unwrap_or_else(|| id.to_string())
+    }
+
+    pub fn static_models_for(&self, provider_id: &str, alias: &str) -> &[StaticModelMeta] {
+        self.provider_models
+            .get(alias)
+            .or_else(|| self.provider_models.get(provider_id))
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
     }
 }
 

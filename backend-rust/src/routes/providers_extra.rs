@@ -519,23 +519,17 @@ pub async fn connection_models(State(state): State<AppState>, Path(id): Path<Str
     }
 }
 
-/// POST /api/providers/{id}/test — tests a saved connection and persists its status.
-pub async fn test_connection(State(state): State<AppState>, Path(id): Path<String>) -> Response {
-    let mut conn = match state.db.get_connection_by_id(&id).await {
+pub(crate) async fn test_connection_inner(state: &AppState, id: &str) -> (StatusCode, Value) {
+    let mut conn = match state.db.get_connection_by_id(id).await {
         Ok(Some(c)) => c,
         Ok(None) => {
-            return (
-                StatusCode::NOT_FOUND,
-                Json(json!({ "error": "Connection not found" })),
-            )
-                .into_response();
+            return (StatusCode::NOT_FOUND, json!({ "error": "Connection not found" }));
         }
         Err(_) => {
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({ "error": "Database error" })),
-            )
-                .into_response();
+                json!({ "error": "Database error" }),
+            );
         }
     };
 
@@ -561,11 +555,13 @@ pub async fn test_connection(State(state): State<AppState>, Path(id): Path<Strin
     };
 
     let Some(base) = base_opt else {
-        return Json(json!({ "ok": false, "valid": false, "error": "No endpoint configured for provider" }))
-            .into_response();
+        return (
+            StatusCode::OK,
+            json!({ "ok": false, "valid": false, "error": "No endpoint configured for provider" }),
+        );
     };
     if let Err(msg) = validate_external_url(&base, state.config.allow_private_upstreams) {
-        return (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": msg }))).into_response();
+        return (StatusCode::BAD_REQUEST, json!({ "ok": false, "error": msg }));
     }
 
     let url = normalize_models_url(&base);
@@ -588,12 +584,27 @@ pub async fn test_connection(State(state): State<AppState>, Path(id): Path<Strin
 
     conn["testStatus"] = Value::String(if ok { "active" } else { "error" }.into());
     conn["lastError"] = err_msg.clone().map(Value::String).unwrap_or(Value::Null);
-    conn["lastErrorAt"] = if ok { Value::Null } else { Value::String(chrono::Utc::now().to_rfc3339()) };
+    conn["lastErrorAt"] = if ok {
+        Value::Null
+    } else {
+        Value::String(chrono::Utc::now().to_rfc3339())
+    };
     conn["updatedAt"] = Value::String(chrono::Utc::now().to_rfc3339());
     let _ = state.db.upsert_connection(&conn).await;
-    state.notify_connection_change("tested", Some(&id), Some(&provider)).await;
+    state
+        .notify_connection_change("tested", Some(id), Some(&provider))
+        .await;
 
-    Json(json!({ "ok": ok, "valid": ok, "error": err_msg, "connectionId": id })).into_response()
+    (
+        StatusCode::OK,
+        json!({ "ok": ok, "valid": ok, "error": err_msg, "connectionId": id }),
+    )
+}
+
+/// POST /api/providers/{id}/test — tests a saved connection and persists its status.
+pub async fn test_connection(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    let (status, payload) = test_connection_inner(&state, &id).await;
+    (status, Json(payload)).into_response()
 }
 
 /// GET /api/providers/suggested-models

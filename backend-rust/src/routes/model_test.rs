@@ -1,13 +1,19 @@
 use crate::safety::redact_secrets;
 use crate::state::AppState;
+use axum::body::{to_bytes, Body};
 use axum::extract::State;
-use axum::http::StatusCode;
+use axum::http::{Request, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde_json::{json, Value};
 use std::time::{Duration, Instant};
+use tower::ServiceExt;
 
-fn normalize_kind(kind: Option<&str>) -> String {
+pub const MIN_PROBE_TIMEOUT_MS: u64 = 5_000;
+pub const MAX_PROBE_TIMEOUT_MS: u64 = 120_000;
+pub const DEFAULT_PROBE_TIMEOUT_MS: u64 = 15_000;
+
+pub fn normalize_kind(kind: Option<&str>) -> String {
     match kind.unwrap_or("llm").trim().to_lowercase().as_str() {
         "" | "chat" | "llm" => "llm".to_string(),
         "embeddings" | "embedding" => "embedding".to_string(),
@@ -19,6 +25,51 @@ fn normalize_kind(kind: Option<&str>) -> String {
         "imagetotext" | "vision" => "imagetotext".to_string(),
         other => other.to_string(),
     }
+}
+
+pub fn get_kind_timeout_ms(kind: &str) -> u64 {
+    match normalize_kind(Some(kind)).as_str() {
+        "llm" | "imagetotext" | "image" | "embedding" => 15_000,
+        "search" => 20_000,
+        "tts" | "stt" => 30_000,
+        "video" => 120_000,
+        _ => DEFAULT_PROBE_TIMEOUT_MS,
+    }
+}
+
+pub fn resolve_probe_timeout_ms(kind: &str, timeout_override_ms: Option<u64>) -> u64 {
+    if let Some(ms) = timeout_override_ms {
+        if ms > 0 {
+            return ms.clamp(MIN_PROBE_TIMEOUT_MS, MAX_PROBE_TIMEOUT_MS);
+        }
+    }
+    get_kind_timeout_ms(kind)
+}
+
+pub fn is_retriable_code(code: &str) -> bool {
+    matches!(
+        code,
+        "timeout" | "network" | "provider" | "upstream_error" | "unknown"
+    )
+}
+
+/// Errors that indicate transport, account, quota, or probe-shape issues rather
+/// than proof that a model itself is broken/deprecated.
+pub fn is_inconclusive_code(code: &str) -> bool {
+    matches!(
+        code,
+        "auth"
+            | "billing"
+            | "rate_limited"
+            | "network"
+            | "timeout"
+            | "not_configured"
+            | "not_applicable"
+            | "probe_mismatch"
+            | "upstream_error"
+            | "unknown"
+            | "cancelled"
+    )
 }
 
 fn looks_like_html(raw_text: &str, content_type: &str) -> bool {
@@ -514,158 +565,296 @@ pub fn validate_probe_response(
     }
 }
 
+enum DispatchError {
+    Timeout(String),
+    Transport(String),
+}
+
+impl DispatchError {
+    fn is_timeout(&self) -> bool {
+        matches!(self, Self::Timeout(_))
+    }
+
+    fn message(&self) -> &str {
+        match self {
+            Self::Timeout(s) | Self::Transport(s) => s.as_str(),
+        }
+    }
+}
+
+fn build_stt_multipart_body(model: &str) -> (String, Vec<u8>) {
+    let boundary = "----9rSttProbeBoundary7e9a3c";
+    let wav = build_tone_wav_bytes();
+    let mut body = Vec::with_capacity(wav.len() + 1024);
+
+    body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+    body.extend_from_slice(
+        b"Content-Disposition: form-data; name=\"file\"; filename=\"test.wav\"\r\nContent-Type: audio/wav\r\n\r\n",
+    );
+    body.extend_from_slice(&wav);
+    body.extend_from_slice(b"\r\n");
+
+    for (name, val) in [
+        ("model", model),
+        ("language", "en"),
+        ("response_format", "json"),
+    ] {
+        body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+        body.extend_from_slice(
+            format!("Content-Disposition: form-data; name=\"{name}\"\r\n\r\n{val}\r\n").as_bytes(),
+        );
+    }
+    body.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+    (format!("multipart/form-data; boundary={boundary}"), body)
+}
+
+struct ProbeAttribution {
+    connection_id: Option<String>,
+    connection_name: Option<String>,
+    upstream_model: Option<String>,
+}
+
 async fn send_probe_once(
     state: &AppState,
     kind: &str,
     model: &str,
     connection_id: Option<&str>,
     variant: usize,
-) -> Result<(u16, String, Option<String>, bytes::Bytes), reqwest::Error> {
-    let base_port = state.config.port;
-    let client = &state.http_client;
-    if kind == "stt" {
-        let url = format!("http://127.0.0.1:{base_port}/v1/audio/transcriptions");
-        let wav = build_tone_wav_bytes();
-        let file_part = reqwest::multipart::Part::bytes(wav)
-            .file_name("test.wav")
-            .mime_str("audio/wav")
-            .unwrap_or_else(|_| reqwest::multipart::Part::bytes(build_tone_wav_bytes()).file_name("test.wav"));
-        let form = reqwest::multipart::Form::new()
-            .part("file", file_part)
-            .text("model", model.to_string())
-            .text("language", "en".to_string())
-            .text("response_format", "json".to_string());
-        let mut req = client
-            .post(&url)
-            .header("x-9r-cli-token", &state.cli_token)
-            .header("x-9r-internal-probe", "1")
-            .timeout(Duration::from_secs(30))
-            .multipart(form);
-        if let Some(cid) = connection_id {
-            req = req.header("x-9r-preferred-connection", cid);
-        }
-        let resp = req.send().await?;
-        let status = resp.status().as_u16();
-        let ct = resp.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
-        let conn_hdr = resp.headers().get("x-9r-connection-id").and_then(|v| v.to_str().ok()).map(|s| s.to_string());
-        let bytes = resp.bytes().await?;
-        return Ok((status, ct, conn_hdr, bytes));
-    }
-
-    let (path, payload, timeout_secs): (&str, Value, u64) = match kind {
-        "llm" | "imagetotext" => {
-            let payload = if variant > 0 {
-                json!({
-                    "model": model,
-                    "max_completion_tokens": 32,
-                    "stream": false,
-                    "messages": [{ "role": "user", "content": "Reply with exactly: ok" }]
-                })
-            } else {
-                json!({
-                    "model": model,
-                    "max_tokens": 32,
-                    "temperature": 0,
-                    "stream": false,
-                    "messages": [{ "role": "user", "content": "Reply with exactly: ok" }]
-                })
-            };
-            ("/v1/chat/completions", payload, 20)
-        }
-        "embedding" => (
-            "/v1/embeddings",
-            json!({ "model": model, "input": "test" }),
-            20,
-        ),
-        "image" => {
-            let mut body = json!({
-                "model": model,
-                "prompt": "a solid red square",
-                "n": 1,
-                "response_format": "url"
-            });
-            if variant == 0 {
-                body["size"] = Value::String(initial_image_size(model).to_string());
-            } else if variant == 1 {
-                body["size"] = Value::String("512x512".to_string());
+    attempt: usize,
+    effective_timeout_ms: u64,
+) -> Result<(u16, String, ProbeAttribution, bytes::Bytes), DispatchError> {
+    let (path, content_type, body_bytes): (&str, String, Vec<u8>) = if kind == "stt" {
+        let (ct, raw) = build_stt_multipart_body(model);
+        ("/v1/audio/transcriptions", ct, raw)
+    } else {
+        let (p, payload): (&str, Value) = match kind {
+            "llm" | "imagetotext" => {
+                let prompt = if attempt > 0 { "ok" } else { "Reply with exactly: ok" };
+                let max_tok = if attempt > 0 { 256 } else { 32 };
+                let payload = if variant > 0 {
+                    json!({
+                        "model": model,
+                        "max_completion_tokens": max_tok,
+                        "stream": false,
+                        "messages": [{ "role": "user", "content": prompt }]
+                    })
+                } else {
+                    json!({
+                        "model": model,
+                        "max_tokens": max_tok,
+                        "temperature": 0,
+                        "stream": false,
+                        "messages": [{ "role": "user", "content": prompt }]
+                    })
+                };
+                ("/v1/chat/completions", payload)
             }
-            ("/v1/images/generations", body, 20)
-        }
-        "tts" => (
-            "/v1/audio/speech",
-            json!({
-                "model": model,
-                "input": "Hello, this is a test.",
-                "voice": pick_tts_voice(model),
-                "response_format": "mp3"
-            }),
-            30,
-        ),
-        "video" => (
-            "/v1/video/generations",
-            json!({ "model": model, "prompt": "a red dot", "size": "512x512" }),
-            60,
-        ),
-        "search" => {
-            let alias = model.split_once('/').map(|(a, _)| a).unwrap_or(model);
-            (
-                "/v1/search",
-                json!({ "model": alias, "query": "test", "max_results": 3 }),
-                20,
-            )
-        }
-        _ => unreachable!(),
+            "embedding" => ("/v1/embeddings", json!({ "model": model, "input": "test" })),
+            "image" => {
+                let mut body = json!({
+                    "model": model,
+                    "prompt": "a solid red square",
+                    "n": 1,
+                    "response_format": "url"
+                });
+                if variant == 0 {
+                    body["size"] = Value::String(initial_image_size(model).to_string());
+                } else if variant == 1 {
+                    body["size"] = Value::String("512x512".to_string());
+                }
+                ("/v1/images/generations", body)
+            }
+            "tts" => (
+                "/v1/audio/speech",
+                json!({
+                    "model": model,
+                    "input": "Hello, this is a test.",
+                    "voice": pick_tts_voice(model),
+                    "response_format": "mp3"
+                }),
+            ),
+            "video" => (
+                "/v1/video/generations",
+                json!({ "model": model, "prompt": "a red dot", "size": "512x512" }),
+            ),
+            "search" => {
+                let alias = model.split_once('/').map(|(a, _)| a).unwrap_or(model);
+                (
+                    "/v1/search",
+                    json!({ "model": alias, "query": "test", "max_results": 3 }),
+                )
+            }
+            _ => unreachable!(),
+        };
+        (
+            p,
+            "application/json".to_string(),
+            serde_json::to_vec(&payload).unwrap_or_default(),
+        )
     };
 
-    let url = format!("http://127.0.0.1:{base_port}{path}");
-    let mut req = client
-        .post(&url)
+    let mut builder = Request::builder()
+        .method("POST")
+        .uri(path)
+        .header("content-type", content_type)
         .header("x-9r-cli-token", &state.cli_token)
         .header("x-9r-internal-probe", "1")
-        .timeout(Duration::from_secs(timeout_secs))
-        .json(&payload);
+        .header("x-9r-probe-timeout-ms", effective_timeout_ms.to_string());
     if let Some(cid) = connection_id {
-        req = req.header("x-9r-preferred-connection", cid);
+        builder = builder.header("x-9r-preferred-connection", cid);
     }
-    let resp = req.send().await?;
+    let req = builder
+        .body(Body::from(body_bytes))
+        .map_err(|e| DispatchError::Transport(redact_secrets(&e.to_string())))?;
+
+    let v1_router = crate::routes::build_v1_router().with_state(state.clone());
+    let deadline = Duration::from_millis(effective_timeout_ms.saturating_add(500));
+    let resp = match tokio::time::timeout(deadline, v1_router.oneshot(req)).await {
+        Ok(Ok(r)) => r,
+        Ok(Err(infallible)) => match infallible {},
+        Err(_) => {
+            return Err(DispatchError::Timeout(format!(
+                "Probe timed out after {}ms",
+                effective_timeout_ms
+            )));
+        }
+    };
+
     let status = resp.status().as_u16();
-    let ct = resp.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
-    let conn_hdr = resp.headers().get("x-9r-connection-id").and_then(|v| v.to_str().ok()).map(|s| s.to_string());
-    let bytes = resp.bytes().await?;
-    Ok((status, ct, conn_hdr, bytes))
+    let ct = resp
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    let attr = ProbeAttribution {
+        connection_id: resp
+            .headers()
+            .get("x-9r-connection-id")
+            .and_then(|v| v.to_str().ok())
+            .map(String::from),
+        connection_name: resp
+            .headers()
+            .get("x-9r-connection-name")
+            .and_then(|v| v.to_str().ok())
+            .map(String::from),
+        upstream_model: resp
+            .headers()
+            .get("x-9r-upstream-model")
+            .and_then(|v| v.to_str().ok())
+            .map(String::from),
+    };
+    let bytes = to_bytes(resp.into_body(), 16 * 1024 * 1024)
+        .await
+        .map_err(|e| DispatchError::Transport(redact_secrets(&e.to_string())))?;
+    Ok((status, ct, attr, bytes))
 }
 
-/// POST /api/models/test — trustworthy endpoint-specific model probe.
-/// IMPORTANT: Never disables or deletes models on failure.
-pub async fn test_model(State(state): State<AppState>, Json(body): Json<Value>) -> Response {
-    let model = body.get("model").and_then(|v| v.as_str()).unwrap_or("").trim();
-    if model.is_empty() {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "error": "Model required" })),
-        )
-            .into_response();
+#[derive(Clone, Debug)]
+pub struct ProbeRequest {
+    pub model: String,
+    pub kind: String,
+    pub connection_id: Option<String>,
+    pub timeout_ms: Option<u64>,
+    pub attempt: usize,
+    pub include_preview: bool,
+    pub save_to_db: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct ProbeOutcome {
+    pub ok: bool,
+    pub status_label: String,
+    pub latency_ms: u64,
+    pub status_code: Option<u16>,
+    pub error_code: Option<String>,
+    pub error: Option<String>,
+    pub inconclusive: bool,
+    pub verdict_note: Option<String>,
+    pub connection_id: Option<String>,
+    pub connection_name: Option<String>,
+    pub upstream_model: Option<String>,
+    pub attempt: usize,
+    pub preview: Option<Value>,
+}
+
+impl ProbeOutcome {
+    pub fn to_api_json(&self) -> Value {
+        let mut out = json!({
+            "ok": self.ok,
+            "statusLabel": self.status_label,
+            "latencyMs": self.latency_ms,
+            "error": self.error,
+            "errorCode": self.error_code,
+            "inconclusive": self.inconclusive,
+            "status": self.status_code,
+            "attempt": self.attempt,
+            "verdictNote": self.verdict_note,
+            "connectionId": self.connection_id,
+            "connectionName": self.connection_name,
+            "upstreamModel": self.upstream_model,
+        });
+        if let Some(ref preview) = self.preview {
+            out["preview"] = preview.clone();
+        }
+        out
     }
+}
 
-    let kind = normalize_kind(body.get("kind").and_then(|v| v.as_str()));
-    let connection_id = body.get("connectionId").and_then(|v| v.as_str());
-    let include_preview = body.get("includePreview").and_then(|v| v.as_bool()).unwrap_or(false);
+pub fn build_test_result_kv_for_kind(
+    model: &str,
+    kind: &str,
+    outcome: &ProbeOutcome,
+) -> (String, Value) {
+    let key = format!("{model}::{kind}");
+    let provider_alias = model.split_once('/').map(|(a, _)| a);
+    let record = json!({
+        "kind": kind,
+        "status": outcome.status_label,
+        "latencyMs": outcome.latency_ms,
+        "statusCode": outcome.status_code,
+        "errorCode": outcome.error_code,
+        "errorMessage": outcome.error,
+        "inconclusive": outcome.inconclusive,
+        "verdictNote": outcome.verdict_note,
+        "providerAlias": provider_alias,
+        "connectionId": outcome.connection_id,
+        "connectionName": outcome.connection_name,
+        "upstreamModel": outcome.upstream_model,
+        "attemptCount": outcome.attempt.max(1),
+        "testedAt": chrono::Utc::now().to_rfc3339(),
+    });
+    (key, record)
+}
 
+pub async fn execute_probe(state: &AppState, req: ProbeRequest) -> ProbeOutcome {
+    let kind = normalize_kind(Some(&req.kind));
+    let model = req.model.trim();
     if !matches!(
         kind.as_str(),
         "llm" | "imagetotext" | "embedding" | "image" | "tts" | "stt" | "video" | "search"
     ) {
-        return Json(json!({
-            "ok": false,
-            "latencyMs": 0,
-            "error": format!("probe unsupported for {kind}: no probe registered for this kind"),
-            "errorCode": "not_applicable",
-            "status": null,
-            "attempt": 0
-        }))
-        .into_response();
+        return ProbeOutcome {
+            ok: false,
+            status_label: "not_applicable".to_string(),
+            latency_ms: 0,
+            status_code: None,
+            error_code: Some("not_applicable".to_string()),
+            error: Some(format!(
+                "probe unsupported for {}: no probe registered for this kind",
+                req.kind
+            )),
+            inconclusive: true,
+            verdict_note: None,
+            connection_id: None,
+            connection_name: None,
+            upstream_model: None,
+            attempt: req.attempt,
+            preview: None,
+        };
     }
 
+    let timeout_ms = resolve_probe_timeout_ms(&kind, req.timeout_ms);
     let start = Instant::now();
     let max_variants: usize = match kind.as_str() {
         "llm" | "imagetotext" => 2,
@@ -674,15 +863,25 @@ pub async fn test_model(State(state): State<AppState>, Json(body): Json<Value>) 
     };
 
     let mut variant = 0usize;
-    let mut final_tuple: Option<(u16, String, Option<String>, bytes::Bytes)> = None;
+    let mut final_tuple: Option<(u16, String, ProbeAttribution, bytes::Bytes)> = None;
 
     while variant < max_variants {
         if kind == "image" && variant == 1 && initial_image_size(model) == "512x512" {
             variant += 1;
             continue;
         }
-        match send_probe_once(&state, &kind, model, connection_id, variant).await {
-            Ok((status, ct, conn_hdr, raw_bytes)) => {
+        match send_probe_once(
+            state,
+            &kind,
+            model,
+            req.connection_id.as_deref(),
+            variant,
+            req.attempt,
+            timeout_ms,
+        )
+        .await
+        {
+            Ok((status, ct, attr, raw_bytes)) => {
                 let raw_text = String::from_utf8_lossy(&raw_bytes);
                 let parsed: Value = serde_json::from_slice(&raw_bytes).unwrap_or(Value::Null);
                 let detail = parsed
@@ -703,41 +902,46 @@ pub async fn test_model(State(state): State<AppState>, Json(body): Json<Value>) 
                     variant += 1;
                     continue;
                 }
-                final_tuple = Some((status, ct, conn_hdr, raw_bytes));
+                final_tuple = Some((status, ct, attr, raw_bytes));
                 break;
             }
             Err(err) => {
                 let latency_ms = start.elapsed().as_millis() as u64;
                 let code = if err.is_timeout() { "timeout" } else { "network" };
-                let msg = redact_secrets(&err.to_string());
-                save_result(
-                    &state,
-                    model,
-                    &kind,
-                    if code == "timeout" { "timeout" } else { "failed" },
+                let msg = redact_secrets(err.message());
+                let outcome = ProbeOutcome {
+                    ok: false,
+                    status_label: if code == "timeout" { "timeout" } else { "failed" }.to_string(),
                     latency_ms,
-                    None,
-                    Some(code),
-                    Some(&msg),
-                    None,
-                    None,
-                    variant + 1,
-                )
-                .await;
-                return Json(json!({
-                    "ok": false,
-                    "latencyMs": latency_ms,
-                    "error": msg,
-                    "errorCode": code,
-                    "status": null,
-                    "attempt": variant
-                }))
-                .into_response();
+                    status_code: None,
+                    error_code: Some(code.to_string()),
+                    error: Some(msg),
+                    inconclusive: true,
+                    verdict_note: Some(
+                        if code == "timeout" {
+                            "Provider timed out — this is not proof the model is broken."
+                        } else {
+                            "Network or DNS error contacting the provider."
+                        }
+                        .to_string(),
+                    ),
+                    connection_id: req.connection_id.clone(),
+                    connection_name: None,
+                    upstream_model: None,
+                    attempt: req.attempt.saturating_add(variant + 1),
+                    preview: None,
+                };
+                if req.save_to_db {
+                    let (k, rec) = build_test_result_kv_for_kind(model, &kind, &outcome);
+                    let _ = state.db.kv_set("modelTestResults", &k, &rec).await;
+                    state.invalidate_domains(&["models"]).await;
+                }
+                return outcome;
             }
         }
     }
 
-    let (status, ct, conn_id_hdr, raw_bytes) = final_tuple.unwrap();
+    let (status, ct, attr, raw_bytes) = final_tuple.unwrap();
     let latency_ms = start.elapsed().as_millis() as u64;
     let raw_len = raw_bytes.len();
     let raw_text = String::from_utf8_lossy(&raw_bytes);
@@ -763,59 +967,32 @@ pub async fn test_model(State(state): State<AppState>, Json(body): Json<Value>) 
             "deprecated" => "deprecated",
             _ => "failed",
         };
-        save_result(
-            &state,
-            model,
-            &kind,
-            status_label,
+        let outcome = ProbeOutcome {
+            ok: false,
+            status_label: status_label.to_string(),
             latency_ms,
-            Some(status),
-            Some(code),
-            Some(&err_msg),
-            Some(note),
-            conn_id_hdr.as_deref(),
-            variant + 1,
-        )
-        .await;
-        return Json(json!({
-            "ok": false,
-            "latencyMs": latency_ms,
-            "error": err_msg,
-            "errorCode": code,
-            "status": status,
-            "attempt": variant,
-            "verdictNote": note,
-            "connectionId": conn_id_hdr,
-        }))
-        .into_response();
+            status_code: Some(status),
+            error_code: Some(code.to_string()),
+            error: Some(err_msg),
+            inconclusive: is_inconclusive_code(code),
+            verdict_note: Some(note.to_string()),
+            connection_id: attr.connection_id,
+            connection_name: attr.connection_name,
+            upstream_model: attr.upstream_model,
+            attempt: req.attempt.saturating_add(variant + 1),
+            preview: None,
+        };
+        if req.save_to_db {
+            let (k, rec) = build_test_result_kv_for_kind(model, &kind, &outcome);
+            let _ = state.db.kv_set("modelTestResults", &k, &rec).await;
+            state.invalidate_domains(&["models"]).await;
+        }
+        return outcome;
     }
 
     match validate_probe_response(&kind, &parsed, &raw_text, raw_len, &ct) {
         Ok(note) => {
-            save_result(
-                &state,
-                model,
-                &kind,
-                "passed",
-                latency_ms,
-                Some(status),
-                None,
-                None,
-                Some(&note),
-                conn_id_hdr.as_deref(),
-                variant + 1,
-            )
-            .await;
-            let mut out = json!({
-                "ok": true,
-                "latencyMs": latency_ms,
-                "error": null,
-                "status": status,
-                "attempt": variant,
-                "verdictNote": note,
-                "connectionId": conn_id_hdr,
-            });
-            if include_preview {
+            let preview = if req.include_preview {
                 if kind == "llm" || kind == "imagetotext" {
                     let text = parsed
                         .get("choices")
@@ -824,7 +1001,7 @@ pub async fn test_model(State(state): State<AppState>, Json(body): Json<Value>) 
                         .and_then(|x| x.get("message"))
                         .map(|m| text_of(m.get("content")))
                         .unwrap_or_default();
-                    out["preview"] = json!({ "kind": kind, "text": text.chars().take(500).collect::<String>() });
+                    Some(json!({ "kind": kind, "text": text.chars().take(500).collect::<String>() }))
                 } else if kind == "embedding" {
                     let dims = parsed
                         .get("data")
@@ -834,71 +1011,179 @@ pub async fn test_model(State(state): State<AppState>, Json(body): Json<Value>) 
                         .and_then(|e| e.as_array())
                         .map(|v| v.len())
                         .unwrap_or(0);
-                    out["preview"] = json!({ "kind": "embedding", "dimensions": dims });
+                    Some(json!({ "kind": "embedding", "dimensions": dims }))
+                } else {
+                    None
                 }
+            } else {
+                None
+            };
+            let outcome = ProbeOutcome {
+                ok: true,
+                status_label: "passed".to_string(),
+                latency_ms,
+                status_code: Some(status),
+                error_code: None,
+                error: None,
+                inconclusive: false,
+                verdict_note: Some(note),
+                connection_id: attr.connection_id,
+                connection_name: attr.connection_name,
+                upstream_model: attr.upstream_model,
+                attempt: req.attempt.saturating_add(variant + 1),
+                preview,
+            };
+            if req.save_to_db {
+                let (k, rec) = build_test_result_kv_for_kind(model, &kind, &outcome);
+                let _ = state.db.kv_set("modelTestResults", &k, &rec).await;
+                state.invalidate_domains(&["models"]).await;
             }
-            Json(out).into_response()
+            outcome
         }
         Err((code, msg)) => {
-            save_result(
-                &state,
-                model,
-                &kind,
-                "failed",
+            // If 200 OK payload actually embedded an upstream rate limit / auth / billing error,
+            // classify it honestly rather than marking the model itself defective.
+            let refined_code = if let Some(err_val) = parsed.get("error").filter(|v| !v.is_null()) {
+                let detail = err_val
+                    .get("message")
+                    .and_then(|v| v.as_str())
+                    .or_else(|| err_val.as_str())
+                    .unwrap_or(&msg);
+                let (c, _) = classify_http_status(None, detail);
+                if matches!(c, "auth" | "billing" | "rate_limited" | "timeout" | "network" | "not_configured" | "not_applicable") {
+                    c
+                } else {
+                    code
+                }
+            } else {
+                code
+            };
+            let status_label = match refined_code {
+                "timeout" => "timeout",
+                "not_configured" | "billing" => "not_configured",
+                "not_applicable" | "probe_mismatch" => "not_applicable",
+                _ => "failed",
+            };
+            let outcome = ProbeOutcome {
+                ok: false,
+                status_label: status_label.to_string(),
                 latency_ms,
-                Some(status),
-                Some(code),
-                Some(&msg),
-                Some(&msg),
-                conn_id_hdr.as_deref(),
-                variant + 1,
-            )
-            .await;
-            Json(json!({
-                "ok": false,
-                "latencyMs": latency_ms,
-                "error": msg,
-                "errorCode": code,
-                "status": status,
-                "attempt": variant,
-                "connectionId": conn_id_hdr,
-            }))
-            .into_response()
+                status_code: Some(status),
+                error_code: Some(refined_code.to_string()),
+                error: Some(msg.clone()),
+                inconclusive: is_inconclusive_code(refined_code),
+                verdict_note: Some(msg),
+                connection_id: attr.connection_id,
+                connection_name: attr.connection_name,
+                upstream_model: attr.upstream_model,
+                attempt: req.attempt.saturating_add(variant + 1),
+                preview: None,
+            };
+            if req.save_to_db {
+                let (k, rec) = build_test_result_kv_for_kind(model, &kind, &outcome);
+                let _ = state.db.kv_set("modelTestResults", &k, &rec).await;
+                state.invalidate_domains(&["models"]).await;
+            }
+            outcome
         }
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn save_result(
+/// Retry-once helper used by the concurrent batch runner. Retries transient
+/// failures (`timeout`, `network`, `provider`, `upstream_error`, `unknown`), giving
+/// timed-out chat probes extra headroom (25s) when no explicit override was set.
+/// Never retries `auth`, `billing`, `rate_limited`, `not_configured`, `not_applicable`,
+/// `probe_mismatch`, `deprecated`, `not_found`, or `invalid_response`.
+pub async fn execute_probe_with_retry(
     state: &AppState,
     model: &str,
     kind: &str,
-    status: &str,
-    latency_ms: u64,
-    status_code: Option<u16>,
-    error_code: Option<&str>,
-    error_message: Option<&str>,
-    verdict_note: Option<&str>,
+    explicit_timeout_ms: Option<u64>,
     connection_id: Option<&str>,
-    attempt_count: usize,
-) {
-    let key = format!("{model}::{kind}");
-    let provider_alias = model.split_once('/').map(|(a, _)| a);
-    let record = json!({
-        "kind": kind,
-        "status": status,
-        "latencyMs": latency_ms,
-        "statusCode": status_code,
-        "errorCode": error_code,
-        "errorMessage": error_message,
-        "verdictNote": verdict_note,
-        "providerAlias": provider_alias,
-        "connectionId": connection_id,
-        "attemptCount": attempt_count,
-        "testedAt": chrono::Utc::now().to_rfc3339(),
-    });
-    let _ = state.db.kv_set("modelTestResults", &key, &record).await;
-    state.invalidate_domains(&["models"]).await;
+) -> ProbeOutcome {
+    let norm_kind = normalize_kind(Some(kind));
+    let mut prev_code: Option<String> = None;
+
+    for attempt in 0..2usize {
+        let timeout_ms = if attempt == 1
+            && prev_code.as_deref() == Some("timeout")
+            && explicit_timeout_ms.is_none()
+            && (norm_kind == "llm" || norm_kind == "imagetotext")
+        {
+            Some(25_000)
+        } else {
+            explicit_timeout_ms
+        };
+
+        let mut outcome = execute_probe(
+            state,
+            ProbeRequest {
+                model: model.to_string(),
+                kind: norm_kind.clone(),
+                connection_id: connection_id.map(str::to_string),
+                timeout_ms,
+                attempt,
+                include_preview: false,
+                save_to_db: false,
+            },
+        )
+        .await;
+        outcome.attempt = attempt + 1;
+
+        if outcome.ok {
+            return outcome;
+        }
+        let code = outcome.error_code.clone().unwrap_or_else(|| "unknown".into());
+        if attempt == 0 && is_retriable_code(&code) {
+            prev_code = Some(code);
+            continue;
+        }
+        return outcome;
+    }
+
+    unreachable!()
+}
+
+/// POST /api/models/test — trustworthy endpoint-specific model probe.
+/// IMPORTANT: Never disables or deletes models on failure.
+pub async fn test_model(State(state): State<AppState>, Json(body): Json<Value>) -> Response {
+    let model = body.get("model").and_then(|v| v.as_str()).unwrap_or("").trim();
+    if model.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "Model required" })),
+        )
+            .into_response();
+    }
+
+    let kind = normalize_kind(body.get("kind").and_then(|v| v.as_str()));
+    let connection_id = body
+        .get("connectionId")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    let timeout_ms = body.get("timeoutMs").and_then(|v| v.as_u64()).filter(|&n| n > 0);
+    let include_preview = body
+        .get("includePreview")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+
+    let outcome = execute_probe(
+        &state,
+        ProbeRequest {
+            model: model.to_string(),
+            kind,
+            connection_id,
+            timeout_ms,
+            attempt: 0,
+            include_preview,
+            save_to_db: true,
+        },
+    )
+    .await;
+
+    Json(outcome.to_api_json()).into_response()
 }
 
 #[cfg(test)]

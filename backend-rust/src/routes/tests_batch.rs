@@ -1,0 +1,824 @@
+use crate::config::AppConfig;
+use crate::db::Db;
+use crate::routes::batch_test::{
+    collect_auto_test_models, compute_next_run_at, is_valid_timezone, AutoTestSettings,
+};
+use crate::routes::build_router;
+use crate::routes::model_test::{get_kind_timeout_ms, resolve_probe_timeout_ms};
+use crate::state::AppState;
+use axum::body::Bytes;
+use axum::extract::State as AxumState;
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::routing::post;
+use axum::{Json, Router};
+use chrono::{TimeZone, Utc};
+use reqwest::Client;
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::net::TcpListener;
+
+static BATCH_TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Clone, Default)]
+struct MockUpstreamState {
+    in_flight: Arc<AtomicUsize>,
+    max_in_flight: Arc<AtomicUsize>,
+    calls_by_model: Arc<Mutex<HashMap<String, usize>>>,
+    delay_ms_by_prefix: Arc<Mutex<Vec<(String, u64)>>>,
+}
+
+impl MockUpstreamState {
+    fn set_delay(&self, prefix: &str, ms: u64) {
+        self.delay_ms_by_prefix
+            .lock()
+            .unwrap()
+            .push((prefix.to_string(), ms));
+    }
+
+    fn delay_for(&self, model: &str) -> u64 {
+        let map = self.delay_ms_by_prefix.lock().unwrap();
+        for (p, ms) in map.iter() {
+            if model.contains(p) {
+                return *ms;
+            }
+        }
+        0
+    }
+
+    fn record_call(&self, model: &str) {
+        let mut m = self.calls_by_model.lock().unwrap();
+        *m.entry(model.to_string()).or_insert(0) += 1;
+    }
+
+    fn calls_for(&self, model: &str) -> usize {
+        self.calls_by_model
+            .lock()
+            .unwrap()
+            .get(model)
+            .copied()
+            .unwrap_or(0)
+    }
+}
+
+struct InFlightGuard(Arc<AtomicUsize>);
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+async fn mock_chat(
+    AxumState(st): AxumState<MockUpstreamState>,
+    Json(body): Json<Value>,
+) -> Response {
+    let cur = st.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+    let mut prev = st.max_in_flight.load(Ordering::SeqCst);
+    while cur > prev {
+        match st.max_in_flight.compare_exchange_weak(
+            prev,
+            cur,
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        ) {
+            Ok(_) => break,
+            Err(actual) => prev = actual,
+        }
+    }
+    let _guard = InFlightGuard(st.in_flight.clone());
+
+    let model = body
+        .get("model")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    st.record_call(&model);
+
+    let d = st.delay_for(&model);
+    if d > 0 {
+        tokio::time::sleep(Duration::from_millis(d)).await;
+    } else {
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+
+    if model.contains("err-401") || model.contains("auth-dead") {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": { "message": "Invalid API key" } })),
+        )
+            .into_response();
+    }
+    if model.contains("err-402") {
+        return (
+            StatusCode::PAYMENT_REQUIRED,
+            Json(json!({ "error": { "message": "Payment required" } })),
+        )
+            .into_response();
+    }
+    if model.contains("err-429") {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(json!({ "error": { "message": "Rate limit exceeded" } })),
+        )
+            .into_response();
+    }
+    if model.contains("err-404-depr") {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": { "message": format!("Model '{model}' not found") } })),
+        )
+            .into_response();
+    }
+    if model.contains("err-500") {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": { "message": "Upstream database crashed" } })),
+        )
+            .into_response();
+    }
+    if model.contains("err-probe-mismatch") {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": { "message": "Unsupported parameter: temperature" } })),
+        )
+            .into_response();
+    }
+
+    Json(json!({
+        "id": "chatcmpl-test",
+        "choices": [{
+            "index": 0,
+            "message": { "role": "assistant", "content": "ok" },
+            "finish_reason": "stop"
+        }]
+    }))
+    .into_response()
+}
+
+async fn mock_embeddings(
+    AxumState(st): AxumState<MockUpstreamState>,
+    Json(body): Json<Value>,
+) -> Response {
+    let model = body.get("model").and_then(|v| v.as_str()).unwrap_or("");
+    st.record_call(model);
+    Json(json!({
+        "data": [{ "embedding": [0.1, 0.2, 0.3], "index": 0 }]
+    }))
+    .into_response()
+}
+
+async fn mock_images(
+    AxumState(st): AxumState<MockUpstreamState>,
+    Json(body): Json<Value>,
+) -> Response {
+    let model = body.get("model").and_then(|v| v.as_str()).unwrap_or("");
+    st.record_call(model);
+    Json(json!({
+        "data": [{ "url": "https://example.invalid/test.png" }]
+    }))
+    .into_response()
+}
+
+async fn mock_tts(
+    AxumState(st): AxumState<MockUpstreamState>,
+    Json(body): Json<Value>,
+) -> Response {
+    let model = body.get("model").and_then(|v| v.as_str()).unwrap_or("");
+    st.record_call(model);
+    (
+        StatusCode::OK,
+        [("content-type", "audio/mpeg")],
+        vec![0xFFu8, 0xFBu8, 0x90u8, 0x00u8, 0x11u8, 0x22u8],
+    )
+        .into_response()
+}
+
+async fn mock_stt(
+    AxumState(st): AxumState<MockUpstreamState>,
+    body: Bytes,
+) -> Response {
+    let text = String::from_utf8_lossy(&body);
+    st.record_call(if text.contains("stt-1") { "stt-1" } else { "stt" });
+    Json(json!({ "text": "hello" })).into_response()
+}
+
+async fn mock_video(
+    AxumState(st): AxumState<MockUpstreamState>,
+    Json(body): Json<Value>,
+) -> Response {
+    let model = body.get("model").and_then(|v| v.as_str()).unwrap_or("");
+    st.record_call(model);
+    Json(json!({ "id": "vid-job-123", "status": "queued" })).into_response()
+}
+
+struct TestHarness {
+    dir: PathBuf,
+    base_url: String,
+    mock_url: String,
+    state: AppState,
+    mock_state: MockUpstreamState,
+    client: Client,
+    shutdown: Option<tokio::sync::oneshot::Sender<()>>,
+    mock_shutdown: Option<tokio::sync::oneshot::Sender<()>>,
+}
+
+impl Drop for TestHarness {
+    fn drop(&mut self) {
+        if let Some(tx) = self.shutdown.take() {
+            let _ = tx.send(());
+        }
+        if let Some(tx) = self.mock_shutdown.take() {
+            let _ = tx.send(());
+        }
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+async fn start_harness() -> TestHarness {
+    let n = BATCH_TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let dir = std::env::temp_dir().join(format!(
+        "ultraroute-batch-test-{}-{n}-{}",
+        std::process::id(),
+        Utc::now().timestamp_nanos_opt().unwrap_or(0)
+    ));
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+
+    let mock_state = MockUpstreamState::default();
+    let mock_app = Router::new()
+        .route("/v1/chat/completions", post(mock_chat))
+        .route("/v1/embeddings", post(mock_embeddings))
+        .route("/v1/images/generations", post(mock_images))
+        .route("/v1/audio/speech", post(mock_tts))
+        .route("/v1/audio/transcriptions", post(mock_stt))
+        .route("/v1/video/generations", post(mock_video))
+        .with_state(mock_state.clone());
+
+    let mock_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind mock");
+    let mock_addr = mock_listener.local_addr().expect("mock addr");
+    let (mtx, mrx) = tokio::sync::oneshot::channel::<()>();
+    tokio::spawn(async move {
+        let _ = axum::serve(mock_listener, mock_app)
+            .with_graceful_shutdown(async {
+                let _ = mrx.await;
+            })
+            .await;
+    });
+
+    let cfg = AppConfig {
+        port: 0,
+        database_url: None,
+        data_dir: dir.clone(),
+        sqlite_path: dir.join("db").join("data.sqlite"),
+        frontend_dist: dir.join("dist"),
+        frontend_origin: "http://127.0.0.1:0".to_string(),
+        jwt_secret: "test-jwt-secret-0123456789abcdef".to_string(),
+        api_key_secret: "test-api-key-secret-0123456789abcdef".to_string(),
+        initial_password: None,
+        auth_cookie_secure: false,
+        node_fallback_url: None,
+        allow_private_upstreams: true,
+        enable_request_logs: false,
+        enable_translator: false,
+        version: "test".to_string(),
+    };
+    let db = Db::connect(&cfg).await.expect("connect sqlite");
+    let state = AppState::new(cfg, db).expect("build state");
+    let app = build_router(state.clone());
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind app");
+    let addr = listener.local_addr().expect("app addr");
+    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app)
+            .with_graceful_shutdown(async {
+                let _ = rx.await;
+            })
+            .await;
+    });
+
+    TestHarness {
+        dir,
+        base_url: format!("http://{addr}"),
+        mock_url: format!("http://{mock_addr}/v1"),
+        state,
+        mock_state,
+        client: Client::new(),
+        shutdown: Some(tx),
+        mock_shutdown: Some(mtx),
+    }
+}
+
+async fn seed_custom_provider(h: &TestHarness, node_id: &str, prefix: &str) {
+    h.state
+        .db
+        .upsert_provider_node(&json!({
+            "id": node_id,
+            "name": format!("Mock {prefix}"),
+            "prefix": prefix,
+            "type": "openai-compatible",
+            "apiType": "chat",
+            "baseUrl": h.mock_url,
+        }))
+        .await
+        .expect("seed node");
+    h.state
+        .db
+        .upsert_connection(&json!({
+            "id": format!("conn-{prefix}"),
+            "provider": node_id,
+            "name": format!("Conn {prefix}"),
+            "apiKey": "sk-mock-valid-key-1234",
+            "isActive": true,
+            "providerSpecificData": {
+                "baseUrl": h.mock_url,
+            }
+        }))
+        .await
+        .expect("seed conn");
+    h.state.invalidate_domains(&["providers", "models", "v1_models"]).await;
+}
+
+async fn poll_until_done(h: &TestHarness, job_id: &str, max_wait_ms: u64) -> Value {
+    let deadline = std::time::Instant::now() + Duration::from_millis(max_wait_ms);
+    loop {
+        let resp = h
+            .client
+            .get(format!("{}/api/models/test-batch/{job_id}", h.base_url))
+            .header("x-9r-cli-token", &h.state.cli_token)
+            .send()
+            .await
+            .expect("poll job");
+        let body: Value = resp.json().await.expect("poll json");
+        let st = body["status"].as_str().unwrap_or("");
+        if st == "done" || st == "cancelled" {
+            return body;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "job {job_id} did not finish within {max_wait_ms}ms; last snapshot: {body}"
+        );
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+}
+
+#[tokio::test]
+async fn batch_executes_concurrently_honoring_ui_x6_and_per_provider_limit() {
+    let h = start_harness().await;
+    // Seed 6 distinct custom providers, each with 2 models -> max theoretical concurrency = 6 (x2 per prov)
+    let mut models = Vec::new();
+    for p in 0..6 {
+        let node_id = format!("openai-compatible-p{p}");
+        let prefix = format!("mp{p}");
+        seed_custom_provider(&h, &node_id, &prefix).await;
+        h.mock_state.set_delay(&format!("slow-{p}"), 120);
+        for m in 0..3 {
+            models.push(json!({ "model": format!("{prefix}/slow-{p}-{m}"), "kind": "llm" }));
+        }
+    }
+
+    let resp = h
+        .client
+        .post(format!("{}/api/models/test-batch", h.base_url))
+        .header("x-9r-cli-token", &h.state.cli_token)
+        .json(&json!({ "models": models, "concurrency": 6, "timeoutMs": null }))
+        .send()
+        .await
+        .expect("post test-batch");
+    assert_eq!(resp.status(), StatusCode::ACCEPTED);
+    let created: Value = resp.json().await.expect("json");
+    let job_id = created["jobId"].as_str().expect("jobId").to_string();
+
+    // Verify /active endpoint schema matches ModelBatchTest.jsx & AutoTestPanel.jsx
+    let active_resp = h
+        .client
+        .get(format!("{}/api/models/test-batch/active", h.base_url))
+        .header("x-9r-cli-token", &h.state.cli_token)
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert!(active_resp.get("activeJob").is_some());
+    assert!(active_resp.get("lastModelTestReport").is_some());
+
+    let done = poll_until_done(&h, &job_id, 10_000).await;
+    assert_eq!(done["status"], "done");
+    assert_eq!(done["concurrency"], 6);
+    assert_eq!(done["summary"]["total"], 18);
+    assert_eq!(done["summary"]["passed"], 18);
+    assert_eq!(done["summary"]["failed"], 0);
+    assert_eq!(done["results"].as_array().unwrap().len(), 18);
+
+    let peak = h.mock_state.max_in_flight.load(Ordering::SeqCst);
+    assert!(
+        (2..=6).contains(&peak),
+        "expected concurrent execution 2..=6, got peak={peak}"
+    );
+}
+
+#[tokio::test]
+async fn batch_sse_stream_emits_start_update_done_and_ui_fields() {
+    let h = start_harness().await;
+    seed_custom_provider(&h, "openai-compatible-sse", "sseprov").await;
+
+    let models: Vec<Value> = (0..4)
+        .map(|i| json!({ "model": format!("sseprov/m-{i}"), "kind": "llm" }))
+        .collect();
+
+    let created: Value = h
+        .client
+        .post(format!("{}/api/models/test-batch", h.base_url))
+        .header("x-9r-cli-token", &h.state.cli_token)
+        .json(&json!({ "models": models, "concurrency": 2, "timeoutMs": 15000 }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let job_id = created["jobId"].as_str().unwrap();
+
+    let stream_resp = h
+        .client
+        .get(format!("{}/api/models/test-batch/{job_id}/stream", h.base_url))
+        .header("x-9r-cli-token", &h.state.cli_token)
+        .send()
+        .await
+        .expect("sse");
+    assert_eq!(stream_resp.status(), StatusCode::OK);
+    let body_text = tokio::time::timeout(Duration::from_secs(8), stream_resp.text())
+        .await
+        .expect("sse finishes")
+        .unwrap();
+
+    assert!(body_text.contains("event: start"), "missing start event in {body_text}");
+    assert!(body_text.contains("event: done"), "missing done event in {body_text}");
+    assert!(body_text.contains("\"summary\""));
+    assert!(body_text.contains("\"recentResults\""));
+    assert!(body_text.contains("\"report\""));
+}
+
+#[tokio::test]
+async fn timeout_matrix_and_explicit_override_and_inconclusive_verdicts() {
+    // Unit-check timeout defaults vs explicit overrides
+    assert_eq!(get_kind_timeout_ms("llm"), 15_000);
+    assert_eq!(get_kind_timeout_ms("chat"), 15_000);
+    assert_eq!(get_kind_timeout_ms("embedding"), 15_000);
+    assert_eq!(get_kind_timeout_ms("image"), 15_000);
+    assert_eq!(get_kind_timeout_ms("search"), 20_000);
+    assert_eq!(get_kind_timeout_ms("tts"), 30_000);
+    assert_eq!(get_kind_timeout_ms("stt"), 30_000);
+    assert_eq!(get_kind_timeout_ms("video"), 120_000);
+    assert_eq!(resolve_probe_timeout_ms("video", None), 120_000);
+    assert_eq!(resolve_probe_timeout_ms("video", Some(5_000)), 5_000);
+    assert_eq!(resolve_probe_timeout_ms("llm", Some(1_000)), 5_000); // clamped min 5s
+
+    // Integration: multi-kind + auth/billing/429/500/404-depr + explicit 5s timeout + inconclusive safety
+    let h = start_harness().await;
+    seed_custom_provider(&h, "openai-compatible-mix", "mix").await;
+    seed_custom_provider(&h, "openai-compatible-auth", "badauth").await;
+    // Delay exceed 5s explicit override (once + retry? wait - use 6s delay with 5s timeout)
+    // Wait: let's keep test fast (~5.2s? or test timeout quickly using AutoTest outcome + fast 401/402/429/500/404)
+    let models = vec![
+        json!({ "model": "mix/ok-chat", "kind": "llm" }),
+        json!({ "model": "mix/embed-1", "kind": "embedding" }),
+        json!({ "model": "mix/img-1", "kind": "image" }),
+        json!({ "model": "mix/tts-1", "kind": "tts" }),
+        json!({ "model": "mix/stt-1", "kind": "stt" }),
+        json!({ "model": "mix/vid-1", "kind": "video" }),
+        json!({ "model": "mix/err-402", "kind": "llm" }),
+        json!({ "model": "mix/err-429", "kind": "llm" }),
+        json!({ "model": "mix/err-500", "kind": "llm" }),
+        json!({ "model": "mix/err-probe-mismatch", "kind": "llm" }),
+        json!({ "model": "mix/err-404-depr", "kind": "llm" }),
+        json!({ "model": "badauth/err-401-first", "kind": "llm" }),
+        json!({ "model": "badauth/err-401-second", "kind": "llm" }),
+        json!({ "model": "badauth/err-401-third", "kind": "llm" }),
+        json!({ "model": "badauth/err-401-fourth", "kind": "llm" }),
+    ];
+
+    let created: Value = h
+        .client
+        .post(format!("{}/api/models/test-batch", h.base_url))
+        .header("x-9r-cli-token", &h.state.cli_token)
+        .json(&json!({ "models": models, "concurrency": 6, "timeoutMs": null }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let job_id = created["jobId"].as_str().unwrap();
+    let done = poll_until_done(&h, job_id, 15_000).await;
+    assert_eq!(done["status"], "done");
+
+    let report = &done["report"];
+    assert_eq!(report["workingCount"], 6, "all 6 kinds (llm/embed/image/tts/stt/video) should pass");
+    assert_eq!(report["passed"], 6);
+    assert_eq!(report["deprecatedCount"], 1);
+    assert_eq!(report["deprecatedModels"], json!(["mix/err-404-depr"]));
+
+    // CRITICAL: failedModels MUST ONLY include confirmed deprecated/model failures — NEVER 401/402/429/500/probe_mismatch!
+    assert_eq!(
+        report["failedModels"],
+        json!(["mix/err-404-depr"]),
+        "inconclusive errors leaked into failedModels: {report}"
+    );
+    let inconc = report["inconclusiveModels"].as_array().unwrap();
+    for should_be_inconc in [
+        "mix/err-402",
+        "mix/err-429",
+        "mix/err-500",
+        "mix/err-probe-mismatch",
+        "badauth/err-401-first",
+    ] {
+        assert!(
+            inconc.iter().any(|v| v.as_str() == Some(should_be_inconc)),
+            "{should_be_inconc} must be marked inconclusive: {inconc:?}"
+        );
+    }
+
+    // 401 dead-provider drain: queued badauth/* models marked not_configured without network calls!
+    assert!(
+        report["skippedByReason"]["deadProvider"].as_u64().unwrap_or(0) >= 2,
+        "deadProvider drain should skip remaining queued badauth models: {report}"
+    );
+    assert_eq!(
+        h.mock_state.calls_for("err-401-fourth"),
+        0,
+        "drained badauth/err-401-fourth must not trigger an upstream HTTP call"
+    );
+    assert!(
+        h.mock_state.calls_for("err-402") > 0,
+        "402 billing must NOT drain remaining models on the same provider"
+    );
+}
+
+#[tokio::test]
+async fn batch_supports_over_1000_models_with_zero_truncation_and_cancel_leaves_clean_state() {
+    let h = start_harness().await;
+    // Register 1,100 synced models for a connected custom provider
+    seed_custom_provider(&h, "openai-compatible-big", "big").await;
+    let synced_arr: Vec<Value> = (0..1100)
+        .map(|i| json!({ "id": format!("model-{i:04}"), "name": format!("Model {i}"), "type": "llm" }))
+        .collect();
+    h.state
+        .db
+        .kv_set("syncedModels", "big", &Value::Array(synced_arr))
+        .await
+        .unwrap();
+
+    // 1. Verify collect_auto_test_models does NOT truncate to 100
+    let mut settings = AutoTestSettings::default();
+    settings.scope = "selected".to_string();
+    settings.selected_providers = vec!["big".to_string()];
+    let collected = collect_auto_test_models(&h.state, &settings)
+        .await
+        .expect("collect");
+    assert_eq!(collected.len(), 1100, "must collect all 1100 models without truncation");
+
+    // 2. Verify running a batch of all 1,100 completes completely and caps recentResults at 50
+    let payload_models: Vec<Value> = collected
+        .iter()
+        .map(|e| json!({ "model": e.model, "kind": e.kind }))
+        .collect();
+    let created: Value = h
+        .client
+        .post(format!("{}/api/models/test-batch", h.base_url))
+        .header("x-9r-cli-token", &h.state.cli_token)
+        .json(&json!({ "models": payload_models, "concurrency": 10 }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let job_id = created["jobId"].as_str().unwrap();
+    let done = poll_until_done(&h, job_id, 25_000).await;
+    assert_eq!(done["status"], "done");
+    assert_eq!(done["summary"]["total"], 1100);
+    assert_eq!(done["summary"]["passed"], 1100);
+    assert!(done["recentResults"].as_array().unwrap().len() <= 50);
+    assert_eq!(done["results"].as_array().unwrap().len(), 1100);
+
+    // 3. Verify checkpoint and temporary modelTestBatchResults scope are cleared on finish
+    let cp = h
+        .state
+        .db
+        .kv_get("modelTestBatch", "activeJob")
+        .await
+        .unwrap();
+    assert!(cp.is_none() || cp == Some(Value::Null));
+    let leftover = h
+        .state
+        .db
+        .kv_get_all("modelTestBatchResults")
+        .await
+        .unwrap();
+    assert!(leftover.is_empty(), "temporary batch result rows should be cleared on finish");
+}
+
+#[tokio::test]
+async fn pause_resume_and_cancel_controls_work_reliably() {
+    let h = start_harness().await;
+    seed_custom_provider(&h, "openai-compatible-ctrl", "ctrl").await;
+    h.mock_state.set_delay("slow", 120);
+
+    let models: Vec<Value> = (0..10)
+        .map(|i| json!({ "model": format!("ctrl/slow-{i}"), "kind": "llm" }))
+        .collect();
+    let created: Value = h
+        .client
+        .post(format!("{}/api/models/test-batch", h.base_url))
+        .header("x-9r-cli-token", &h.state.cli_token)
+        .json(&json!({ "models": models, "concurrency": 2 }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let job_id = created["jobId"].as_str().unwrap();
+
+    // Pause
+    let pause_resp: Value = h
+        .client
+        .post(format!("{}/api/models/test-batch/{job_id}/pause", h.base_url))
+        .header("x-9r-cli-token", &h.state.cli_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(matches!(
+        pause_resp["status"].as_str(),
+        Some("pausing" | "paused")
+    ));
+
+    // Wait until drained to "paused"
+    let mut reached_paused = false;
+    for _ in 0..30 {
+        let snap: Value = h
+            .client
+            .get(format!("{}/api/models/test-batch/{job_id}", h.base_url))
+            .header("x-9r-cli-token", &h.state.cli_token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if snap["status"] == "paused" {
+            reached_paused = true;
+            assert_eq!(snap["paused"], true);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(reached_paused, "job should transition from pausing -> paused");
+
+    // Resume
+    let resume_resp: Value = h
+        .client
+        .post(format!("{}/api/models/test-batch/{job_id}/resume", h.base_url))
+        .header("x-9r-cli-token", &h.state.cli_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(resume_resp["status"], "running");
+
+    // Cancel immediately
+    let cancel_resp: Value = h
+        .client
+        .post(format!("{}/api/models/test-batch/{job_id}/cancel", h.base_url))
+        .header("x-9r-cli-token", &h.state.cli_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(matches!(
+        cancel_resp["status"].as_str(),
+        Some("stopping" | "cancelled")
+    ));
+
+    let finished = poll_until_done(&h, job_id, 5_000).await;
+    assert_eq!(finished["status"], "cancelled");
+    assert_eq!(finished["report"]["stopped"], true);
+
+    // Ensure 0 models were disabled by cancel
+    let disabled = h.state.db.kv_get_all("disabledModels").await.unwrap();
+    assert!(disabled.is_empty());
+}
+
+#[tokio::test]
+async fn auto_test_never_disables_inconclusive_models_and_guards_paid_media() {
+    let h = start_harness().await;
+    seed_custom_provider(&h, "openai-compatible-at", "atp").await;
+
+    // Seed mixed models including an expensive paid video model & failing models
+    h.state
+        .db
+        .kv_set(
+            "syncedModels",
+            "atp",
+            &json!([
+                { "id": "ok-model", "type": "llm", "isFree": true },
+                { "id": "err-429-inconc", "type": "llm", "isFree": true },
+                { "id": "err-500-inconc", "type": "llm", "isFree": true },
+                { "id": "err-404-depr", "type": "llm", "isFree": true },
+                { "id": "paid-sora-video", "type": "video", "isFree": false }
+            ]),
+        )
+        .await
+        .unwrap();
+
+    // Configure auto-test: disableFailed=true, disableAfterFailures=1, freeOnlyMedia=true
+    let patch_resp: Value = h
+        .client
+        .patch(format!("{}/api/models/auto-test", h.base_url))
+        .header("x-9r-cli-token", &h.state.cli_token)
+        .json(&json!({
+            "enabled": true,
+            "runAt": "14:00",
+            "timezone": "Asia/Kolkata",
+            "scope": "selected",
+            "selectedProviders": ["atp"],
+            "disableFailed": true,
+            "disableAfterFailures": 1,
+            "freeOnlyMedia": true,
+            "onlyFree": false
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(patch_resp["settings"]["enabled"], true);
+    assert_eq!(patch_resp["settings"]["timezone"], "Asia/Kolkata");
+    assert!(patch_resp["settings"]["nextRunAt"].as_str().is_some());
+    assert!(patch_resp["settings"].get("failureStreaks").is_none(), "failureStreaks must stay internal");
+
+    // Trigger manual auto-test run
+    let start_resp: Value = h
+        .client
+        .post(format!("{}/api/models/auto-test", h.base_url))
+        .header("x-9r-cli-token", &h.state.cli_token)
+        .json(&json!({ "action": "run" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(start_resp["started"], true);
+    let job_id = start_resp["jobId"].as_str().unwrap();
+
+    let done = poll_until_done(&h, job_id, 10_000).await;
+    assert_eq!(done["status"], "done");
+    // Wait briefly for post-finalize auto-test outcome hook
+    tokio::time::sleep(Duration::from_millis(120)).await;
+
+    // Paid video model MUST NOT have been called!
+    assert_eq!(
+        h.mock_state.calls_for("paid-sora-video"),
+        0,
+        "freeOnlyMedia=true must never invoke paid media models"
+    );
+
+    // Check disabledModels: ONLY err-404-depr should be disabled; err-429-inconc & err-500-inconc NEVER!
+    let disabled_rows = h.state.db.kv_get_all("disabledModels").await.unwrap();
+    let disabled_json = serde_json::to_string(&disabled_rows).unwrap();
+    assert!(
+        disabled_json.contains("err-404-depr"),
+        "confirmed 404 deprecated model should be disabled: {disabled_json}"
+    );
+    assert!(!disabled_json.contains("err-429-inconc"));
+    assert!(!disabled_json.contains("err-500-inconc"));
+    assert!(!disabled_json.contains("ok-model"));
+}
+
+#[test]
+fn timezone_validation_and_next_run_math_work_for_iana_zones() {
+    assert!(is_valid_timezone("Asia/Kolkata"));
+    assert!(is_valid_timezone("UTC"));
+    assert!(is_valid_timezone("America/New_York"));
+    assert!(!is_valid_timezone("Mars/Olympus"));
+    assert!(!is_valid_timezone("../etc/passwd"));
+
+    // 2026-06-01T07:00:00Z = 12:30 IST -> next 13:30 IST is 1 hour later = 08:00:00Z
+    let from = Utc.with_ymd_and_hms(2026, 6, 1, 7, 0, 0).unwrap();
+    let next = compute_next_run_at("13:30", Some("Asia/Kolkata"), from).unwrap();
+    assert_eq!(next, "2026-06-01T08:00:00+00:00");
+}

@@ -343,13 +343,10 @@ pub async fn run_combo_test(
     }
 
     let mut handles = Vec::new();
-    let test_url = format!("http://127.0.0.1:{}/api/models/test", state.config.port);
     for (eref, kind) in unique_refs {
         let sem_c = sem.clone();
         let cancel_c = cancel_flag.clone();
-        let client = state.http_client.clone();
-        let cli_token = state.cli_token.clone();
-        let url = test_url.clone();
+        let state_c = state.clone();
         let pref = preferred_conn.clone();
         handles.push(tokio::spawn(async move {
             let _permit = sem_c.acquire().await.ok();
@@ -364,46 +361,31 @@ pub async fn run_combo_test(
                     }),
                 );
             }
-            let mut payload = json!({
-                "model": eref,
-                "kind": if kind == "chat" { "llm" } else { kind },
+            let norm_kind = if kind == "chat" { "llm" } else { kind }.to_string();
+            let outcome = crate::routes::model_test::execute_probe(
+                &state_c,
+                crate::routes::model_test::ProbeRequest {
+                    model: eref.clone(),
+                    kind: norm_kind,
+                    connection_id: pref,
+                    timeout_ms: None,
+                    attempt: 0,
+                    include_preview: false,
+                    save_to_db: true,
+                },
+            )
+            .await;
+            let err_code = outcome.error_code.clone();
+            let res = json!({
+                "status": if outcome.ok { "ok" } else { "error" },
+                "ok": outcome.ok,
+                "latencyMs": outcome.latency_ms,
+                "errorCode": err_code,
+                "error": outcome.error,
+                "hint": actionable_hint(err_code.as_deref()),
+                "verdictNote": outcome.verdict_note,
+                "connectionId": outcome.connection_id,
             });
-            if let Some(cid) = pref {
-                payload["connectionId"] = Value::String(cid);
-            }
-            let start = std::time::Instant::now();
-            let res = match client
-                .post(&url)
-                .header("x-9r-cli-token", &cli_token)
-                .json(&payload)
-                .send()
-                .await
-            {
-                Ok(r) => {
-                    let body_val: Value = r.json().await.unwrap_or_else(|_| json!({}));
-                    let ok = body_val.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
-                    let err_code = body_val.get("errorCode").and_then(|v| v.as_str()).map(|s| s.to_string());
-                    let err_msg = body_val.get("error").and_then(|v| v.as_str()).map(|s| s.to_string());
-                    json!({
-                        "status": body_val.get("status").and_then(|v| v.as_str()).unwrap_or(if ok { "ok" } else { "error" }),
-                        "ok": ok,
-                        "latencyMs": body_val.get("latencyMs").and_then(|v| v.as_u64()).unwrap_or(start.elapsed().as_millis() as u64),
-                        "errorCode": err_code,
-                        "error": err_msg,
-                        "hint": actionable_hint(err_code.as_deref()),
-                        "verdictNote": body_val.get("verdictNote").cloned().unwrap_or(Value::Null),
-                        "connectionId": body_val.get("connectionId").cloned().unwrap_or(Value::Null),
-                    })
-                }
-                Err(e) => json!({
-                    "status": "error",
-                    "ok": false,
-                    "latencyMs": start.elapsed().as_millis() as u64,
-                    "errorCode": "network",
-                    "error": crate::safety::redact_secrets(&e.to_string()),
-                    "hint": actionable_hint(Some("network")),
-                }),
-            };
             (eref, res)
         }));
     }

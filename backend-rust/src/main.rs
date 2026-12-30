@@ -46,7 +46,7 @@ async fn main() {
     };
 
     let app = routes::build_router(state.clone());
-    routes::models_extra::spawn_auto_test_scheduler(state);
+    routes::batch_test::spawn_auto_test_scheduler(state);
     let addr = SocketAddr::from(([0, 0, 0, 0], port));
     tracing::info!(%addr, "Ultraroute Rust backend listening");
 

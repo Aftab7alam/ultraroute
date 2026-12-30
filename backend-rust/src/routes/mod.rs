@@ -1,4 +1,5 @@
 pub mod auth;
+pub mod batch_test;
 pub mod cloudflare_and_catalog;
 pub mod codebuddy;
 pub mod combos;
@@ -29,6 +30,8 @@ pub mod usage_quota;
 
 #[cfg(test)]
 mod tests_loading_cache;
+#[cfg(test)]
+mod tests_batch;
 
 use crate::auth::auth_middleware;
 use crate::state::AppState;
@@ -43,6 +46,49 @@ use serde_json::json;
 use std::path::PathBuf;
 use tower_http::compression::CompressionLayer;
 use tower_http::cors::{AllowOrigin, CorsLayer};
+
+/// Proxy `/v1/*` and `/v1beta/*` router shared by public requests and in-process
+/// model probes (zero loopback TCP overhead, works identically when `port == 0`).
+pub fn build_v1_router() -> Router<AppState> {
+    Router::new()
+        .route("/v1", get(proxy::list_models))
+        .route("/api/v1", get(proxy::list_models))
+        .route("/v1/models", get(proxy::list_models))
+        .route("/api/v1/models", get(proxy::list_models))
+        .route("/v1/models/info", get(extra_api::model_info))
+        .route("/api/v1/models/info", get(extra_api::model_info))
+        .route("/v1/models/{kind}", get(extra_api::models_by_kind))
+        .route("/api/v1/models/{kind}", get(extra_api::models_by_kind))
+        .route("/v1/chat/completions", post(proxy::chat_completions))
+        .route("/api/v1/chat/completions", post(proxy::chat_completions))
+        .route("/v1/messages", post(compat::anthropic_messages))
+        .route("/api/v1/messages", post(compat::anthropic_messages))
+        .route("/v1/messages/count_tokens", post(extra_api::count_tokens))
+        .route("/api/v1/messages/count_tokens", post(extra_api::count_tokens))
+        .route("/v1/responses", post(compat::openai_responses))
+        .route("/api/v1/responses", post(compat::openai_responses))
+        .route("/v1/responses/compact", post(extra_api::responses_compact))
+        .route("/api/v1/responses/compact", post(extra_api::responses_compact))
+        .route("/v1beta/models", get(extra_api::gemini_list_models))
+        .route("/v1beta/models/{*path}", post(extra_api::gemini_generate_content))
+        .route("/v1/embeddings", post(proxy::embeddings))
+        .route("/api/v1/embeddings", post(proxy::embeddings))
+        .route("/v1/images/generations", post(proxy::image_generations))
+        .route("/api/v1/images/generations", post(proxy::image_generations))
+        .route("/v1/audio/speech", post(proxy::audio_speech))
+        .route("/api/v1/audio/speech", post(proxy::audio_speech))
+        .route("/v1/audio/transcriptions", post(proxy::audio_transcriptions))
+        .route("/api/v1/audio/transcriptions", post(proxy::audio_transcriptions))
+        .route("/v1/audio/voices", get(extra_api::tts_voices))
+        .route("/v1/video/generations", post(proxy::video_generations))
+        .route("/api/v1/video/generations", post(proxy::video_generations))
+        .route("/v1/web/fetch", post(extra_api::web_fetch))
+        .route("/api/v1/web/fetch", post(extra_api::web_fetch))
+        .route("/v1/search", post(search_and_media::web_search))
+        .route("/api/v1/search", post(search_and_media::web_search))
+        .route("/v1/api/chat", post(proxy::chat_completions))
+        .route("/api/v1/api/chat", post(proxy::chat_completions))
+}
 
 pub fn build_router(state: AppState) -> Router {
     let api_router = Router::new()
@@ -119,15 +165,15 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/models/capabilities/probe", post(extra_api::probe_capabilities))
         .route("/api/models/compatibility", get(models_extra::get_compatibility))
         .route("/api/models/bootstrap", get(models_extra::get_bootstrap).post(models_extra::bootstrap))
-        .route("/api/models/auto-test", get(models_extra::get_auto_test).patch(models_extra::patch_auto_test).post(models_extra::post_auto_test))
+        .route("/api/models/auto-test", get(batch_test::get_auto_test).patch(batch_test::patch_auto_test).post(batch_test::post_auto_test))
         .route("/api/models/test-results", get(models::get_test_results))
-        .route("/api/models/test-batch", get(models_extra::get_test_batch).post(models_extra::post_test_batch).delete(models_extra::delete_test_batch))
-        .route("/api/models/test-batch/active", get(models_extra::active_test_batch))
-        .route("/api/models/test-batch/{jobId}", get(models_extra::get_test_batch_job))
-        .route("/api/models/test-batch/{jobId}/pause", post(models_extra::pause_test_batch_job))
-        .route("/api/models/test-batch/{jobId}/resume", post(models_extra::resume_test_batch_job))
-        .route("/api/models/test-batch/{jobId}/cancel", post(models_extra::cancel_test_batch_job))
-        .route("/api/models/test-batch/{jobId}/stream", get(models_extra::stream_test_batch_job))
+        .route("/api/models/test-batch", get(batch_test::get_test_batch).post(batch_test::post_test_batch).delete(batch_test::delete_test_batch))
+        .route("/api/models/test-batch/active", get(batch_test::active_test_batch))
+        .route("/api/models/test-batch/{jobId}", get(batch_test::get_test_batch_job))
+        .route("/api/models/test-batch/{jobId}/pause", post(batch_test::pause_test_batch_job))
+        .route("/api/models/test-batch/{jobId}/resume", post(batch_test::resume_test_batch_job))
+        .route("/api/models/test-batch/{jobId}/cancel", post(batch_test::cancel_test_batch_job))
+        .route("/api/models/test-batch/{jobId}/stream", get(batch_test::stream_test_batch_job))
         .route("/api/models/working", get(models::get_working))
         .route("/api/models/availability", get(models::get_availability).post(models::availability_action))
         .route("/api/models/test", post(model_test::test_model))
@@ -188,44 +234,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/oauth/kiro/social-exchange", post(remaining_native::kiro_social_exchange))
         .route("/api/oauth/{provider}/{action}", get(oauth::oauth_get_action).post(oauth::oauth_post_action))
         .route("/api/dashboard/chat/completions", post(compat::dashboard_chat))
-        // OpenAI, Anthropic, Responses & Gemini compatible proxy endpoints
-        .route("/v1", get(proxy::list_models))
-        .route("/api/v1", get(proxy::list_models))
-        .route("/v1/models", get(proxy::list_models))
-        .route("/api/v1/models", get(proxy::list_models))
-        .route("/v1/models/info", get(extra_api::model_info))
-        .route("/api/v1/models/info", get(extra_api::model_info))
-        .route("/v1/models/{kind}", get(extra_api::models_by_kind))
-        .route("/api/v1/models/{kind}", get(extra_api::models_by_kind))
-        .route("/v1/chat/completions", post(proxy::chat_completions))
-        .route("/api/v1/chat/completions", post(proxy::chat_completions))
-        .route("/v1/messages", post(compat::anthropic_messages))
-        .route("/api/v1/messages", post(compat::anthropic_messages))
-        .route("/v1/messages/count_tokens", post(extra_api::count_tokens))
-        .route("/api/v1/messages/count_tokens", post(extra_api::count_tokens))
-        .route("/v1/responses", post(compat::openai_responses))
-        .route("/api/v1/responses", post(compat::openai_responses))
-        .route("/v1/responses/compact", post(extra_api::responses_compact))
-        .route("/api/v1/responses/compact", post(extra_api::responses_compact))
-        .route("/v1beta/models", get(extra_api::gemini_list_models))
-        .route("/v1beta/models/{*path}", post(extra_api::gemini_generate_content))
-        .route("/v1/embeddings", post(proxy::embeddings))
-        .route("/api/v1/embeddings", post(proxy::embeddings))
-        .route("/v1/images/generations", post(proxy::image_generations))
-        .route("/api/v1/images/generations", post(proxy::image_generations))
-        .route("/v1/audio/speech", post(proxy::audio_speech))
-        .route("/api/v1/audio/speech", post(proxy::audio_speech))
-        .route("/v1/audio/transcriptions", post(proxy::audio_transcriptions))
-        .route("/api/v1/audio/transcriptions", post(proxy::audio_transcriptions))
-        .route("/v1/audio/voices", get(extra_api::tts_voices))
-        .route("/v1/video/generations", post(proxy::video_generations))
-        .route("/api/v1/video/generations", post(proxy::video_generations))
-        .route("/v1/web/fetch", post(extra_api::web_fetch))
-        .route("/api/v1/web/fetch", post(extra_api::web_fetch))
-        .route("/v1/search", post(search_and_media::web_search))
-        .route("/api/v1/search", post(search_and_media::web_search))
-        .route("/v1/api/chat", post(proxy::chat_completions))
-        .route("/api/v1/api/chat", post(proxy::chat_completions));
+        .merge(build_v1_router());
 
     // CORS matching Node server.ts headers
     let cors = CorsLayer::new()

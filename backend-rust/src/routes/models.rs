@@ -18,7 +18,7 @@ fn db_unavailable(msg: &str) -> Response {
     (StatusCode::SERVICE_UNAVAILABLE, Json(json!({ "error": msg }))).into_response()
 }
 
-fn normalize_grouped_model_map(rows: Vec<(String, Value)>) -> Map<String, Value> {
+pub(crate) fn normalize_grouped_model_map(rows: Vec<(String, Value)>) -> Map<String, Value> {
     let mut grouped: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for (k, v) in rows {
         if let Some((alias, model_id)) = k.split_once('/') {
@@ -209,7 +209,7 @@ pub async fn get_disabled(
     item.to_json_response()
 }
 
-async fn mutate_grouped_scope(
+pub(crate) async fn mutate_grouped_scope(
     state: &AppState,
     scope: &str,
     provider: &str,

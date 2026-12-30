@@ -926,6 +926,105 @@ impl Db {
         Ok(affected > 0)
     }
 
+    /// Persist multiple KV entries in a single transaction to minimize DB round-trips
+    /// during batch test result flushing on both SQLite and PostgreSQL/Supavisor.
+    pub async fn kv_set_many(&self, scope: &str, entries: &[(String, Value)]) -> Result<(), String> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        self.metrics.record_write();
+        let mut encoded = Vec::with_capacity(entries.len());
+        for (k, v) in entries {
+            let s = serde_json::to_string(v).map_err(|e| e.to_string())?;
+            encoded.push((k.as_str(), s));
+        }
+
+        match &self.backend {
+            DbBackend::Sqlite(pool) => {
+                let mut tx = pool.begin().await.map_err(|e| {
+                    self.metrics.record_error();
+                    e.to_string()
+                })?;
+                for (key, serialized) in &encoded {
+                    sqlx::query(
+                        "INSERT INTO kv(scope, key, value) VALUES(?1, ?2, ?3) ON CONFLICT(scope, key) DO UPDATE SET value = excluded.value",
+                    )
+                    .bind(scope)
+                    .bind(key)
+                    .bind(serialized)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(|e| {
+                        self.metrics.record_error();
+                        e.to_string()
+                    })?;
+                }
+                tx.commit().await.map_err(|e| {
+                    self.metrics.record_error();
+                    e.to_string()
+                })?;
+            }
+            DbBackend::Postgres(pool) => {
+                let res: Result<(), sqlx::Error> = async {
+                    let mut tx = PgTx::begin(pool, false).await?;
+                    for (key, serialized) in &encoded {
+                        sqlx::query(
+                            "INSERT INTO kv(scope, key, value) VALUES($1, $2, $3) ON CONFLICT(scope, key) DO UPDATE SET value = excluded.value",
+                        )
+                        .bind(scope)
+                        .bind(key)
+                        .bind(serialized)
+                        .persistent(false)
+                        .execute(tx.conn())
+                        .await?;
+                    }
+                    tx.commit().await
+                }
+                .await;
+                res.map_err(|e| {
+                    self.metrics.record_error();
+                    tracing::warn!(error = %e, "kv_set_many postgres error");
+                    "Database batch write error".to_string()
+                })?;
+            }
+        }
+        Ok(())
+    }
+
+    pub async fn kv_delete_scope(&self, scope: &str) -> Result<u64, String> {
+        self.metrics.record_write();
+        let affected = match &self.backend {
+            DbBackend::Sqlite(pool) => sqlx::query("DELETE FROM kv WHERE scope = ?1")
+                .bind(scope)
+                .execute(pool)
+                .await
+                .map_err(|e| {
+                    self.metrics.record_error();
+                    e.to_string()
+                })?
+                .rows_affected(),
+            DbBackend::Postgres(pool) => {
+                let res: Result<u64, sqlx::Error> = async {
+                    let mut tx = PgTx::begin(pool, false).await?;
+                    let r = sqlx::query("DELETE FROM kv WHERE scope = $1")
+                        .bind(scope)
+                        .persistent(false)
+                        .execute(tx.conn())
+                        .await?;
+                    tx.commit().await?;
+                    Ok(r.rows_affected())
+                }
+                .await;
+                res.map_err(|e| {
+                    self.metrics.record_error();
+                    tracing::warn!(error = %e, "kv_delete_scope postgres error");
+                    "Database scope delete error".to_string()
+                })?
+            }
+        };
+        Ok(affected)
+    }
+
     // ─── API Keys ──────────────────────────────────────────────────────────
 
     pub async fn list_api_keys(&self) -> Result<Vec<Value>, String> {

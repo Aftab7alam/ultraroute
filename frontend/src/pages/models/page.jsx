@@ -891,7 +891,8 @@ export default function ModelsPage() {
       invalidateCache("/api/models/disabled");
       invalidateCache("/api/models/");
       await refresh({ force: true });
-      showNotice("success", `Disabled ${report.failedCount} failed models.`);
+      const disabledCount = (report.failedModels || []).length;
+      showNotice("success", `Disabled ${disabledCount} failed models.`);
     } catch (error) {
       showNotice("error", error.message || "Could not disable failed models.");
     }
@@ -937,11 +938,27 @@ export default function ModelsPage() {
     invalidateCache("/api/models/test-results");
     refresh({ force: true });
     if (!autoHideFailed || !snapshot) return;
-    // Auto-hide only genuine model failures. `not_configured` means the
-    // provider had no credentials — hiding the model would blame the wrong
-    // thing; it is never auto-hidden.
-    const failed = (snapshot.results || []).filter((r) => r.status === "failed"
-      || r.status === "timeout" || r.status === "deprecated");
+    // Auto-hide only confirmed model failures. Timeouts, auth/billing, rate
+    // limits, network issues, and probe mismatches are inconclusive and must
+    // never hide a model automatically.
+    const INCONCLUSIVE_CODES = new Set([
+      "auth",
+      "billing",
+      "rate_limited",
+      "network",
+      "timeout",
+      "not_configured",
+      "not_applicable",
+      "probe_mismatch",
+      "upstream_error",
+      "unknown",
+      "cancelled",
+    ]);
+    const failed = (snapshot.results || []).filter((r) => (
+      (r.status === "failed" || r.status === "deprecated")
+      && !r.inconclusive
+      && !INCONCLUSIVE_CODES.has(r.errorCode)
+    ));
     if (failed.length === 0) return;
     // Match on model + kind: the same id can be served as different kinds, and
     // a failure on one kind must not hide another. Only ids that were in this
