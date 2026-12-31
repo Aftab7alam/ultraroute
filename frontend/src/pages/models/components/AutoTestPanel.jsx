@@ -19,13 +19,14 @@ const TIMEZONES = [
 const RUN_AT_PATTERN = /^([01]\d|2[0-3]):[0-5]\d$/;
 
 const LAST_RUN_CHIPS = [
-  ["passed", "passed", "text-green-500 bg-green-500/10"],
-  ["failed", "failed", "text-red-500 bg-red-500/10"],
-  ["timeout", "timeout", "text-amber-500 bg-amber-500/10"],
-  ["notConfigured", "not configured", "text-text-muted bg-sidebar"],
-  ["notApplicable", "not applicable", "text-text-muted bg-sidebar"],
-  ["disabled", "disabled", "text-amber-500 bg-amber-500/10"],
-  ["reEnabled", "re-enabled", "text-green-500 bg-green-500/10"],
+  ["passed", "working", "check_circle", "text-green-500 bg-green-500/10"],
+  ["confirmedFailed", "confirmed failed", "cancel", "text-red-500 bg-red-500/10"],
+  ["inconclusive", "inconclusive", "help", "text-indigo-400 bg-indigo-500/10"],
+  ["timeout", "timeout", "schedule", "text-indigo-400 bg-indigo-500/10"],
+  ["notConfigured", "not configured", "link_off", "text-text-muted bg-sidebar"],
+  ["notApplicable", "not applicable", "block", "text-text-muted bg-sidebar"],
+  ["disabled", "disabled", "block", "text-amber-500 bg-amber-500/10"],
+  ["reEnabled", "re-enabled", "restart_alt", "text-green-500 bg-green-500/10"],
 ];
 
 function readInitialOpen() {
@@ -63,6 +64,13 @@ function lastRunDotClass(status) {
   if (status === "cancelled") return "bg-amber-500";
   if (status === "failed") return "bg-red-500";
   return "bg-text-muted/50";
+}
+
+function lastRunIcon(status) {
+  if (status === "completed") return { icon: "check_circle", cls: "text-green-500" };
+  if (status === "cancelled") return { icon: "warning", cls: "text-amber-500" };
+  if (status === "failed") return { icon: "cancel", cls: "text-red-500" };
+  return { icon: "schedule", cls: "text-text-muted" };
 }
 
 export default function AutoTestPanel({ providers = [], onRunFinished }) {
@@ -402,12 +410,16 @@ export default function AutoTestPanel({ providers = [], onRunFinished }) {
           label="Auto test"
         />
         <span className="text-xs text-text-muted">{nextRunLabel}</span>
-        {lastRun && (
-          <span className="flex items-center gap-1.5 text-xs text-text-muted">
-            <span className={`size-1.5 rounded-full ${lastRunDotClass(lastRun.status)}`} />
-            {`Last run: ${relativeTime(lastRun.finishedAt || lastRun.startedAt)} · ${lastRun.passed ?? 0}/${lastRun.total ?? 0} working`}
-          </span>
-        )}
+        {lastRun && (() => {
+          const meta = lastRunIcon(lastRun.status);
+          return (
+            <span className="flex items-center gap-1.5 text-xs text-text-muted">
+              <span className={`size-1.5 rounded-full ${lastRunDotClass(lastRun.status)}`} aria-hidden="true" />
+              <span className={`material-symbols-outlined text-[14px] ${meta.cls}`} aria-hidden="true">{meta.icon}</span>
+              {`Last run: ${relativeTime(lastRun.finishedAt || lastRun.startedAt)} · ${lastRun.passed ?? 0}/${lastRun.total ?? 0} working`}
+            </span>
+          );
+        })()}
         <span className="flex-1" />
         <Button variant="secondary" size="sm" loading={starting} onClick={handleRunNow}>
           Run now
@@ -429,11 +441,27 @@ export default function AutoTestPanel({ providers = [], onRunFinished }) {
       </div>
 
       {notice && (
-        <p className="mt-2 rounded-lg border border-amber-500/40 bg-amber-500/10 px-2 py-1.5 text-xs text-amber-500">
-          {notice}
-        </p>
+        <div className="mt-2 flex items-center justify-between gap-2 rounded-lg border border-amber-500/40 bg-amber-500/10 px-2 py-1.5 text-xs text-amber-500">
+          <div className="flex items-center gap-1.5 min-w-0">
+            <span className="material-symbols-outlined text-sm shrink-0">warning</span>
+            <span className="truncate">{notice}</span>
+          </div>
+          <Button variant="ghost" size="sm" onClick={handleRunNow}>
+            Retry
+          </Button>
+        </div>
       )}
-      {saveError && <p className="mt-2 text-xs text-red-500">{saveError}</p>}
+      {saveError && (
+        <div className="mt-2 flex items-center justify-between gap-2 text-xs text-red-500">
+          <span className="flex items-center gap-1">
+            <span className="material-symbols-outlined text-sm">cancel</span>
+            {saveError}
+          </span>
+          <button type="button" onClick={() => void loadStatus()} className="underline hover:text-red-400">
+            Retry
+          </button>
+        </div>
+      )}
 
       {open && (
         <div className="mt-3 flex flex-col gap-4">
@@ -595,6 +623,7 @@ export default function AutoTestPanel({ providers = [], onRunFinished }) {
                   />
                 </div>
                 <div className="flex flex-wrap items-center gap-2 text-xs text-text-muted" aria-live="polite">
+                  <span className="material-symbols-outlined text-sm text-blue-500 motion-safe:animate-spin" aria-hidden="true">progress_activity</span>
                   <span>{summary.passed ?? 0} / {summary.total ?? total} working</span>
                   <span className="truncate">{currentModel ? `Testing ${currentModel}` : "Preparing…"}</span>
                   <span className="ml-auto">{pct}%</span>
@@ -610,11 +639,15 @@ export default function AutoTestPanel({ providers = [], onRunFinished }) {
             ) : null}
             {lastRun && (
               <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
-                {LAST_RUN_CHIPS.map(([key, label, tone]) => (
-                  <span key={key} className={`rounded px-1.5 py-0.5 font-semibold ${tone}`}>
-                    {label} {lastRun[key] ?? 0}
-                  </span>
-                ))}
+                {LAST_RUN_CHIPS.map(([key, label, icon, tone]) => {
+                  const val = lastRun[key] ?? (key === "confirmedFailed" ? lastRun.failed : 0) ?? 0;
+                  return (
+                    <span key={key} className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 font-semibold ${tone}`}>
+                      <span className="material-symbols-outlined text-[12px]" aria-hidden="true">{icon}</span>
+                      {label} {val}
+                    </span>
+                  );
+                })}
                 {lastRun.trigger && (
                   <span className="rounded bg-sidebar px-1.5 py-0.5 text-text-muted">
                     trigger: {lastRun.trigger}

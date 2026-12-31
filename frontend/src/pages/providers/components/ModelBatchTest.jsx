@@ -1,6 +1,11 @@
 import { useState, useEffect, useRef, useCallback, useMemo } from "react";
 import PropTypes from "prop-types";
-import { Button } from "@/shared/components";
+import { Button, ConfirmModal } from "@/shared/components";
+import {
+  classifyModelTestState,
+  containsPaidLiveProbes,
+  formatBatchScopeLabel,
+} from "@/shared/utils/modelTestStatus";
 
 const POLL_INTERVAL_MS = 2000;
 
@@ -27,21 +32,18 @@ function formatElapsed(ms) {
 
 // ── ModelBatchTest ─────────────────────────────────────────────
 // Batch-tests a list of models with controlled concurrency.
-// Props:
-//   models: [{ id, fullModel, kind, isFree }]
-//   disabled: true when testing is unavailable (e.g. no connections)
-//   testResults: { [modelId]: "ok" | "error" | "deprecated" | "not_configured" }
-//   onResult(modelId, status): "testing" | "ok" | "error" | "deprecated" | "not_configured"
-//   onBatchActiveChange(active): called when a batch starts/finishes
 export default function ModelBatchTest({
   models,
   disabled,
   disabledReason,
   testResults,
+  testDetails,
   onResult,
   onBatchActiveChange,
+  onBatchStart,
   onBatchEnd,
   scopeLocked,
+  scopeLabel,
   retryTimeoutModels = [],
   onShowWorking,
   onDisableFailed,
@@ -56,6 +58,7 @@ export default function ModelBatchTest({
   const [rawReport, setRawReport] = useState(null);
   const [reportExpanded, setReportExpanded] = useState(false);
   const [reportDismissed, setReportDismissed] = useState(false);
+  const [pendingPaidConfirm, setPendingPaidConfirm] = useState(null);
   const sseAbortRef = useRef(null);
   const pollRef = useRef(null);
   const fallbackRef = useRef(null);
@@ -64,10 +67,12 @@ export default function ModelBatchTest({
   const startAbortRef = useRef(null);
   const onResultRef = useRef(onResult);
   const onBatchActiveChangeRef = useRef(onBatchActiveChange);
+  const onBatchStartRef = useRef(onBatchStart);
   const onBatchEndRef = useRef(onBatchEnd);
   const endedJobsRef = useRef(new Set());
   onResultRef.current = onResult;
   onBatchActiveChangeRef.current = onBatchActiveChange;
+  onBatchStartRef.current = onBatchStart;
   onBatchEndRef.current = onBatchEnd;
 
   const lastReport = useMemo(
@@ -103,10 +108,13 @@ export default function ModelBatchTest({
     const changedResults = snapshot.results
       || (snapshot.recentResults?.length ? snapshot.recentResults : (snapshot.latestResult ? [snapshot.latestResult] : []));
     for (const r of changedResults) {
-      if (r.status === "passed") onResultRef.current?.(r.modelId, "ok");
-      else if (r.status === "failed" || r.status === "timeout") onResultRef.current?.(r.modelId, "error");
-      else if (r.status === "deprecated" || r.status === "not_configured") onResultRef.current?.(r.modelId, r.status);
-      else if (r.status === "testing") onResultRef.current?.(r.modelId, "testing");
+      if (r.status === "passed") onResultRef.current?.(r.modelId, "ok", r);
+      else if (r.status === "failed" || r.status === "timeout") onResultRef.current?.(r.modelId, "error", r);
+      else if (r.status === "deprecated" || r.status === "not_configured" || r.status === "not_applicable") {
+        onResultRef.current?.(r.modelId, r.status, r);
+      } else if (r.status === "testing") {
+        onResultRef.current?.(r.modelId, "testing", r);
+      }
     }
     const isFinished = snapshot.status === "done" || snapshot.status === "cancelled";
     setJob((j) => (j ? {
@@ -136,14 +144,13 @@ export default function ModelBatchTest({
     try {
       const res = await fetch(`/api/models/test-batch/${encodeURIComponent(jobId)}`, { cache: "no-store" });
       if (res.status === 404 || res.status === 410) {
-        // Jobs expire after 30 minutes. Without this the interval polls a dead
-        // id forever and the controls stay stuck in "Testing...".
         stopTransports();
         activeRef.current = false;
         if (!mountedRef.current) return;
         onBatchActiveChangeRef.current?.(false);
         setJob((current) => (current ? { ...current, finished: true, status: "expired" } : current));
         setBatchError("This test job expired before it finished. Results are incomplete — run the test again.");
+        onBatchEndRef.current?.({ jobId, status: "expired", aborted: true, results: [] });
         return;
       }
       if (!res.ok) return;
@@ -155,7 +162,7 @@ export default function ModelBatchTest({
 
   const startPolling = useCallback((jobId) => {
     if (pollRef.current) clearInterval(pollRef.current);
-    pollSnapshot(jobId); // don't wait a full interval for the first snapshot
+    pollSnapshot(jobId);
     pollRef.current = setInterval(() => {
       if (!activeRef.current) { clearInterval(pollRef.current); pollRef.current = null; return; }
       pollSnapshot(jobId);
@@ -174,7 +181,6 @@ export default function ModelBatchTest({
       startPolling(jobId);
     };
 
-    // Fallback to polling if SSE doesn't deliver an event promptly.
     fallbackRef.current = setTimeout(() => {
       fallbackRef.current = null;
       fallbackToPolling();
@@ -285,11 +291,12 @@ export default function ModelBatchTest({
     return () => { active = false; };
   }, [applySnapshot, subscribe]);
 
-  const startBatch = useCallback(async (entries) => {
+  const executeStartBatch = useCallback(async (entries) => {
     if (activeRef.current || entries.length === 0) return;
     setBatchError("");
     activeRef.current = true;
     onBatchActiveChangeRef.current?.(true);
+    onBatchStartRef.current?.(entries);
     setJob({ jobId: null, summary: null, current: null, startedAt: Date.now(), elapsedMs: 0, finished: false, status: "running" });
     startAbortRef.current?.abort();
     const controller = new AbortController();
@@ -316,23 +323,43 @@ export default function ModelBatchTest({
       activeRef.current = false;
       onBatchActiveChangeRef.current?.(false);
       setJob(null);
+      onBatchEndRef.current?.({ aborted: true, status: "error", error: e.message, results: [] });
     }
   }, [subscribe, timeoutMs, concurrency]);
 
-  const scopedModels = (s) => {
+  const startBatch = useCallback((entries, label = "batch test") => {
+    if (activeRef.current || entries.length === 0) return;
+    const paidInfo = containsPaidLiveProbes(entries);
+    if (paidInfo.hasPaid) {
+      setPendingPaidConfirm({ entries, label, info: paidInfo });
+      return;
+    }
+    void executeStartBatch(entries);
+  }, [executeStartBatch]);
+
+  const scopedModels = useCallback((s) => {
     if (s === "free") return models.filter((m) => m.isFree);
     if (s === "paid") return models.filter((m) => !m.isFree);
     return models;
-  };
+  }, [models]);
 
-  const handleTestAll = () => startBatch(scopedModels(scope));
+  const activeScopeModels = useMemo(() => scopedModels(scope), [scopedModels, scope]);
 
-  const isFailedStatus = (status) => status === "error" || status === "deprecated";
+  const { failedEntries, inconclusiveEntries } = useMemo(() => {
+    const failed = [];
+    const inconclusive = [];
+    for (const m of activeScopeModels) {
+      const detail = testDetails?.[m.id] || testDetails?.[m.fullModel] || testResults?.[m.id] || testResults?.[m.fullModel];
+      const info = classifyModelTestState(detail);
+      if (info.isConfirmedFailure) failed.push(m);
+      else if (info.isInconclusive || info.isAuthQuota) inconclusive.push(m);
+    }
+    return { failedEntries: failed, inconclusiveEntries: inconclusive };
+  }, [activeScopeModels, testDetails, testResults]);
 
-  const handleRetryFailed = () => {
-    const failed = scopedModels(scope).filter((m) => isFailedStatus(testResults?.[m.id]));
-    startBatch(failed);
-  };
+  const handleTestAll = () => startBatch(activeScopeModels, "Test all");
+  const handleRetryFailed = () => startBatch(failedEntries, "Retry failed");
+  const handleRetryInconclusive = () => startBatch(inconclusiveEntries, "Retry inconclusive");
 
   const sendJobControl = async (action) => {
     const jobId = job?.jobId;
@@ -348,13 +375,14 @@ export default function ModelBatchTest({
     }
   };
 
-  const failedCount = scopedModels(scope).filter((m) => isFailedStatus(testResults?.[m.id])).length;
   const active = !!job && !job.finished;
+  const isPaused = job?.status === "paused" || job?.status === "pausing";
   const canControl = active && !!job.jobId;
   const retryableTimeoutModels = useMemo(() => {
     const modelsById = new Map(retryTimeoutModels.map((entry) => [entry.fullModel, entry]));
     return (lastReport?.timeoutModels || []).map((fullModel) => modelsById.get(fullModel)).filter(Boolean);
   }, [lastReport, retryTimeoutModels]);
+
   const summary = job?.summary;
   const done = summary
     ? (summary.passed + summary.failed + summary.skipped + summary.cancelled
@@ -362,6 +390,15 @@ export default function ModelBatchTest({
     : 0;
   const total = summary?.total ?? 0;
   const pct = total > 0 ? Math.round((done / total) * 100) : 0;
+
+  const summaryConfirmedFailed = summary?.confirmedFailed ?? summary?.failed ?? 0;
+  const summaryAuthIssues = summary?.authIssues ?? 0;
+  const summaryInconclusive = summary?.inconclusive ?? summary?.timeout ?? 0;
+
+  const scopeBadgeText = scopeLabel || formatBatchScopeLabel(scope, activeScopeModels.length, scopeLocked);
+  const confirmedFailedReportCount = Array.isArray(lastReport?.confirmedFailedModels)
+    ? lastReport.confirmedFailedModels.length
+    : (Array.isArray(lastReport?.failedModels) ? lastReport.failedModels.length : (lastReport?.confirmedFailedCount || 0));
 
   return (
     <div className="mb-4 rounded-lg border border-border bg-sidebar/30 px-3 py-2.5">
@@ -379,10 +416,24 @@ export default function ModelBatchTest({
             <option value="paid">Paid only</option>
           </select>
         )}
-        <Button onClick={handleTestAll} disabled={active || disabled || scopedModels(scope).length === 0} variant="secondary">
-          <span className="material-symbols-outlined text-sm mr-1">science</span>
-          {active ? (job.status === "paused" || job.status === "pausing" ? "Paused" : "Testing...") : `Test all (${scopedModels(scope).length})`}
+        <Button
+          onClick={handleTestAll}
+          disabled={active || disabled || activeScopeModels.length === 0}
+          variant={active && !isPaused ? "primary" : "secondary"}
+        >
+          <span
+            className={`material-symbols-outlined text-sm mr-1 ${active && !isPaused ? "motion-safe:animate-spin text-blue-400" : ""}`}
+          >
+            {active && !isPaused ? "progress_activity" : "science"}
+          </span>
+          {active ? (isPaused ? "Paused" : "Testing...") : `Test all (${activeScopeModels.length})`}
         </Button>
+        <span
+          className="text-[11px] px-2 py-1 rounded-md border border-border bg-background/70 text-text-muted"
+          title="Models targeted when starting a batch run"
+        >
+          {scopeBadgeText}
+        </span>
         <select
           value={String(timeoutMs)}
           onChange={(e) => setTimeoutMs(e.target.value)}
@@ -409,16 +460,22 @@ export default function ModelBatchTest({
           <option value="6">x6 parallel</option>
           <option value="10">x10 parallel</option>
         </select>
-        {failedCount > 0 && !active && (
+        {failedEntries.length > 0 && !active && (
           <Button onClick={handleRetryFailed} disabled={disabled} variant="ghost">
             <span className="material-symbols-outlined text-sm mr-1">refresh</span>
-            Retry failed ({failedCount})
+            Retry failed ({failedEntries.length})
           </Button>
         )}
-        {canControl && job.status !== "stopping" && job.status !== "paused" && job.status !== "pausing" && (
+        {inconclusiveEntries.length > 0 && !active && (
+          <Button onClick={handleRetryInconclusive} disabled={disabled} variant="ghost">
+            <span className="material-symbols-outlined text-sm mr-1">help</span>
+            Retry inconclusive ({inconclusiveEntries.length})
+          </Button>
+        )}
+        {canControl && job.status !== "stopping" && !isPaused && (
           <Button onClick={() => sendJobControl("pause")} variant="ghost">Pause</Button>
         )}
-        {canControl && job.status !== "stopping" && (job.status === "paused" || job.status === "pausing") && (
+        {canControl && job.status !== "stopping" && isPaused && (
           <Button onClick={() => sendJobControl("resume")} variant="ghost">Resume</Button>
         )}
         {canControl && job.status !== "stopping" && (
@@ -431,7 +488,7 @@ export default function ModelBatchTest({
           <span className="text-xs text-text-muted">Stopping…</span>
         )}
         {active && summary && (
-          <span className="text-xs text-text-muted ml-auto">
+          <span className="text-xs text-text-muted ml-auto tabular-nums">
             {done} / {total} ({pct}%) · {formatElapsed(job.elapsedMs || 0)}
           </span>
         )}
@@ -439,18 +496,53 @@ export default function ModelBatchTest({
 
       {active && summary && (
         <div className="mt-2.5">
-          <div className="h-1.5 rounded-full bg-background overflow-hidden">
-            <div className="h-full rounded-full bg-primary transition-all" style={{ width: `${pct}%` }} />
+          <div
+            className="h-1.5 rounded-full bg-background overflow-hidden flex"
+            role="progressbar"
+            aria-valuemin={0}
+            aria-valuemax={100}
+            aria-valuenow={pct}
+            aria-label={`Batch test progress ${pct}%`}
+          >
+            {total > 0 && (
+              <>
+                <div className="h-full bg-green-500 transition-[width] duration-300 motion-reduce:transition-none" style={{ width: `${(summary.passed / total) * 100}%` }} />
+                <div className="h-full bg-red-500 transition-[width] duration-300 motion-reduce:transition-none" style={{ width: `${(summaryConfirmedFailed / total) * 100}%` }} />
+                <div className="h-full bg-amber-500 transition-[width] duration-300 motion-reduce:transition-none" style={{ width: `${(summaryAuthIssues / total) * 100}%` }} />
+                <div className="h-full bg-indigo-500 transition-[width] duration-300 motion-reduce:transition-none" style={{ width: `${(summaryInconclusive / total) * 100}%` }} />
+              </>
+            )}
           </div>
-          <div className="mt-1.5 flex flex-wrap gap-x-3 gap-y-1 text-[11px] text-text-muted">
-            <span>Passed: <b className="text-green-500">{summary.passed}</b></span>
-            <span>Failed: <b className="text-red-500">{summary.failed}</b></span>
-            {summary.timeout > 0 && <span>Timeout: <b className="text-amber-500">{summary.timeout}</b></span>}
-            {summary.deprecated > 0 && <span>Deprecated: <b className="text-amber-500">{summary.deprecated}</b></span>}
-            {summary.notConfigured > 0 && <span>Not configured: <b className="text-text-muted">{summary.notConfigured}</b></span>}
-            {summary.notApplicable > 0 && <span>Not applicable: <b className="text-text-muted">{summary.notApplicable}</b></span>}
+          <div className="mt-1.5 flex flex-wrap gap-x-3 gap-y-1 text-[11px] text-text-muted" aria-live="polite">
+            <span className="inline-flex items-center gap-1 text-green-500">
+              <span className="material-symbols-outlined text-[13px]" aria-hidden="true">check_circle</span>
+              Working: <b>{summary.passed}</b>
+            </span>
+            <span className="inline-flex items-center gap-1 text-red-500">
+              <span className="material-symbols-outlined text-[13px]" aria-hidden="true">cancel</span>
+              Confirmed failed: <b>{summaryConfirmedFailed}</b>
+            </span>
+            {summaryAuthIssues > 0 && (
+              <span className="inline-flex items-center gap-1 text-amber-500">
+                <span className="material-symbols-outlined text-[13px]" aria-hidden="true">warning</span>
+                Auth/Quota: <b>{summaryAuthIssues}</b>
+              </span>
+            )}
+            {summaryInconclusive > 0 && (
+              <span className="inline-flex items-center gap-1 text-indigo-400">
+                <span className="material-symbols-outlined text-[13px]" aria-hidden="true">help</span>
+                Inconclusive: <b>{summaryInconclusive}</b>
+              </span>
+            )}
+            {summary.notConfigured > 0 && <span>No connection: <b>{summary.notConfigured}</b></span>}
+            {summary.notApplicable > 0 && <span>Not applicable: <b>{summary.notApplicable}</b></span>}
             {summary.cancelled > 0 && <span>Cancelled: <b>{summary.cancelled}</b></span>}
-            {summary.testing > 0 && <span>Testing: <b>{summary.testing}</b></span>}
+            {summary.testing > 0 && (
+              <span className="inline-flex items-center gap-1 text-blue-400">
+                <span className="material-symbols-outlined text-[13px] motion-safe:animate-spin" aria-hidden="true">progress_activity</span>
+                Testing: <b>{summary.testing}</b>
+              </span>
+            )}
             <span>Pending: <b>{summary.pending}</b></span>
             {job.current && <span className="truncate max-w-full">Current: <code className="font-mono">{job.current}</code></span>}
           </div>
@@ -459,9 +551,15 @@ export default function ModelBatchTest({
 
       {job?.finished && summary && (
         <p className="mt-2 text-[11px] text-text-muted">
-          Finished in {formatElapsed(job.elapsedMs || 0)} — {summary.passed} passed, {summary.failed} failed
-          {summary.timeout > 0 && ` (${summary.timeout} timeout)`}
-          {summary.deprecated > 0 && ` (${summary.deprecated} deprecated)`}
+          Finished in {formatElapsed(job.elapsedMs || 0)} —{" "}
+          <span className="text-green-500 font-medium">{summary.passed} working</span>,{" "}
+          <span className="text-red-500 font-medium">{summaryConfirmedFailed} confirmed failed</span>
+          {summaryAuthIssues > 0 && (
+            <>, <span className="text-amber-500 font-medium">{summaryAuthIssues} auth/quota</span></>
+          )}
+          {summaryInconclusive > 0 && (
+            <>, <span className="text-indigo-400 font-medium">{summaryInconclusive} inconclusive</span></>
+          )}
           {summary.notConfigured > 0 && `, ${summary.notConfigured} not configured`}
           {summary.notApplicable > 0 && `, ${summary.notApplicable} not applicable`}
           {summary.cancelled > 0 && `, ${summary.cancelled} cancelled`} out of {summary.total}.
@@ -473,32 +571,45 @@ export default function ModelBatchTest({
           <div className="flex flex-wrap items-center gap-2">
             <strong className="mr-auto">Last Test Report</strong>
             <span>{lastReport.total} tested</span>
-            <span className="text-green-500">{lastReport.workingCount} working</span>
-            <span className="text-red-500">{lastReport.failedCount} failed</span>
-            <span className="text-amber-500">{lastReport.timeoutCount} timeout</span>
-            {(lastReport.deprecatedCount || 0) > 0 && <span className="text-amber-500">{lastReport.deprecatedCount} deprecated</span>}
-            {(lastReport.notConfiguredCount || 0) > 0 && <span className="text-text-muted">{lastReport.notConfiguredCount} not configured</span>}
+            <span className="inline-flex items-center gap-0.5 text-green-500">
+              <span className="material-symbols-outlined text-[13px]" aria-hidden="true">check_circle</span>
+              {lastReport.workingCount} working
+            </span>
+            <span className="inline-flex items-center gap-0.5 text-red-500">
+              <span className="material-symbols-outlined text-[13px]" aria-hidden="true">cancel</span>
+              {confirmedFailedReportCount} confirmed failed
+            </span>
+            {(lastReport.inconclusiveCount || 0) > 0 && (
+              <span className="inline-flex items-center gap-0.5 text-indigo-400">
+                <span className="material-symbols-outlined text-[13px]" aria-hidden="true">help</span>
+                {lastReport.inconclusiveCount} inconclusive
+              </span>
+            )}
+            {(lastReport.timeoutCount || 0) > 0 && (
+              <span className="text-indigo-400">{lastReport.timeoutCount} timeout</span>
+            )}
+            {(lastReport.deprecatedCount || 0) > 0 && (
+              <span className="text-red-400">{lastReport.deprecatedCount} deprecated</span>
+            )}
+            {(lastReport.notConfiguredCount || 0) > 0 && (
+              <span className="text-text-muted">{lastReport.notConfiguredCount} not configured</span>
+            )}
             <button type="button" onClick={() => setReportDismissed(true)} aria-label="Dismiss last test report" className="text-text-muted hover:text-primary">×</button>
           </div>
           <div className="mt-2 flex flex-wrap gap-2">
             {onShowWorking && <Button onClick={onShowWorking} variant="ghost">Show Working ({lastReport.workingCount})</Button>}
-            {onDisableFailed && (() => {
-              const confirmedFailedCount = Array.isArray(lastReport.failedModels)
-                ? lastReport.failedModels.length
-                : (lastReport.failedCount || 0);
-              return (
-                <Button onClick={() => onDisableFailed(lastReport)} disabled={!confirmedFailedCount} variant="ghost">
-                  Disable Failed ({confirmedFailedCount})
-                </Button>
-              );
-            })()}
+            {onDisableFailed && (
+              <Button onClick={() => onDisableFailed(lastReport)} disabled={!confirmedFailedReportCount} variant="ghost">
+                Disable Confirmed Failed ({confirmedFailedReportCount})
+              </Button>
+            )}
             {retryableTimeoutModels.length > 0 && (
               <Button
-                onClick={() => startBatch(retryableTimeoutModels)}
+                onClick={() => startBatch(retryableTimeoutModels, "Retry timeouts")}
                 disabled={!retryableTimeoutModels.length || active}
                 variant="ghost"
               >
-                Retry Timeouts
+                Retry Timeouts ({retryableTimeoutModels.length})
               </Button>
             )}
             <button type="button" onClick={() => setReportExpanded((expanded) => !expanded)} className="px-2 text-text-muted hover:text-primary">
@@ -510,7 +621,8 @@ export default function ModelBatchTest({
               {(lastReport.providers || []).map((provider) => (
                 <div key={provider.provider} className="text-text-muted">
                   <span className="font-medium text-text-main">{provider.provider}</span>
-                  {" · "}{provider.passed} passed · {provider.failed} failed · {provider.timeout} timeout
+                  {" · "}{provider.passed} working · {provider.failed} failed
+                  {provider.timeout > 0 && ` · ${provider.timeout} timeout`}
                   {provider.deprecated > 0 && ` · ${provider.deprecated} deprecated`}
                   {provider.notConfigured > 0 && ` · ${provider.notConfigured} not configured`}
                 </div>
@@ -525,8 +637,41 @@ export default function ModelBatchTest({
         </section>
       )}
 
-      {batchError && <p className="mt-2 text-xs text-red-500 break-words">{batchError}</p>}
+      {batchError && (
+        <div className="mt-2 flex flex-wrap items-center gap-2 text-xs text-red-500">
+          <span className="material-symbols-outlined text-sm shrink-0" aria-hidden="true">error</span>
+          <span className="break-words mr-auto">{batchError}</span>
+          {!active && activeScopeModels.length > 0 && (
+            <Button size="sm" variant="ghost" onClick={handleTestAll}>
+              Retry
+            </Button>
+          )}
+        </div>
+      )}
       {disabled && <p className="mt-2 text-[11px] text-text-muted">{disabledReason || "Add a connection for this provider to enable testing."}</p>}
+
+      <ConfirmModal
+        isOpen={!!pendingPaidConfirm}
+        onClose={() => setPendingPaidConfirm(null)}
+        onConfirm={() => {
+          const entriesToRun = pendingPaidConfirm?.entries || [];
+          setPendingPaidConfirm(null);
+          void executeStartBatch(entriesToRun);
+        }}
+        title="Confirm Live Paid Probes"
+        variant="primary"
+        confirmText={`Run ${pendingPaidConfirm?.entries?.length || 0} Probe(s)`}
+        cancelText="Cancel"
+        message={
+          pendingPaidConfirm
+            ? `This ${pendingPaidConfirm.label} includes ${pendingPaidConfirm.info.paidCount} non-free model(s)${
+                pendingPaidConfirm.info.paidMediaCount > 0
+                  ? ` (including ${pendingPaidConfirm.info.paidMediaCount} media probe(s))`
+                  : ""
+              }. Sending live probes may incur upstream provider usage charges. Continue?`
+            : ""
+        }
+      />
     </div>
   );
 }
@@ -541,11 +686,15 @@ ModelBatchTest.propTypes = {
   disabled: PropTypes.bool,
   disabledReason: PropTypes.string,
   testResults: PropTypes.object,
+  testDetails: PropTypes.object,
   onResult: PropTypes.func.isRequired,
   onBatchActiveChange: PropTypes.func,
+  onBatchStart: PropTypes.func,
   onBatchEnd: PropTypes.func,
   scopeLocked: PropTypes.bool,
+  scopeLabel: PropTypes.string,
   retryTimeoutModels: PropTypes.array,
   onShowWorking: PropTypes.func,
   onDisableFailed: PropTypes.func,
 };
+

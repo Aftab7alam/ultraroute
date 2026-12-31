@@ -77,6 +77,9 @@ pub struct BatchSummary {
     pub testing: usize,
     pub passed: usize,
     pub failed: usize,
+    pub confirmed_failed: usize,
+    pub inconclusive: usize,
+    pub auth_issues: usize,
     pub skipped: usize,
     pub cancelled: usize,
     pub timeout: usize,
@@ -86,7 +89,29 @@ pub struct BatchSummary {
 }
 
 impl BatchSummary {
-    fn add_status(&mut self, status: &str, delta: isize) {
+    fn is_record_inconclusive(status: &str, inconclusive: bool, error_code: Option<&str>) -> bool {
+        inconclusive
+            || matches!(
+                status,
+                "timeout" | "not_configured" | "not_applicable" | "cancelled"
+            )
+            || error_code.map(is_inconclusive_code).unwrap_or(false)
+    }
+
+    fn is_auth_issue_code(error_code: Option<&str>) -> bool {
+        matches!(
+            error_code,
+            Some("auth" | "billing" | "rate_limited" | "not_configured")
+        )
+    }
+
+    fn add_record_delta(
+        &mut self,
+        status: &str,
+        inconclusive: bool,
+        error_code: Option<&str>,
+        delta: isize,
+    ) {
         let apply = |field: &mut usize| {
             if delta < 0 {
                 *field = field.saturating_sub((-delta) as usize);
@@ -96,19 +121,43 @@ impl BatchSummary {
         };
         match status {
             "passed" => apply(&mut self.passed),
-            "failed" => apply(&mut self.failed),
+            "failed" => {
+                apply(&mut self.failed);
+                if Self::is_auth_issue_code(error_code) {
+                    apply(&mut self.auth_issues);
+                }
+                if Self::is_record_inconclusive(status, inconclusive, error_code) {
+                    apply(&mut self.inconclusive);
+                } else {
+                    apply(&mut self.confirmed_failed);
+                }
+            }
             "timeout" => {
                 apply(&mut self.timeout);
                 apply(&mut self.failed);
+                apply(&mut self.inconclusive);
             }
-            "not_applicable" => apply(&mut self.not_applicable),
-            "not_configured" => apply(&mut self.not_configured),
+            "not_applicable" => {
+                apply(&mut self.not_applicable);
+                apply(&mut self.inconclusive);
+            }
+            "not_configured" => {
+                apply(&mut self.not_configured);
+                if Self::is_auth_issue_code(error_code) {
+                    apply(&mut self.auth_issues);
+                }
+                apply(&mut self.inconclusive);
+            }
             "deprecated" => {
                 apply(&mut self.deprecated);
                 apply(&mut self.failed);
+                apply(&mut self.confirmed_failed);
             }
             "skipped" => apply(&mut self.skipped),
-            "cancelled" => apply(&mut self.cancelled),
+            "cancelled" => {
+                apply(&mut self.cancelled);
+                apply(&mut self.inconclusive);
+            }
             "testing" => apply(&mut self.testing),
             _ => apply(&mut self.pending),
         }
@@ -120,7 +169,7 @@ impl BatchSummary {
             ..Default::default()
         };
         for r in results {
-            s.add_status(&r.status, 1);
+            s.add_record_delta(&r.status, r.inconclusive, r.error_code.as_deref(), 1);
         }
         s
     }
@@ -152,6 +201,7 @@ pub struct BatchResultRecord {
 pub(crate) struct AutoFinishContext {
     settings: AutoTestSettings,
     disabled_before: Map<String, Value>,
+    provider_conn_revisions: HashMap<String, Vec<(String, String)>>,
     started_at_iso: String,
     trigger: String,
 }
@@ -329,19 +379,31 @@ fn apply_record_patch(inner: &mut BatchJobInner, model: &str, new_rec: BatchResu
     let Some(&idx) = inner.index_by_model.get(model) else {
         return false;
     };
-    let prev_status = inner.results[idx].status.clone();
+    let prev = inner.results[idx].clone();
     let next_status = new_rec.status.clone();
+    let next_inc = new_rec.inconclusive;
+    let next_code = new_rec.error_code.clone();
     inner.results[idx] = new_rec;
-    if prev_status != next_status {
-        inner.summary.add_status(&prev_status, -1);
-        inner.summary.add_status(&next_status, 1);
-        if next_status == "testing" {
-            if !inner.testing_models.iter().any(|m| m == model) {
-                inner.testing_models.push(model.to_string());
-            }
-        } else {
-            inner.testing_models.retain(|m| m != model);
+    if prev.status != next_status || prev.inconclusive != next_inc || prev.error_code != next_code {
+        inner.summary.add_record_delta(
+            &prev.status,
+            prev.inconclusive,
+            prev.error_code.as_deref(),
+            -1,
+        );
+        inner.summary.add_record_delta(
+            &next_status,
+            next_inc,
+            next_code.as_deref(),
+            1,
+        );
+    }
+    if next_status == "testing" {
+        if !inner.testing_models.iter().any(|m| m == model) {
+            inner.testing_models.push(model.to_string());
         }
+    } else {
+        inner.testing_models.retain(|m| m != model);
     }
     true
 }
@@ -573,6 +635,8 @@ pub fn build_report(
         "workingCount": working_count,
         "passed": working_count,
         "failedCount": failed_count,
+        "confirmedFailedCount": failed_models.len(),
+        "inconclusiveCount": inconclusive_models.len(),
         "failed": failed_count + timeout_count,
         "timeoutCount": timeout_count,
         "notApplicableCount": not_applicable_count,
@@ -587,6 +651,7 @@ pub fn build_report(
         "stopped": stopping,
         "providers": providers,
         "errorCategories": error_categories,
+        "confirmedFailedModels": failed_models,
         "failedModels": failed_models,
         "inconclusiveModels": inconclusive_models,
         "timeoutModels": timeout_models,
@@ -2392,6 +2457,30 @@ fn disabled_key_set(map: &Map<String, Value>) -> HashSet<String> {
     set
 }
 
+fn snapshot_connection_revisions(
+    registry: &ProviderRegistry,
+    connections: &[Value],
+) -> HashMap<String, Vec<(String, String)>> {
+    let mut map: HashMap<String, Vec<(String, String)>> = HashMap::new();
+    for c in connections {
+        if c.get("isActive").and_then(|v| v.as_bool()) == Some(false) {
+            continue;
+        }
+        let pid = c.get("provider").and_then(|v| v.as_str()).unwrap_or("").trim();
+        if pid.is_empty() {
+            continue;
+        }
+        let cid = c.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let updated = c.get("updatedAt").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let norm = registry.normalize_id(pid);
+        map.entry(norm).or_default().push((cid, updated));
+    }
+    for list in map.values_mut() {
+        list.sort();
+    }
+    map
+}
+
 async fn apply_auto_test_outcome(
     state: &AppState,
     ctx: &AutoFinishContext,
@@ -2404,6 +2493,9 @@ async fn apply_auto_test_outcome(
     let disabled_after = normalize_grouped_model_map(disabled_rows);
     let before_set = disabled_key_set(&ctx.disabled_before);
     let after_set = disabled_key_set(&disabled_after);
+
+    let current_conns = state.db.list_connections().await.unwrap_or_default();
+    let current_revs = snapshot_connection_revisions(&state.registry, &current_conns);
 
     let results: Vec<BatchResultRecord> = snapshot
         .get("results")
@@ -2442,8 +2534,11 @@ async fn apply_auto_test_outcome(
     let latest_settings = load_auto_test_settings(state).await;
     let mut streaks = latest_settings.failure_streaks.clone();
     let mut to_disable: HashMap<String, BTreeSet<String>> = HashMap::new();
+    let mut disable_details: Vec<(String, Value)> = Vec::new();
     let mut to_enable: HashMap<String, BTreeSet<String>> = HashMap::new();
+    let mut stale_skipped_providers: BTreeSet<String> = BTreeSet::new();
     let mut run_keys = HashSet::new();
+    let now_iso = Utc::now().to_rfc3339();
 
     for r in &results {
         let Some((alias, id)) = r.model_id.split_once('/') else {
@@ -2493,6 +2588,14 @@ async fn apply_auto_test_outcome(
             continue;
         }
 
+        // Guard against stale results when active provider connections changed mid-run.
+        let before_rev = ctx.provider_conn_revisions.get(&provider_id);
+        let after_rev = current_revs.get(&provider_id);
+        if before_rev != after_rev {
+            stale_skipped_providers.insert(alias.to_string());
+            continue;
+        }
+
         let next = streaks.get(&streak_key).copied().unwrap_or(0) + 1;
         streaks.insert(streak_key, next.min(1000));
         if next < ctx.settings.disable_after_failures {
@@ -2507,6 +2610,18 @@ async fn apply_auto_test_outcome(
             .entry(alias.to_string())
             .or_default()
             .insert(id.to_string());
+        disable_details.push((
+            key_a,
+            json!({
+                "reason": format!("Auto-disabled after confirmed {} failure", err_code),
+                "errorCode": err_code,
+                "errorMessage": r.error_message,
+                "disabledAt": now_iso,
+                "source": "auto_test",
+                "connectionId": r.connection_id,
+                "connectionName": r.connection_name,
+            }),
+        ));
     }
 
     let mut disabled_count = 0usize;
@@ -2526,12 +2641,24 @@ async fn apply_auto_test_outcome(
             mutated_catalog = true;
         }
     }
+    if !disable_details.is_empty() {
+        let _ = state
+            .db
+            .kv_set_many("disabledModelDetails", &disable_details)
+            .await;
+    }
     for (prov, ids) in to_enable {
         let list: Vec<String> = ids.into_iter().collect();
         if list.is_empty() {
             continue;
         }
         re_enabled_count += list.len();
+        for mid in &list {
+            let _ = state
+                .db
+                .kv_delete("disabledModelDetails", &format!("{prov}/{mid}"))
+                .await;
+        }
         if mutate_grouped_scope(state, "disabledModels", &prov, list, "enable")
             .await
             .is_ok()
@@ -2557,12 +2684,15 @@ async fn apply_auto_test_outcome(
         "total": report.get("total").and_then(|v| v.as_u64()).unwrap_or(0),
         "passed": report.get("workingCount").and_then(|v| v.as_u64()).unwrap_or(0),
         "failed": report.get("failedCount").and_then(|v| v.as_u64()).unwrap_or(0),
+        "confirmedFailed": report.get("confirmedFailedCount").and_then(|v| v.as_u64()).unwrap_or(0),
+        "inconclusive": report.get("inconclusiveCount").and_then(|v| v.as_u64()).unwrap_or(0),
         "timeout": report.get("timeoutCount").and_then(|v| v.as_u64()).unwrap_or(0),
         "notConfigured": report.get("notConfiguredCount").and_then(|v| v.as_u64()).unwrap_or(0),
         "notApplicable": report.get("notApplicableCount").and_then(|v| v.as_u64()).unwrap_or(0),
         "disabled": disabled_count,
         "reEnabled": re_enabled_count,
         "circuitBrokenProviders": circuit_broken.into_iter().collect::<Vec<_>>(),
+        "staleSkippedProviders": stale_skipped_providers.into_iter().collect::<Vec<_>>(),
     });
 
     let mut next_settings = latest_settings;
@@ -2633,6 +2763,8 @@ pub async fn run_auto_test(state: &AppState, trigger: &str) -> Result<Value, (St
     let disabled_before = normalize_grouped_model_map(
         state.db.kv_get_all("disabledModels").await.unwrap_or_default(),
     );
+    let conns_before = state.db.list_connections().await.unwrap_or_default();
+    let provider_conn_revisions = snapshot_connection_revisions(&state.registry, &conns_before);
     let started_at_iso = Utc::now().to_rfc3339();
     let total = entries.len();
     let next_run_at = if settings.enabled {
@@ -2655,6 +2787,7 @@ pub async fn run_auto_test(state: &AppState, trigger: &str) -> Result<Value, (St
     let ctx = AutoFinishContext {
         settings: settings.clone(),
         disabled_before,
+        provider_conn_revisions,
         started_at_iso: started_at_iso.clone(),
         trigger: trigger.to_string(),
     };

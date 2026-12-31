@@ -519,6 +519,42 @@ pub async fn connection_models(State(state): State<AppState>, Path(id): Path<Str
     }
 }
 
+pub(crate) fn classify_connection_diagnosis(
+    status_code: Option<u16>,
+    err_msg: Option<&str>,
+    is_timeout: bool,
+    is_connect: bool,
+    is_config_err: bool,
+) -> Option<Value> {
+    if status_code.map(|c| (200..300).contains(&c)).unwrap_or(false) && err_msg.is_none() {
+        return None;
+    }
+    let msg = err_msg.unwrap_or("Connection test failed");
+    let (dtype, source) = if is_config_err {
+        ("config_error", "local")
+    } else if is_timeout {
+        ("timeout", "local")
+    } else if is_connect {
+        ("network_error", "local")
+    } else if matches!(status_code, Some(401) | Some(403)) {
+        ("auth_error", "upstream")
+    } else if status_code == Some(402) {
+        ("billing_quota", "upstream")
+    } else if status_code == Some(429) {
+        ("rate_limited", "upstream")
+    } else if status_code.is_some() {
+        ("upstream_error", "upstream")
+    } else {
+        ("network_error", "local")
+    };
+    Some(json!({
+        "type": dtype,
+        "source": source,
+        "code": status_code,
+        "message": msg,
+    }))
+}
+
 pub(crate) async fn test_connection_inner(state: &AppState, id: &str) -> (StatusCode, Value) {
     let mut conn = match state.db.get_connection_by_id(id).await {
         Ok(Some(c)) => c,
@@ -534,6 +570,18 @@ pub(crate) async fn test_connection_inner(state: &AppState, id: &str) -> (Status
     };
 
     let provider = conn.get("provider").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let conn_name = conn
+        .get("name")
+        .or_else(|| conn.get("email"))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(&provider)
+        .to_string();
+    let auth_type = conn
+        .get("authType")
+        .and_then(|v| v.as_str())
+        .unwrap_or("apikey")
+        .to_string();
     let api_key = conn.get("apiKey").and_then(|v| v.as_str()).unwrap_or("").to_string();
     let nodes = state.db.list_provider_nodes().await.unwrap_or_default();
     let base_opt = if is_custom_node_provider(&provider) {
@@ -554,14 +602,44 @@ pub(crate) async fn test_connection_inner(state: &AppState, id: &str) -> (Status
             .and_then(|m| m.models_url.clone().or_else(|| m.base_url.clone()))
     };
 
+    let tested_at = chrono::Utc::now().to_rfc3339();
     let Some(base) = base_opt else {
+        let diag = classify_connection_diagnosis(None, Some("No endpoint configured for provider"), false, false, true);
         return (
             StatusCode::OK,
-            json!({ "ok": false, "valid": false, "error": "No endpoint configured for provider" }),
+            json!({
+                "ok": false,
+                "valid": false,
+                "provider": provider,
+                "connectionId": id,
+                "connectionName": conn_name,
+                "authType": auth_type,
+                "latencyMs": 0,
+                "statusCode": Value::Null,
+                "error": "No endpoint configured for provider",
+                "diagnosis": diag,
+                "testedAt": tested_at,
+            }),
         );
     };
     if let Err(msg) = validate_external_url(&base, state.config.allow_private_upstreams) {
-        return (StatusCode::BAD_REQUEST, json!({ "ok": false, "error": msg }));
+        let diag = classify_connection_diagnosis(None, Some(&msg), false, false, true);
+        return (
+            StatusCode::BAD_REQUEST,
+            json!({
+                "ok": false,
+                "valid": false,
+                "provider": provider,
+                "connectionId": id,
+                "connectionName": conn_name,
+                "authType": auth_type,
+                "latencyMs": 0,
+                "statusCode": Value::Null,
+                "error": msg,
+                "diagnosis": diag,
+                "testedAt": tested_at,
+            }),
+        );
     }
 
     let url = normalize_models_url(&base);
@@ -569,27 +647,46 @@ pub(crate) async fn test_connection_inner(state: &AppState, id: &str) -> (Status
     if !api_key.is_empty() {
         req = req.bearer_auth(&api_key);
     }
-    let (ok, err_msg) = match req.send().await {
-        Ok(r) if r.status().is_success() => (true, None),
+    let started = std::time::Instant::now();
+    let (ok, status_code, err_msg, is_timeout, is_connect) = match req.send().await {
+        Ok(r) if r.status().is_success() => {
+            (true, Some(r.status().as_u16()), None, false, false)
+        }
         Ok(r) => {
             let code = r.status().as_u16();
-            if code == 401 || code == 403 {
-                (false, Some("Invalid API key".to_string()))
-            } else {
-                (false, Some(format!("HTTP {code}")))
-            }
+            let msg = match code {
+                401 | 403 => "Invalid API key or unauthorized session".to_string(),
+                402 => "Billing or credit limit reached".to_string(),
+                429 => "Rate limit or quota exceeded".to_string(),
+                _ => format!("HTTP {code}"),
+            };
+            (false, Some(code), Some(msg), false, false)
         }
-        Err(e) => (false, Some(redact_secrets(&e.to_string()))),
+        Err(e) => (
+            false,
+            None,
+            Some(redact_secrets(&e.to_string())),
+            e.is_timeout(),
+            e.is_connect(),
+        ),
     };
+    let latency_ms = started.elapsed().as_millis() as u64;
+    let diagnosis = classify_connection_diagnosis(
+        status_code,
+        err_msg.as_deref(),
+        is_timeout,
+        is_connect,
+        false,
+    );
 
     conn["testStatus"] = Value::String(if ok { "active" } else { "error" }.into());
     conn["lastError"] = err_msg.clone().map(Value::String).unwrap_or(Value::Null);
     conn["lastErrorAt"] = if ok {
         Value::Null
     } else {
-        Value::String(chrono::Utc::now().to_rfc3339())
+        Value::String(tested_at.clone())
     };
-    conn["updatedAt"] = Value::String(chrono::Utc::now().to_rfc3339());
+    conn["updatedAt"] = Value::String(tested_at.clone());
     let _ = state.db.upsert_connection(&conn).await;
     state
         .notify_connection_change("tested", Some(id), Some(&provider))
@@ -597,7 +694,19 @@ pub(crate) async fn test_connection_inner(state: &AppState, id: &str) -> (Status
 
     (
         StatusCode::OK,
-        json!({ "ok": ok, "valid": ok, "error": err_msg, "connectionId": id }),
+        json!({
+            "ok": ok,
+            "valid": ok,
+            "provider": provider,
+            "connectionId": id,
+            "connectionName": conn_name,
+            "authType": auth_type,
+            "latencyMs": latency_ms,
+            "statusCode": status_code,
+            "error": err_msg,
+            "diagnosis": diagnosis,
+            "testedAt": tested_at,
+        }),
     )
 }
 

@@ -125,25 +125,40 @@ async fn resolve_targets(
     let routing_item = state
         .cache
         .get_or_load(&state.db, "proxy:routing_inputs", "v1_models", ttl, || async move {
-            let (combos_res, connections_res, nodes_res, aliases_res) = tokio::join!(
+            const SCOPES: [&str; 3] = ["modelAliases", "disabledModels", "modelBlocks"];
+            let (combos_res, connections_res, nodes_res, scopes_res) = tokio::join!(
                 db.list_combos(),
                 db.list_connections(),
                 db.list_provider_nodes(),
-                db.kv_get_all("modelAliases"),
+                db.kv_get_scopes(&SCOPES),
             );
             let combos = combos_res.map_err(|e| format!("combos: {e}"))?;
             let connections = connections_res.map_err(|e| format!("connections: {e}"))?;
             let nodes = nodes_res.map_err(|e| format!("nodes: {e}"))?;
-            let aliases_map: serde_json::Map<String, Value> = aliases_res
-                .map_err(|e| format!("aliases: {e}"))?
+            let mut scopes = scopes_res.map_err(|e| format!("scopes: {e}"))?;
+            let aliases_map: serde_json::Map<String, Value> = scopes
+                .remove("modelAliases")
+                .unwrap_or_default()
                 .into_iter()
                 .filter(|(_, v)| v.is_string())
                 .collect();
+            let disabled_list: Vec<String> = build_disabled_or_blocked_set(
+                scopes.remove("disabledModels").unwrap_or_default(),
+            )
+            .into_iter()
+            .collect();
+            let blocked_list: Vec<String> = build_disabled_or_blocked_set(
+                scopes.remove("modelBlocks").unwrap_or_default(),
+            )
+            .into_iter()
+            .collect();
             Ok(json!({
                 "combos": combos,
                 "connections": connections,
                 "nodes": nodes,
                 "aliases": aliases_map,
+                "disabled": disabled_list,
+                "blocked": blocked_list,
             }))
         })
         .await
@@ -165,9 +180,31 @@ async fn resolve_targets(
         .get("nodes")
         .and_then(|v| v.as_array())
         .unwrap_or(&empty_arr);
+    let disabled_set: HashSet<String> = routing_item
+        .value
+        .get("disabled")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    let blocked_set: HashSet<String> = routing_item
+        .value
+        .get("blocked")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
 
     let mut targets = Vec::new();
     let mut matched_combo_name = None;
+    let mut skipped_disabled = 0usize;
+    let mut skipped_blocked = 0usize;
 
     fn expand_combo(
         state: &AppState,
@@ -266,6 +303,36 @@ async fn resolve_targets(
             }
         }
         let is_custom = is_custom_node_provider(&provider_id);
+        let meta = state.registry.get(&provider_id);
+
+        let mut candidate_keys = vec![
+            format!("{alias}/{model_id}"),
+            format!("{provider_id}/{model_id}"),
+        ];
+        if let Some(m) = meta {
+            candidate_keys.push(format!("{}/{model_id}", m.alias));
+        }
+        if let Some(node_pfx) = nodes.iter().find_map(|n| {
+            if n.get("id").and_then(|v| v.as_str()) == Some(provider_id.as_str()) {
+                n.get("prefix")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            } else {
+                None
+            }
+        }) {
+            candidate_keys.push(format!("{node_pfx}/{model_id}"));
+        }
+
+        if candidate_keys.iter().any(|k| blocked_set.contains(k)) {
+            skipped_blocked += 1;
+            continue;
+        }
+        if candidate_keys.iter().any(|k| disabled_set.contains(k)) {
+            skipped_disabled += 1;
+            continue;
+        }
 
         let mut matching_conns: Vec<&Value> = connections
             .iter()
@@ -290,7 +357,6 @@ async fn resolve_targets(
             None
         };
 
-        let meta = state.registry.get(&provider_id);
         let default_base = node_base.or_else(|| meta.and_then(|m| m.base_url.clone()));
         let auth_header = meta
             .and_then(|m| m.auth_header.clone())
@@ -367,6 +433,18 @@ async fn resolve_targets(
     }
 
     if targets.is_empty() {
+        if skipped_blocked > 0 && skipped_disabled == 0 {
+            return Err((
+                StatusCode::FORBIDDEN,
+                format!("Model '{raw_model}' is blocked"),
+            ));
+        }
+        if skipped_disabled > 0 || skipped_blocked > 0 {
+            return Err((
+                StatusCode::NOT_FOUND,
+                format!("All target models for '{raw_model}' are disabled or blocked"),
+            ));
+        }
         return Err((
             StatusCode::NOT_FOUND,
             format!("No active connection or allowed upstream found for model '{raw_model}'"),

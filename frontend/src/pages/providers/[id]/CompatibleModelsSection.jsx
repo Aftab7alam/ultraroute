@@ -3,6 +3,7 @@ import PropTypes from "prop-types";
 import { Link } from "react-router-dom";
 import { Button } from "@/shared/components";
 import { classifyModelCategory } from "@/shared/utils/modelEligibility";
+import { classifyModelTestState } from "@/shared/utils/modelTestStatus";
 import ModelBatchTest from "@/pages/providers/components/ModelBatchTest";
 import AddCustomModelModal, { ALL_MODEL_KINDS, KIND_LABELS } from "./AddCustomModelModal";
 
@@ -29,33 +30,32 @@ function toTesterKind(kind) {
   return k;
 }
 
-function CompatibleModelRow({ modelId, fullModel, kind, copied, onCopy, onDeleteAlias, onTest, testStatus, isTesting, isSynced }) {
-  const borderColor = testStatus === "ok"
-    ? "border-green-500/40"
-    : testStatus === "error"
-    ? "border-red-500/40"
-    : "border-border";
-
-  const iconColor = testStatus === "ok"
-    ? "#22c55e"
-    : testStatus === "error"
-    ? "#ef4444"
-    : undefined;
-
+function CompatibleModelRow({ modelId, fullModel, kind, copied, onCopy, onDeleteAlias, onTest, testStatus, testDetail, isTesting, isSynced }) {
+  const semantic = classifyModelTestState(testDetail || testStatus, { isTesting: Boolean(isTesting) });
   const badge = KIND_BADGE_MAP[String(kind || "llm").toLowerCase()] || null;
   const testerHref = `/dashboard/model-tester?model=${encodeURIComponent(fullModel)}&kind=${encodeURIComponent(toTesterKind(kind))}`;
+  const inlineError = (semantic.isConfirmedFailure || semantic.isAuthQuota || semantic.isInconclusive)
+    ? (testDetail?.errorMessage || testDetail?.verdictNote || "")
+    : "";
+  const canRetry = !isTesting && onTest && (semantic.isConfirmedFailure || semantic.isAuthQuota || semantic.isInconclusive);
 
   return (
-    <div className={`w-full min-w-0 flex items-center gap-2.5 p-3 rounded-lg border ${borderColor} hover:bg-sidebar/50`}>
+    <div className={`w-full min-w-0 flex items-center gap-2.5 p-3 rounded-lg border ${semantic.borderClass} hover:bg-sidebar/50`}>
       <span
-        className="material-symbols-outlined shrink-0 text-base text-text-muted"
-        style={iconColor ? { color: iconColor } : undefined}
+        className={`material-symbols-outlined shrink-0 text-base ${semantic.semanticState === "untested" && !isTesting ? "text-text-muted" : semantic.textClass} ${semantic.isSpinning ? "motion-safe:animate-spin" : ""}`}
+        aria-label={semantic.ariaLabel}
+        title={semantic.ariaLabel}
       >
-        {testStatus === "ok" ? "check_circle" : testStatus === "error" ? "cancel" : "smart_toy"}
+        {semantic.semanticState === "untested" && !isTesting ? "smart_toy" : semantic.icon}
       </span>
       <div className="flex-1 min-w-0">
         <div className="flex items-center gap-1.5 min-w-0">
           <p className="text-sm font-medium truncate" title={modelId}>{modelId}</p>
+          {semantic.semanticState !== "untested" && (
+            <span className={`shrink-0 text-[9px] font-semibold px-1.5 py-0.5 rounded ${semantic.bgClass} ${semantic.textClass}`}>
+              {semantic.label}
+            </span>
+          )}
           {badge && (
             <span className={`shrink-0 text-[9px] font-bold px-1.5 py-0.5 rounded ${badge.cls}`}>
               {badge.label}
@@ -85,9 +85,9 @@ function CompatibleModelRow({ modelId, fullModel, kind, copied, onCopy, onDelete
               onClick={onTest}
               disabled={isTesting}
               title={isTesting ? "Testing..." : `Test (${KIND_LABELS[kind]?.label || kind})`}
-              className="shrink-0 p-1 hover:bg-sidebar rounded text-text-muted hover:text-primary transition-colors"
+              className={`shrink-0 p-1 hover:bg-sidebar rounded transition-colors ${isTesting ? "text-blue-500" : "text-text-muted hover:text-primary"}`}
             >
-              <span className="material-symbols-outlined text-sm" style={isTesting ? { animation: "spin 1s linear infinite" } : undefined}>
+              <span className={`material-symbols-outlined text-sm ${isTesting ? "motion-safe:animate-spin" : ""}`}>
                 {isTesting ? "progress_activity" : "science"}
               </span>
             </button>
@@ -100,6 +100,22 @@ function CompatibleModelRow({ modelId, fullModel, kind, copied, onCopy, onDelete
             <span className="material-symbols-outlined text-sm">biotech</span>
           </Link>
         </div>
+        {inlineError && (
+          <div className="mt-1 flex items-center gap-2 min-w-0">
+            <span className={`truncate text-[10px] ${semantic.textClass}`} title={inlineError}>
+              {inlineError}
+            </span>
+            {canRetry && (
+              <button
+                type="button"
+                onClick={onTest}
+                className="shrink-0 text-[10px] font-medium text-primary hover:underline"
+              >
+                Retry
+              </button>
+            )}
+          </div>
+        )}
       </div>
       <button
         onClick={onDeleteAlias}
@@ -120,7 +136,8 @@ CompatibleModelRow.propTypes = {
   onCopy: PropTypes.func.isRequired,
   onDeleteAlias: PropTypes.func,
   onTest: PropTypes.func,
-  testStatus: PropTypes.oneOf(["ok", "error"]),
+  testStatus: PropTypes.string,
+  testDetail: PropTypes.object,
   isTesting: PropTypes.bool,
   isSynced: PropTypes.bool,
 };
@@ -128,7 +145,7 @@ CompatibleModelRow.propTypes = {
 export default function CompatibleModelsSection({
   providerStorageAlias, providerDisplayAlias, modelAliases, customModels = [], copied, onCopy,
   onSetAlias, onDeleteAlias, onAddCustomModel, onDeleteCustomModel, connections, isAnthropic,
-  syncedModels = [], testResults = {}, onTestModel, batchTestingIds = [],
+  syncedModels = [], testResults = {}, testDetails = {}, onTestModel, batchTestingIds = [],
   isFreeNoAuth = false,
 }) {
   const [newModel, setNewModel] = useState("");
@@ -140,11 +157,17 @@ export default function CompatibleModelsSection({
   const inflightTestRef = useRef(null);
   if (inflightTestRef.current === null) inflightTestRef.current = new Set();
   const [modelTestResults, setModelTestResults] = useState({});
+  const [localTestDetails, setLocalTestDetails] = useState({});
 
   const statusFor = (modelId) =>
     testResults[`${providerStorageAlias}/${modelId}`]
     || testResults[modelId]
     || modelTestResults[modelId];
+  const detailFor = (modelId) =>
+    testDetails[`${providerStorageAlias}/${modelId}`]
+    || testDetails[modelId]
+    || localTestDetails[modelId]
+    || null;
   const isTesting = (modelId) =>
     testingModelIds.includes(modelId) || batchTestingIds.includes(modelId);
 
@@ -167,10 +190,23 @@ export default function CompatibleModelsSection({
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ model: `${providerStorageAlias}/${modelId}`, kind: probeKind }),
       });
-      const data = await res.json();
+      const data = await res.json().catch(() => ({}));
       setModelTestResults((prev) => ({ ...prev, [modelId]: data.ok ? "ok" : "error" }));
+      setLocalTestDetails((prev) => ({
+        ...prev,
+        [modelId]: {
+          status: data.ok ? "passed" : "failed",
+          errorCode: data.errorCode || null,
+          statusCode: data.status ?? data.statusCode ?? null,
+          errorMessage: data.ok ? null : (data.error || "Probe failed"),
+        },
+      }));
     } catch {
       setModelTestResults((prev) => ({ ...prev, [modelId]: "error" }));
+      setLocalTestDetails((prev) => ({
+        ...prev,
+        [modelId]: { status: "failed", errorCode: "network_error", inconclusive: true, errorMessage: "Network error" },
+      }));
     } finally {
       inflightTestRef.current.delete(modelId);
       setTestingModelIds((prev) => prev.filter((id) => id !== modelId));
@@ -343,7 +379,19 @@ export default function CompatibleModelsSection({
                 }
                 return byBare;
               })()}
-              onResult={(fullModel, status) => setModelTestResults((prev) => ({ ...prev, [fullModel.split("/").slice(1).join("/")]: status }))}
+              testDetails={{ ...testDetails, ...localTestDetails }}
+              scopeLabel={`Scope: ${providerDisplayAlias} added (${testableModels.length})`}
+              onResult={(fullModel, status, rec) => {
+                const bare = fullModel.split("/").slice(1).join("/");
+                if (status === "testing") {
+                  setTestingModelIds((prev) => (prev.includes(bare) ? prev : [...prev, bare]));
+                  return;
+                }
+                setTestingModelIds((prev) => prev.filter((id) => id !== bare));
+                setModelTestResults((prev) => ({ ...prev, [bare]: status }));
+                if (rec) setLocalTestDetails((prev) => ({ ...prev, [bare]: rec }));
+              }}
+              onBatchEnd={() => setTestingModelIds([])}
               scopeLocked
             />
           )}
@@ -359,6 +407,7 @@ export default function CompatibleModelsSection({
                 onDeleteAlias={() => handleRemove(row)}
                 onTest={canTest ? () => handleTestModel(row.modelId, row.kind) : undefined}
                 testStatus={statusFor(row.modelId)}
+                testDetail={detailFor(row.modelId)}
                 isTesting={isTesting(row.modelId)}
                 isSynced={row.isSynced}
               />
@@ -406,6 +455,7 @@ CompatibleModelsSection.propTypes = {
   isAnthropic: PropTypes.bool,
   syncedModels: PropTypes.array,
   testResults: PropTypes.object,
+  testDetails: PropTypes.object,
   onTestModel: PropTypes.func,
   batchTestingIds: PropTypes.array,
   isFreeNoAuth: PropTypes.bool,

@@ -740,9 +740,9 @@ export default function ProvidersPage() {
               aria-label="Test all OAuth connections"
             >
               <span
-                className={`material-symbols-outlined text-[14px]${testingMode === "oauth" ? " animate-spin" : ""}`}
+                className={`material-symbols-outlined text-[14px]${testingMode === "oauth" ? " motion-safe:animate-spin" : ""}`}
               >
-                play_arrow
+                {testingMode === "oauth" ? "progress_activity" : "play_arrow"}
               </span>
               {testingMode === "oauth" ? "Testing..." : "Test All"}
             </button>
@@ -783,9 +783,9 @@ export default function ProvidersPage() {
             aria-label="Test all Free provider connections"
           >
             <span
-              className={`material-symbols-outlined text-[14px]${testingMode === "free" ? " animate-spin" : ""}`}
+              className={`material-symbols-outlined text-[14px]${testingMode === "free" ? " motion-safe:animate-spin" : ""}`}
             >
-              play_arrow
+              {testingMode === "free" ? "progress_activity" : "play_arrow"}
             </span>
             {testingMode === "free" ? "Testing..." : "Test All"}
           </button>
@@ -836,9 +836,9 @@ export default function ProvidersPage() {
             aria-label="Test all API Key connections"
           >
             <span
-              className={`material-symbols-outlined text-[14px]${testingMode === "apikey" ? " animate-spin" : ""}`}
+              className={`material-symbols-outlined text-[14px]${testingMode === "apikey" ? " motion-safe:animate-spin" : ""}`}
             >
-              play_arrow
+              {testingMode === "apikey" ? "progress_activity" : "play_arrow"}
             </span>
             {testingMode === "apikey" ? "Testing..." : "Test All"}
           </button>
@@ -931,7 +931,10 @@ export default function ProvidersPage() {
               </button>
             </div>
             <div className="p-5">
-              <ProviderTestResultsView results={testResults} />
+              <ProviderTestResultsView
+                results={testResults}
+                onRetry={testResults?.mode ? () => handleBatchTest(testResults.mode, testResults.providerId || null) : undefined}
+              />
             </div>
           </div>
         </div>
@@ -1791,14 +1794,19 @@ AddAnthropicCompatibleModal.propTypes = {
   onCreated: PropTypes.func.isRequired,
 };
 
-function ProviderTestResultsView({ results }) {
+function ProviderTestResultsView({ results, onRetry }) {
   if (results.error && !results.results) {
     return (
-      <div className="text-center py-6">
-        <span className="material-symbols-outlined text-red-500 text-[32px] mb-2 block">
+      <div className="text-center py-6 flex flex-col items-center gap-3">
+        <span className="material-symbols-outlined text-red-500 text-[32px] block">
           error
         </span>
         <p className="text-sm text-red-400">{results.error}</p>
+        {onRetry && (
+          <Button size="sm" variant="secondary" icon="refresh" onClick={onRetry}>
+            Retry
+          </Button>
+        )}
       </div>
     );
   }
@@ -1810,6 +1818,7 @@ function ProviderTestResultsView({ results }) {
       oauth: "OAuth",
       free: "Free",
       apikey: "API Key",
+      compatible: "Compatible",
       provider: "Provider",
       all: "All",
     }[mode] || mode;
@@ -1817,55 +1826,95 @@ function ProviderTestResultsView({ results }) {
   return (
     <div className="flex min-w-0 flex-col gap-3">
       {summary && (
-        <div className="flex flex-wrap items-center gap-2 text-xs mb-1 sm:gap-3">
-          <span className="text-text-muted">{modeLabel} Test</span>
-          <span className="px-2 py-0.5 rounded bg-emerald-500/15 text-emerald-400 font-medium">
-            {summary.passed} passed
+        <div className="flex flex-wrap items-center gap-2 text-xs mb-1 sm:gap-2.5">
+          <span className="text-text-muted font-medium">{modeLabel} Test</span>
+          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-emerald-500/15 text-emerald-400 font-medium">
+            <span className="material-symbols-outlined text-[13px]" aria-hidden="true">check_circle</span>
+            {summary.passed ?? 0} passed
           </span>
-          {summary.failed > 0 && (
-            <span className="px-2 py-0.5 rounded bg-red-500/15 text-red-400 font-medium">
+          {(summary.failed ?? 0) > 0 && (
+            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-red-500/15 text-red-400 font-medium">
+              <span className="material-symbols-outlined text-[13px]" aria-hidden="true">cancel</span>
               {summary.failed} failed
+            </span>
+          )}
+          {(summary.authIssues ?? 0) > 0 && (
+            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-amber-500/15 text-amber-400 font-medium">
+              <span className="material-symbols-outlined text-[13px]" aria-hidden="true">warning</span>
+              {summary.authIssues} auth/quota
+            </span>
+          )}
+          {(summary.inconclusive ?? 0) > 0 && (
+            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-indigo-500/15 text-indigo-400 font-medium">
+              <span className="material-symbols-outlined text-[13px]" aria-hidden="true">help</span>
+              {summary.inconclusive} inconclusive
             </span>
           )}
           <span className="text-text-muted sm:ml-auto">
             {summary.total} tested
           </span>
+          {onRetry && (
+            <button
+              type="button"
+              onClick={onRetry}
+              className="rounded border border-border px-2 py-0.5 text-[11px] text-text-muted hover:text-primary hover:border-primary/40"
+            >
+              Retry
+            </button>
+          )}
         </div>
       )}
-      {items.map((r, i) => (
-        <div
-          key={r.connectionId || i}
-          className="flex min-w-0 flex-wrap items-center gap-2 rounded-lg bg-black/[0.03] px-3 py-2 text-xs dark:bg-white/[0.03] sm:flex-nowrap"
-        >
-          <span
-            className={`material-symbols-outlined text-[16px] ${r.valid ? "text-emerald-500" : "text-red-500"}`}
+      {items.map((r, i) => {
+        const errorCode = r.diagnosis?.type || (r.valid ? null : "error");
+        const isAuth = errorCode === "auth_error" || errorCode === "billing_quota" || errorCode === "rate_limited";
+        const isInconclusive = errorCode === "timeout" || errorCode === "network_error" || errorCode === "upstream_error";
+        const tone = r.valid
+          ? { icon: "check_circle", textCls: "text-emerald-500", chipCls: "bg-emerald-500/15 text-emerald-400", label: "OK" }
+          : isAuth
+          ? { icon: "warning", textCls: "text-amber-500", chipCls: "bg-amber-500/15 text-amber-400", label: errorCode.toUpperCase() }
+          : isInconclusive
+          ? { icon: "help", textCls: "text-indigo-400", chipCls: "bg-indigo-500/15 text-indigo-400", label: errorCode.toUpperCase() }
+          : { icon: "cancel", textCls: "text-red-500", chipCls: "bg-red-500/15 text-red-400", label: String(errorCode || "ERROR").toUpperCase() };
+        const diagMsg = r.diagnosis?.message || r.error || "";
+        return (
+          <div
+            key={r.connectionId || i}
+            className="flex min-w-0 flex-wrap items-center gap-2 rounded-lg bg-black/[0.03] px-3 py-2 text-xs dark:bg-white/[0.03] sm:flex-nowrap"
           >
-            {r.valid ? "check_circle" : "error"}
-          </span>
-          <div className="min-w-0 flex-[1_1_160px]">
-            <span className="block truncate font-medium sm:inline">
-              {r.connectionName}
+            <span
+              className={`material-symbols-outlined text-[16px] ${tone.textCls}`}
+              aria-hidden="true"
+            >
+              {tone.icon}
             </span>
-            <span className="block truncate text-text-muted sm:ml-1.5 sm:inline">
-              ({r.provider})
+            <div className="min-w-0 flex-[1_1_160px]">
+              <div>
+                <span className="block truncate font-medium sm:inline">
+                  {r.connectionName}
+                </span>
+                <span className="block truncate text-text-muted sm:ml-1.5 sm:inline">
+                  ({r.provider})
+                </span>
+              </div>
+              {diagMsg && !r.valid && (
+                <p className={`truncate text-[11px] ${tone.textCls}`} title={diagMsg}>
+                  {diagMsg}
+                </p>
+              )}
+            </div>
+            {r.latencyMs !== undefined && (
+              <span className="shrink-0 text-text-muted font-mono tabular-nums">
+                {r.latencyMs}ms
+              </span>
+            )}
+            <span
+              className={`shrink-0 text-[10px] uppercase font-bold px-1.5 py-0.5 rounded ${tone.chipCls}`}
+            >
+              {tone.label}
             </span>
           </div>
-          {r.latencyMs !== undefined && (
-            <span className="shrink-0 text-text-muted font-mono tabular-nums">
-              {r.latencyMs}ms
-            </span>
-          )}
-          <span
-            className={`shrink-0 text-[10px] uppercase font-bold px-1.5 py-0.5 rounded ${
-              r.valid
-                ? "bg-emerald-500/15 text-emerald-400"
-                : "bg-red-500/15 text-red-400"
-            }`}
-          >
-            {r.valid ? "OK" : r.diagnosis?.type || "ERROR"}
-          </span>
-        </div>
-      ))}
+        );
+      })}
       {items.length === 0 && (
         <div className="text-center py-4 text-text-muted text-sm">
           No active connections found for this group.
@@ -1878,12 +1927,16 @@ function ProviderTestResultsView({ results }) {
 ProviderTestResultsView.propTypes = {
   results: PropTypes.shape({
     mode: PropTypes.string,
+    providerId: PropTypes.string,
     results: PropTypes.array,
     summary: PropTypes.shape({
       total: PropTypes.number,
       passed: PropTypes.number,
       failed: PropTypes.number,
+      authIssues: PropTypes.number,
+      inconclusive: PropTypes.number,
     }),
     error: PropTypes.string,
   }).isRequired,
+  onRetry: PropTypes.func,
 };

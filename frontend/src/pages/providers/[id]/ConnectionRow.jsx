@@ -2,9 +2,10 @@
 import { useState, useEffect, useRef } from "react";
 import PropTypes from "prop-types";
 import { Badge, Toggle } from "@/shared/components";
+import { classifyModelTestState } from "@/shared/utils/modelTestStatus";
 import CooldownTimer from "./CooldownTimer";
 
-export default function ConnectionRow({ connection, proxyPools, isOAuth, isFirst, isLast, onMoveUp, onMoveDown, onToggleActive, onUpdateProxy, onEdit, onDelete, oneByOneStatus = null, isSelected, onSelect }) {
+export default function ConnectionRow({ connection, proxyPools, isOAuth, isFirst, isLast, onMoveUp, onMoveDown, onToggleActive, onUpdateProxy, onEdit, onDelete, onTest, testing = false, oneByOneStatus = null, isSelected, onSelect }) {
   const [showProxyDropdown, setShowProxyDropdown] = useState(false);
   const [updatingProxy, setUpdatingProxy] = useState(false);
   const proxyDropdownRef = useRef(null);
@@ -106,27 +107,51 @@ export default function ConnectionRow({ connection, proxyPools, isOAuth, isFirst
     ? "active"  // Cooldown expired u2192 treat as active
     : connection.testStatus;
 
+  const isTestingRow = Boolean(testing || oneByOneStatus?.state === "testing");
+
+  const oneByOneSemantic = (() => {
+    if (!oneByOneStatus) return null;
+    if (oneByOneStatus.state === "queued") {
+      return classifyModelTestState("untested");
+    }
+    if (oneByOneStatus.state === "testing") {
+      return classifyModelTestState(null, { isTesting: true });
+    }
+    if (oneByOneStatus.state === "success") {
+      return classifyModelTestState({ ok: true, status: "passed" });
+    }
+    return classifyModelTestState({
+      status: "failed",
+      errorCode: oneByOneStatus.diagnosis?.type || oneByOneStatus.errorCode,
+      statusCode: oneByOneStatus.statusCode ?? oneByOneStatus.diagnosis?.code,
+      errorMessage: oneByOneStatus.error,
+    });
+  })();
+
   const getStatusVariant = () => {
     if (connection.isActive === false) return "default";
     if (effectiveStatus === "active" || effectiveStatus === "success") return "success";
-    if (effectiveStatus === "error" || effectiveStatus === "expired" || effectiveStatus === "unavailable") return "error";
+    if (effectiveStatus === "expired" || effectiveStatus === "rate_limited") return "warning";
+    if (effectiveStatus === "error" || effectiveStatus === "unavailable") return "error";
     return "default";
   };
 
   const getOneByOneVariant = () => {
-    if (!oneByOneStatus) return "default";
-    if (oneByOneStatus.state === "success") return "success";
-    if (oneByOneStatus.state === "failed") return "error";
-    if (oneByOneStatus.state === "testing") return "primary";
-    return "default";
+    if (!oneByOneStatus || !oneByOneSemantic) return "default";
+    return oneByOneSemantic.badgeVariant || "default";
   };
 
   const getOneByOneLabel = () => {
     if (!oneByOneStatus) return null;
     if (oneByOneStatus.state === "queued") return "queued";
     if (oneByOneStatus.state === "testing") return "testing";
-    if (oneByOneStatus.state === "success") return "success";
-    if (oneByOneStatus.state === "failed") return oneByOneStatus.error ? `failed: ${oneByOneStatus.error}` : "failed";
+    if (oneByOneStatus.state === "success") {
+      return oneByOneStatus.latencyMs != null ? `passed · ${oneByOneStatus.latencyMs}ms` : "passed";
+    }
+    if (oneByOneStatus.state === "failed") {
+      const prefix = oneByOneSemantic?.label || "failed";
+      return oneByOneStatus.error ? `${prefix}: ${oneByOneStatus.error}` : prefix;
+    }
     return null;
   };
 
@@ -178,7 +203,7 @@ export default function ConnectionRow({ connection, proxyPools, isOAuth, isFirst
             )}
             {isCooldown && connection.isActive !== false && <CooldownTimer until={modelLockUntil} />}
             {connection.lastError && connection.isActive !== false && (
-              <span className="max-w-full truncate text-xs text-red-500 sm:max-w-[300px]" title={connection.lastError}>
+              <span className={`max-w-full truncate text-xs sm:max-w-[300px] ${effectiveStatus === "expired" || effectiveStatus === "rate_limited" ? "text-amber-500" : "text-red-500"}`} title={connection.lastError}>
                 {connection.lastError}
               </span>
             )}
@@ -186,10 +211,27 @@ export default function ConnectionRow({ connection, proxyPools, isOAuth, isFirst
             {connection.globalPriority && (
               <span className="text-xs text-text-muted">Auto: {connection.globalPriority}</span>
             )}
-            {getOneByOneLabel() && (
+            {getOneByOneLabel() && oneByOneSemantic && (
               <Badge variant={getOneByOneVariant()} size="sm">
-                {getOneByOneLabel()}
+                <span className="inline-flex items-center gap-1 max-w-[260px]">
+                  <span
+                    className={`material-symbols-outlined text-[12px] shrink-0 ${oneByOneSemantic.isSpinning ? "motion-safe:animate-spin" : ""}`}
+                    aria-hidden="true"
+                  >
+                    {oneByOneSemantic.icon}
+                  </span>
+                  <span className="truncate">{getOneByOneLabel()}</span>
+                </span>
               </Badge>
+            )}
+            {onTest && (oneByOneStatus?.state === "failed" || (!oneByOneStatus && (effectiveStatus === "error" || effectiveStatus === "expired"))) && !isTestingRow && (
+              <button
+                type="button"
+                onClick={onTest}
+                className="text-[11px] text-primary hover:underline px-1"
+              >
+                Retry
+              </button>
             )}
           </div>
           {hasAnyProxy && (
@@ -247,6 +289,20 @@ export default function ConnectionRow({ connection, proxyPools, isOAuth, isFirst
               )}
             </div>
           )}
+          {onTest && (
+            <button
+              type="button"
+              onClick={onTest}
+              disabled={isTestingRow}
+              title={isTestingRow ? "Testing connection..." : "Test this connection"}
+              className="flex flex-col items-center rounded px-2 py-1 text-text-muted hover:bg-black/5 hover:text-primary dark:hover:bg-white/5 disabled:opacity-50"
+            >
+              <span className={`material-symbols-outlined text-[18px] ${isTestingRow ? "text-blue-500 motion-safe:animate-spin" : ""}`}>
+                {isTestingRow ? "progress_activity" : "science"}
+              </span>
+              <span className="text-[10px] leading-tight">{isTestingRow ? "Testing" : "Test"}</span>
+            </button>
+          )}
           <button onClick={onEdit} className="flex flex-col items-center rounded px-2 py-1 text-text-muted hover:bg-black/5 hover:text-primary dark:hover:bg-white/5">
             <span className="material-symbols-outlined text-[18px]">edit</span>
             <span className="text-[10px] leading-tight">Edit</span>
@@ -296,9 +352,15 @@ ConnectionRow.propTypes = {
   onUpdateProxy: PropTypes.func,
   onEdit: PropTypes.func.isRequired,
   onDelete: PropTypes.func.isRequired,
+  onTest: PropTypes.func,
+  testing: PropTypes.bool,
   oneByOneStatus: PropTypes.shape({
     state: PropTypes.string,
     error: PropTypes.string,
+    errorCode: PropTypes.string,
+    statusCode: PropTypes.number,
+    latencyMs: PropTypes.number,
+    diagnosis: PropTypes.object,
   }),
   isSelected: PropTypes.bool,
   onSelect: PropTypes.func,

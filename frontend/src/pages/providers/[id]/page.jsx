@@ -52,6 +52,7 @@ export default function ProviderDetailPage() {
   const [actionNotice, setActionNotice] = useState(null);
   const [headerImgError, setHeaderImgError] = useState(false);
   const [modelTestResults, setModelTestResults] = useState({});
+  const [modelTestDetails, setModelTestDetails] = useState({});
   const [modelsTestError, setModelsTestError] = useState("");
   const [testingModelIds, setTestingModelIds] = useState([]);
   const inflightTestRef = useRef(null);
@@ -68,9 +69,12 @@ export default function ProviderDetailPage() {
   const [kiloFreeModels, setKiloFreeModels] = useState([]);
   const [syncedModels, setSyncedModels] = useState([]);
   const [syncedModelsError, setSyncedModelsError] = useState("");
+  const [connectionsError, setConnectionsError] = useState("");
   const [disabledModelIds, setDisabledModelIds] = useState([]);
+  const [disabledModelDetails, setDisabledModelDetails] = useState({});
   const [confirmState, setConfirmState] = useState(null);
   const [showAgRiskModal, setShowAgRiskModal] = useState(false);
+  const [testingConnectionIds, setTestingConnectionIds] = useState([]);
   const [oneByOneRunning, setOneByOneRunning] = useState(false);
   const [oneByOneStopping, setOneByOneStopping] = useState(false);
   const [oneByOneCurrentConnectionId, setOneByOneCurrentConnectionId] = useState(null);
@@ -180,7 +184,10 @@ export default function ProviderDetailPage() {
     try {
       const res = await fetch(`/api/models/disabled?providerAlias=${encodeURIComponent(providerStorageAlias)}`, { cache: "no-store" });
       const data = await res.json();
-      if (res.ok) setDisabledModelIds(data.ids || []);
+      if (res.ok) {
+        setDisabledModelIds(data.ids || []);
+        setDisabledModelDetails(data.details || {});
+      }
     } catch (error) {
       console.log("Error fetching disabled models:", error);
     }
@@ -188,10 +195,23 @@ export default function ProviderDetailPage() {
 
   const handleDisableModel = async (modelId) => {
     try {
+      const detail = modelTestDetails[modelId];
       const res = await fetch("/api/models/disabled", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ providerAlias: providerStorageAlias, ids: [modelId] }),
+        body: JSON.stringify({
+          providerAlias: providerStorageAlias,
+          ids: [modelId],
+          source: "manual",
+          details: {
+            [modelId]: {
+              reason: "Manually disabled on provider page",
+              errorCode: detail?.errorCode || null,
+              errorMessage: detail?.errorMessage || null,
+              source: "manual",
+            },
+          },
+        }),
       });
       if (res.ok) await fetchDisabledModels();
     } catch (error) {
@@ -273,15 +293,21 @@ export default function ProviderDetailPage() {
       if (!res.ok) return;
       const prefix = `${alias}/`;
       const mapped = {};
+      const details = {};
       for (const [full, rec] of Object.entries(data?.results || {})) {
         if (typeof full !== "string" || !full.startsWith(prefix)) continue;
         const id = full.slice(prefix.length);
         const st = typeof rec === "string" ? rec : rec?.status;
         if (st === "passed" || st === "ok") mapped[id] = "ok";
-        else if (st === "failed" || st === "timeout" || st === "error") mapped[id] = "error";
+        else if (st === "failed" || st === "timeout" || st === "error" || st === "deprecated") mapped[id] = "error";
+        else if (st === "not_configured" || st === "not_applicable") mapped[id] = st;
+        if (rec && typeof rec === "object") details[id] = rec;
       }
       if (Object.keys(mapped).length > 0) {
         setModelTestResults((prev) => ({ ...mapped, ...prev }));
+      }
+      if (Object.keys(details).length > 0) {
+        setModelTestDetails((prev) => ({ ...details, ...prev }));
       }
     } catch (error) {
       console.log("Error fetching persisted test results:", error);
@@ -332,6 +358,9 @@ export default function ProviderDetailPage() {
       if (connectionsRes.ok) {
         const filtered = (connectionsData.connections || []).filter(c => c.provider === providerId);
         setConnections(filtered);
+        setConnectionsError("");
+      } else {
+        setConnectionsError(connectionsData?.error || `Failed to load connections (HTTP ${connectionsRes.status})`);
       }
       if (proxyPoolsRes.ok) {
         setProxyPools(proxyPoolsData.proxyPools || []);
@@ -363,6 +392,7 @@ export default function ProviderDetailPage() {
       }
     } catch (error) {
       console.log("Error fetching connections:", error);
+      setConnectionsError(error?.message || "Failed to load connections");
     } finally {
       setLoading(false);
     }
@@ -684,6 +714,10 @@ export default function ProviderDetailPage() {
             [connection.id]: {
               state: valid ? "success" : "failed",
               error: valid ? null : (data.error || null),
+              errorCode: data.diagnosis?.type || null,
+              statusCode: data.statusCode ?? null,
+              latencyMs: data.latencyMs ?? null,
+              diagnosis: data.diagnosis || null,
             },
           }));
         } catch (error) {
@@ -693,6 +727,7 @@ export default function ProviderDetailPage() {
             [connection.id]: {
               state: "failed",
               error: error.message || "Test failed",
+              errorCode: "network_error",
             },
           }));
         }
@@ -714,6 +749,44 @@ export default function ProviderDetailPage() {
       setOneByOneRunning(false);
       setOneByOneStopping(false);
       stopOneByOneRef.current = false;
+    }
+  };
+
+  const handleTestSingleConnection = async (connectionId) => {
+    if (!connectionId || testingConnectionIds.includes(connectionId)) return;
+    setTestingConnectionIds((prev) => [...prev, connectionId]);
+    setOneByOneResults((prev) => ({
+      ...prev,
+      [connectionId]: { state: "testing", error: null },
+    }));
+    try {
+      const res = await fetch(`/api/providers/${connectionId}/test`, { method: "POST" });
+      const data = await res.json().catch(() => ({}));
+      const valid = !!data.valid;
+      setOneByOneResults((prev) => ({
+        ...prev,
+        [connectionId]: {
+          state: valid ? "success" : "failed",
+          error: valid ? null : (data.error || `HTTP ${res.status}`),
+          errorCode: data.diagnosis?.type || null,
+          statusCode: data.statusCode ?? null,
+          latencyMs: data.latencyMs ?? null,
+          diagnosis: data.diagnosis || null,
+        },
+      }));
+      invalidateCache("/api/providers");
+      await fetchConnections();
+    } catch (error) {
+      setOneByOneResults((prev) => ({
+        ...prev,
+        [connectionId]: {
+          state: "failed",
+          error: error?.message || "Connection test failed",
+          errorCode: "network_error",
+        },
+      }));
+    } finally {
+      setTestingConnectionIds((prev) => prev.filter((id) => id !== connectionId));
     }
   };
 
@@ -972,6 +1045,8 @@ export default function ProviderDetailPage() {
                   setShowEditModal(true);
                 }}
                 onDelete={() => handleDelete(conn.id)}
+                onTest={() => handleTestSingleConnection(conn.id)}
+                testing={testingConnectionIds.includes(conn.id)}
                 oneByOneStatus={oneByOneResults[conn.id] || null}
                 isSelected={isSelected(conn.id)}
                 onSelect={() => toggleSelectConnection(conn.id)}
@@ -1043,11 +1118,25 @@ export default function ProviderDetailPage() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ model: `${providerStorageAlias}/${modelId}`, kind }),
       });
-      const data = await res.json();
+      const data = await res.json().catch(() => ({}));
       setModelTestResults((prev) => ({ ...prev, [modelId]: data.ok ? "ok" : "error" }));
+      setModelTestDetails((prev) => ({
+        ...prev,
+        [modelId]: {
+          status: data.ok ? "passed" : "failed",
+          errorCode: data.errorCode || null,
+          statusCode: data.status ?? data.statusCode ?? null,
+          errorMessage: data.ok ? null : (data.error || "Model not reachable"),
+          inconclusive: Boolean(!data.ok && data.inconclusive),
+        },
+      }));
       setModelsTestError(data.ok ? "" : (data.error || "Model not reachable"));
     } catch {
       setModelTestResults((prev) => ({ ...prev, [modelId]: "error" }));
+      setModelTestDetails((prev) => ({
+        ...prev,
+        [modelId]: { status: "failed", errorCode: "network_error", inconclusive: true, errorMessage: "Network error" },
+      }));
       setModelsTestError("Network error");
     } finally {
       inflightTestRef.current.delete(modelId);
@@ -1055,7 +1144,7 @@ export default function ProviderDetailPage() {
     }
   };
 
-  const handleBatchResult = useCallback((fullModelId, status) => {
+  const handleBatchResult = useCallback((fullModelId, status, record) => {
     // Strip the known storage-alias prefix (model ids themselves may contain slashes).
     const prefix = `${providerStorageAlias}/`;
     const modelId = fullModelId.startsWith(prefix)
@@ -1067,6 +1156,9 @@ export default function ProviderDetailPage() {
     }
     setBatchTestingIds((prev) => prev.filter((id) => id !== modelId));
     setModelTestResults((prev) => ({ ...prev, [modelId]: status }));
+    if (record) {
+      setModelTestDetails((prev) => ({ ...prev, [modelId]: record }));
+    }
   }, [providerStorageAlias]);
 
   const renderModelsSection = () => {
@@ -1087,6 +1179,7 @@ export default function ProviderDetailPage() {
           isAnthropic={isAnthropicCompatible}
           syncedModels={syncedModels}
           testResults={modelTestResults}
+          testDetails={modelTestDetails}
           onTestModel={handleTestModel}
           batchTestingIds={batchTestingIds}
           isFreeNoAuth={isFreeNoAuth}
@@ -1190,6 +1283,7 @@ export default function ProviderDetailPage() {
           onSetAlias={(alias) => handleSetAlias(model.id, alias, providerStorageAlias)}
           onDeleteAlias={() => handleDeleteAlias(existingAlias)}
           testStatus={modelTestResults[model.id]}
+          testDetail={modelTestDetails[model.id]}
           onTest={connections.length > 0 || isFreeNoAuth ? () => handleTestModel(model.id, model.type || "llm") : undefined}
           isTesting={testingModelIds.includes(model.id) || batchTestingIds.includes(model.id)}
           isFree={model.isFree}
@@ -1224,7 +1318,10 @@ export default function ProviderDetailPage() {
             models={testableModels}
             disabled={connections.length === 0 && !isFreeNoAuth}
             testResults={modelTestResults}
+            testDetails={modelTestDetails}
+            scopeLabel={`Scope: ${providerDisplayAlias} models (${testableModels.length})`}
             onResult={handleBatchResult}
+            onBatchEnd={() => setBatchTestingIds([])}
             scopeLocked
           />
         )}
@@ -1253,6 +1350,7 @@ export default function ProviderDetailPage() {
                     }
                   }}
                   testStatus={modelTestResults[model.id]}
+                  testDetail={modelTestDetails[model.id]}
                   onTest={connections.length > 0 || isFreeNoAuth ? () => handleTestModel(model.id, model.type || "llm") : undefined}
                   isTesting={testingModelIds.includes(model.id) || batchTestingIds.includes(model.id)}
                   isCustom
@@ -1378,25 +1476,6 @@ export default function ProviderDetailPage() {
           );
         })()}
 
-        {/* Disabled models */}
-        {disabledDisplayModels.length > 0 && (
-          <div className="w-full mt-2">
-            <p className="text-xs text-text-muted mb-2">Disabled models ({disabledDisplayModels.length}):</p>
-            <div className="flex flex-wrap gap-2">
-              {disabledDisplayModels.map((m) => (
-                <button
-                  key={m.id}
-                  onClick={() => handleEnableModel(m.id)}
-                  className="flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-dashed border-black/10 dark:border-white/10 text-xs text-text-muted hover:text-primary hover:border-primary/40 hover:bg-primary/5 transition-colors"
-                  title="Restore model"
-                >
-                  <span className="material-symbols-outlined text-[13px]">add</span>
-                  {m.id}
-                </button>
-              ))}
-            </div>
-          </div>
-        )}
       </div>
     );
   };
@@ -1490,6 +1569,22 @@ export default function ProviderDetailPage() {
           </div>
         </div>
       </div>
+
+      {connectionsError && (
+        <div className="flex items-center justify-between gap-3 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-500">
+          <div className="flex items-center gap-2 min-w-0">
+            <span className="material-symbols-outlined text-[16px] shrink-0">warning</span>
+            <span className="truncate">{connectionsError}{connections.length > 0 ? "; showing last loaded connections." : ""}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => { invalidateCache("/api/providers"); fetchConnections(); }}
+            className="shrink-0 rounded border border-amber-500/40 px-2 py-0.5 font-medium hover:bg-amber-500/10"
+          >
+            Retry
+          </button>
+        </div>
+      )}
 
       {syncedModelsError && (
         <div className="flex items-center justify-between gap-3 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-500">
@@ -2031,6 +2126,7 @@ export default function ProviderDetailPage() {
             show the same model twice. */}
         <DisabledModelsSection
           disabledIds={disabledModelIds}
+          disabledDetails={disabledModelDetails}
           providerName={customProviderName}
           catalog={syncedModels}
           testResults={modelTestResults}

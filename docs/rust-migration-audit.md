@@ -1,19 +1,20 @@
 # Ultraroute Rust Backend Migration — Audit, Parity Matrix, Benchmarks & Deletion Gate
 
-*Updated: `2026-12-29` | Toolchain: `rustc 1.101.0 (4fe83d837 2026-12-22)` / `cargo 1.101.0 (6b5fa4792 2026-12-16)` (official `rustup` minimal stable)*
+*Updated: `2026-12-31` | Toolchain: `rustc 1.101.0 (4fe83d837 2026-12-22)` / `cargo 1.101.0 (6b5fa4792 2026-12-16)` (official `rustup` minimal stable)*
 
 ---
 
 ## 1. Executive Summary & Node Deletion Gate Decision
 
-**Decision: Node backend (`backend/`) is intentionally NOT deleted yet.**
+**Decision: Node backend (`backend/`) and `fallback.rs` / `NODE_FALLBACK_URL` support are intentionally NOT deleted yet.** While production backend traffic runs in Rust (`NODE_FALLBACK_URL` unset by default in `scripts/start-rust.sh`), four required safety gates remain blocked in this environment (Docker image smoke-test, disposable PostgreSQL pooler migration/write tests, live upstream provider/OAuth probes, and resolution of remaining `501` external-runtime scripts plus `frontend/test/ultraroute-parity.test.js` imports from `backend/`).
 
-A **fresh `release-fast` Rust binary** (`backend-rust/target/release-fast/ultraroute-backend`) was rebuilt cleanly from current source and verified across:
-- **`cargo test --profile release-fast`:** **55/55 passed, 0 failed** (`0.18s`), including `tests_loading_cache.rs` (fail-closed `503`, immediate API key revocation, nested secret non-leakage, completeness contracts, selective metadata budget, cooldown clearing, invalidations) and `cache.rs` unit tests (LRU/byte eviction, singleflight coalescing, TTL + in-flight invalidation, `_meta.cacheVersion` multi-instance coherence).
+A **fresh `release-fast` Rust binary** (`backend-rust/target/release-fast/ultraroute-backend`, `17M`, SHA-256 `2e6a9c4a2c1846a5c79c6023bd6a9522ec878d99c59f621b7f73cceb4e7ba3ab`) was rebuilt cleanly from current source and verified across:
+- **`cargo test --profile release-fast`:** **74/74 passed, 0 failed** (`9.98s` runtime; incremental compile `1m 10s`), covering cache bounds/singleflight, PGv3 Supavisor pooler wire simulation, disabled/blocked combo routing, `{ mode, providerId }` diagnosis, confirmed-only auto-disable + `409` stale guard, and `BatchSummary` separation.
 - **`scripts/standalone-rust-test.mjs`** *(Node stopped, `NODE_FALLBACK_URL` unset)*: **29/29 passed, 0 failed**
-- **`npm run test:frontend`:** **91/91 passed, 0 failed** (`node scripts/check-js.mjs` clean, `tsc -b && vite build` clean)
-- **`npm run test:backend`:** **351/351 passed, 0 failed, 2 skipped**
-- **`scripts/benchmark-loading-and-cache.mjs`** *(>6,000-model isolated SQLite workload)*: see Section 6.
+- **`npm run test:frontend`:** **100/100 passed, 0 failed** (`638 ms`, 11 suites including `modelTestStatus.test.js`)
+- **`node scripts/check-js.mjs && npm run build:frontend`:** **350 JS/JSX files clean**, `tsc -b && vite build` clean (`7.36s`, 3125 modules)
+- **`npm run test:backend`:** **351/351 passed, 0 failed, 2 skipped** (`2609 ms`)
+- **`scripts/benchmark-loading-and-cache.mjs`** *(prior `2026-12-29` >6,000-model isolated SQLite workload)*: see Section 6.
 - **`scripts/parity-test.mjs`** *(prior run `2026-12-28`, Node vs Rust)*: **33/33 passed, 0 failed**
 - **`scripts/benchmark-backends.mjs`** *(prior run `2026-12-28`, fresh `release-fast` vs Node Express 5)*: see Section 4.
 
@@ -39,63 +40,67 @@ A **fresh `release-fast` Rust binary** (`backend-rust/target/release-fast/ultrar
 - Rather than faking a deploy or creating orphaned D1 resources, `auto-deploy` returns an honest **`501`** referencing both missing `tempmail/src/index.js + D1 migrations` and external `wrangler`.
 
 ### Release Artifact & Deployment Footgun Check
-- **Freshly built & tested artifact:**
-  - `backend-rust/target/release-fast/ultraroute-backend` — `15M`, `Dec 28 13:17 UTC`, SHA-256 `760836093d1b7c030bfdc4fb133525444e9b5cb5670cd2371dee77118b34ec8b`
-  - Build command: `CARGO_BUILD_JOBS=2 cargo build --profile release-fast --manifest-path backend-rust/Cargo.toml`
+- **Freshly built & tested artifact (`2026-12-31`):**
+  - `backend-rust/target/release-fast/ultraroute-backend` — `17M`, SHA-256 `2e6a9c4a2c1846a5c79c6023bd6a9522ec878d99c59f621b7f73cceb4e7ba3ab`
+  - Build command: `PATH="$HOME/.cargo/bin:$PATH" CARGO_BUILD_JOBS=2 cargo build --profile release-fast --manifest-path backend-rust/Cargo.toml` (`1m 24s`, `0` errors)
   - Profile: `opt-level = 2`, `lto = false`, `codegen-units = 16`, `debug = false`, `strip = "symbols"`, `incremental = true`, deps `opt-level = 1`
-- **Stale artifact warning:** `backend-rust/target/release/ultraroute-backend` (`13M`, `Dec 28 13:03 UTC`, SHA-256 `e3f386592a8ee0b7b9ee627571c834a991167442a8671ff1c3606634b14a9fa2`, mode `0644`) **predates today's `codebuddy.rs` port**. Because `scripts/start-rust.sh` prefers `target/release/` over `target/release-fast/` (and runs `chmod +x` if present), rebuild `--release` or remove the stale `target/release/ultraroute-backend` before invoking `scripts/start-rust.sh`!
+- **Stale `target/release/ultraroute-backend` cleared:** Removed prior stale `target/release/ultraroute-backend` so `scripts/start-rust.sh` launches the freshly compiled `release-fast` binary. Always rebuild `--release` before shipping if using `--release`.
 - **Deployment files verified on disk:**
   - `Dockerfile` IS the Rust/Axum multi-stage image (`node:22-alpine` frontend build → `rust:1-slim-bookworm` `cargo build --release --locked` → `debian:bookworm-slim` runner with no Node/Python).
   - `Dockerfile.rust` matches `Dockerfile` (kept for `-f Dockerfile.rust`).
-  - `Dockerfile.node` preserves the Node 22 + Express 5 rollback image (coincidentally also `2377` bytes).
+  - `Dockerfile.node` preserves the Node 22 + Express 5 rollback image.
   - `docker-compose.yml` defaults to `Dockerfile`, preserves `9router-v3` project and `9router-v3_9router-data` volume.
   - `railway.toml` points to `Dockerfile` with `/api/health`; `Procfile` runs `sh ./scripts/start-rust.sh`.
-  - **`render.yaml` does NOT exist** in this repository.
+  - **`render.yaml` does NOT exist** in this repository (`missing`).
 
-### Blockers Still Preventing Safe Deletion of `backend/`
-1. **Docker CLI / daemon unavailable (`docker` absent):** Default `Dockerfile` / `docker-compose.yml` image build and container smoke-test could not be executed (`uid=1000`, non-root, no `sudo`).
-2. **No disposable local/staging PostgreSQL (`psql`, `pg_isready`, `initdb`, `postgres` absent):** `.env` points to a remote Supabase/Supavisor pooler (`port 6543`); destructive write/rollback tests were intentionally not run against it.
-3. **No live provider credentials or OAuth accounts:** Real-provider checks for Qoder, Cursor, Kiro, Codex, Antigravity, xAI, Claude, GitHub, GLM, MiniMax, Cloudflare AI, Ammail, relay deployers, search, and TTS remain **mock-tested only / live-unverified**.
-4. **Incomplete external-runtime features (`501`) & missing source:**
-   - CodeBuddy `run` / `run-all` (`501`): requires Camoufox/Playwright + missing `*_signup.py` scripts.
-   - Ammail `auto-deploy` (`501`): requires missing `tempmail/` Worker source + `npx wrangler` CLI.
-   - `POST /api/tunnel/enable`, `tailscale-enable`, `tailscale-install` (`501`): require standalone `cloudflared` / `tailscale` binaries (auto-install intentionally disabled).
+### Blockers Still Preventing Safe Deletion of `backend/` & `fallback.rs`
+1. **Docker CLI / daemon unavailable (`docker` absent):** Default `Dockerfile` / `docker-compose.yml` image build and container smoke-test could not be executed.
+2. **No disposable local/staging PostgreSQL (`psql`, `pg_isready`, `initdb`, `postgres` absent):** Remote Supabase/Supavisor pooler was intentionally left untouched; only wire-level Supavisor simulator tests ran locally.
+3. **No live provider credentials or OAuth accounts:** Real-provider checks for Qoder, Cursor, Kiro, Codex, Antigravity, xAI, Claude, GitHub, GLM, MiniMax, Cloudflare AI, Ammail, relay deployers, search, and TTS remain **live-unverified**.
+4. **External-runtime `partial` / `missing` items (`501`):**
+   - CodeBuddy `run` / `run-all` (`501`, `missing` runtime): requires Camoufox/Playwright + `*_signup.py` scripts not present in repository.
+   - Ammail `auto-deploy` (`501`, `missing` source/CLI): requires external `tempmail/` Worker source + `wrangler` CLI.
+   - `POST /api/tunnel/enable`, `tailscale-enable`, `tailscale-install` (`501`, external binary): require standalone `cloudflared` / `tailscale` executables.
    - `POST /api/automation/codebuddy/test-proxy` SOCKS4/SOCKS5: requires `reqwest/socks` feature flag (HTTP/HTTPS proxies work natively in Rust).
-5. **`render.yaml` missing** and **stale `target/release/ultraroute-backend`** noted above.
+5. **Test coupling & deployment files:** `frontend/test/ultraroute-parity.test.js` directly imports `backend/src/lib/models/modelKind.js` and `backend/src/shared/constants/providers.js`; `render.yaml` is `missing`.
 6. **Intentional `403` security guards** (not blockers): Cowork/MCP stdio RCE bridge and privileged Antigravity MITM (`/etc/hosts`, root CA, `:443`).
-7. **`NODE_FALLBACK_URL` / `fallback.rs` retained** (unset by default in `scripts/start-rust.sh`) while `backend/` stays for rollback.
+7. **`NODE_FALLBACK_URL` / `fallback.rs` retained** (unset by default in `scripts/start-rust.sh`) until blockers 1–5 clear.
 
 ---
 
-## 2. Feature-by-Feature Comparison (Node `backend/` vs Rust `backend-rust/`)
+## 2. Feature-by-Feature Migration & Verification Matrix
 
-| Feature / Subsystem | Rust Status | Verification | External Deps / Notes |
+Status legend: `implemented`, `partial`, `missing`, `live-unverified`.
+
+| Feature / Subsystem | Status | Verification | External Deps / Notes |
 |---|---|---|---|
-| Health, version, locale, init, DB diagnostics, graceful shutdown | **Implemented** | Standalone `28/28`, Parity `33/33` | Container rebuild handles app updates |
-| Password auth, lockout, `9r_session` cookie & OIDC | **Implemented** (Live IdP unverified) | Parity + Standalone | Live IdP callback untested |
-| Settings & API Keys CRUD (`sk-` HMAC format) | **Implemented** | Parity + Standalone backup/restore | None |
-| Providers, custom nodes (SSRF), bulk, validate, `sync-models` job queue + SSE, `test-models`, `weavy/pool` | **Implemented** | Parity + Standalone | None |
-| Proxy pools CRUD + test + relay deployers (Cloudflare/Deno/Vercel) | **Implemented** (Live unverified) | Parity + Standalone (mock `201` + DB) | Live tokens untested |
-| Combos CRUD, DFS cycle detection, direct test, confirmed-only removal (`409` stale guard), `undoSnapshot` | **Implemented** | Parity + Standalone | None |
-| Model testing (single & batch pause/resume/cancel/SSE, WAV STT, error taxonomy) | **Implemented** | Parity (10 verdicts) + Standalone | None |
-| Proxy (`/v1/*`, `/v1beta/*`), media (`embeddings`, `images`, `speech`, `transcriptions`, `video`), `/api/media-proxy` | **Implemented** | Parity + Standalone (cancel verified) | Live paid upstreams untested |
-| Provider executors & translators (106 providers, Qoder COSY, Cursor Connect-RPC, Kiro EventStream, Grok/Perplexity/Antigravity) | **Implemented** (Live unverified) | Standalone mock + Parity | `NODE_FALLBACK_PROVIDERS = &[]` |
-| OAuth PKCE (`claude`, `codex`, `xai`, `antigravity`), loopback proxies (`1455`/`56121`/`51121`) + `xai` `manual-code`, device-code (`qoder`, `qwen`, `github`, `kiro`), PAT (`gitlab`), cookie (`iflow`), IDE auto-import (`cursor`, `kiro`) | **Implemented** (Live unverified) | Standalone Mode A/B + Unit tests | Live OAuth browser logins unverified |
-| Web search (`/v1/search`) & web fetch (`/v1/web/fetch`) | **Implemented** (Live unverified) | Parity SSRF + Standalone | None |
-| Usage stats, chart, stream SSE, history, logs, request-details, pricing, tags | **Implemented** | Parity + Standalone | None |
-| Per-connection quota polling (`GET /api/usage/{connectionId}`) | **Implemented** (Live unverified) | Standalone (9 providers + retry) + Unit | All 16 providers ported |
-| Catalog enrichment (`POST /api/models/metadata/refresh`) | **Implemented** (Live unverified) | Standalone (304 cache + precedence) + Unit | Honors `MODEL_CATALOG_ENRICH=off` |
-| Cloudflare Workers AI setup (`POST /api/automation/cloudflare-ai`) | **Implemented** (Live unverified) | Standalone mock (no secret echo) | Pure HTTPS (`api.cloudflare.com/client/v4`) |
-| Ammail TempMail client, HMAC webhook, OTP DB CRUD (`auto-deploy` → `501`) | **Partial** (`auto-deploy` **`501`**) | Standalone (`hmac+otp+501=ok`) | Missing `tempmail/` Worker source + `wrangler` |
-| CodeBuddy CRUD, settings, Ammail alias gen, 9router inject, `debug-vnc`, HTTP `test-proxy` (`run`/`run-all` → `501`) | **Partial** (`run`/`run-all` **`501`**) | Standalone + Unit tests (zero Python/Node) | Signup requires Camoufox/Playwright + missing `*_signup.py`; SOCKS probe needs `reqwest/socks` |
-| Leonardo admin config (`GET/PUT/POST`) | **Implemented** | Standalone KV CRUD | None |
-| TTS voices (`edge`, `openai`, `deepgram`, `elevenlabs`, `inworld`, `minimax`) | **Implemented** (Live unverified) | Standalone mocks | Live API keys untested |
-| Translator console logs, SSE, allowlisted load/save, live replay | **Implemented** | Parity + Standalone | `nativeInRust: true` |
-| CLI tools statuses & 12 JSON writers + Cowork MCP registry & tools probe | **Implemented** | Parity + Standalone | `POST cowork-settings` = **`403`** |
-| MCP stdio SSE bridge | **Restricted (`403` in Node too)** | Verified in `backend/` | Intentional RCE safeguard |
-| Antigravity MITM (`GET` status, aliases) | **Partial** (privileged ops **`403`**) | Parity + Standalone | Requires host root / CA / `:443` |
-| Tunnels (`cloudflared`, `tailscale`) | **Implemented** (external binary) | Standalone (`enable=501`, `tailscale-install=501`) | Requires standalone executables |
-| Static SPA (`frontend/dist`) | **Implemented** | Standalone + Parity (`immutable`, safe) | Unchanged React bundle |
+| Health, version, locale, init, DB diagnostics, graceful shutdown | `implemented` | Standalone `29/29`, Parity `33/33` | Container rebuild handles app updates |
+| Password auth, lockout, `9r_session` cookie & OIDC | `implemented` + `live-unverified` | Parity + Standalone | Live IdP callback untested |
+| Settings & API Keys CRUD (`sk-` HMAC format, uncached auth checks) | `implemented` | Parity + Standalone + Rust tests | Fail-closed `503` on DB error |
+| Providers, custom nodes (SSRF), bootstrap (`GET`/`POST`), `compatibility`, `sync-models` + SSE | `implemented` | Parity + Standalone + Rust tests | Bounded `CacheStore` + secret stripping |
+| Provider batch testing (`POST /api/providers/test-batch` `{ mode, providerId }`, diagnosis) | `implemented` + `live-unverified` | Rust tests (mock upstream) | Structured `diagnosis` + `summary` (`authIssues`, `inconclusive`, `failed`, `passed`) |
+| Proxy pools CRUD + test + relay deployers (Cloudflare/Deno/Vercel) | `implemented` + `live-unverified` | Parity + Standalone (mock `201` + DB) | Live relay tokens untested |
+| Combos CRUD, DFS cycle detection, direct test, confirmed-only removal (`409` guard), disabled/blocked member skip in proxy | `implemented` | Parity + Standalone + Rust tests | Proxy skips disabled/blocked combo targets without mutating DB combo |
+| Model batch testing (`confirmedFailed` vs `inconclusive` vs `authIssues`, pause/resume/cancel/SSE, WAV STT, `409` stale guard, opt-in auto-disable + details) | `implemented` | Rust tests + Frontend `modelTestStatus.test.js` + Parity | `disabledModelDetails` stored atomically; `400` rejects inconclusive auto-disable |
+| Proxy (`/v1/*`, `/v1beta/*`), media (`embeddings`, `images`, `speech`, `transcriptions`, `video`), `/api/media-proxy` | `implemented` + `live-unverified` | Parity + Standalone (cancel verified) | Live paid upstreams untested |
+| Modular Rust providers (`src/providers/{mod.rs,registry.rs,families/*,auth/*}` — 106 providers) | `implemented` + `live-unverified` | Rust unit/integration + Standalone mock | See `docs/providers-architecture.md`; `NODE_FALLBACK_PROVIDERS = &[]` |
+| OAuth PKCE (`claude`, `codex`, `xai`, `antigravity`), loopback proxies (`1455`/`56121`/`51121`) + `xai` `manual-code`, device-code (`qoder`, `qwen`, `github`, `kiro`), PAT/cookie/IDE auto-import | `implemented` + `live-unverified` | Standalone Mode A/B + Unit tests | Live OAuth browser logins unverified |
+| Web search (`/v1/search`) & web fetch (`/v1/web/fetch`) | `implemented` + `live-unverified` | Parity SSRF + Standalone | Live upstream search keys untested |
+| Usage stats, chart, stream SSE, history, logs, request-details, pricing, tags | `implemented` | Parity + Standalone | None |
+| Per-connection quota polling (`GET /api/usage/{connectionId}`) | `implemented` + `live-unverified` | Standalone (9 providers + retry) + Unit | All 16 providers ported |
+| Catalog enrichment (`POST /api/models/metadata/refresh`) | `implemented` + `live-unverified` | Standalone (304 cache + precedence) + Unit | Honors `MODEL_CATALOG_ENRICH=off` |
+| Cloudflare Workers AI setup (`POST /api/automation/cloudflare-ai`) | `implemented` + `live-unverified` | Standalone mock (no secret echo) | Pure HTTPS (`api.cloudflare.com/client/v4`) |
+| Ammail TempMail client, HMAC webhook, OTP DB CRUD (`auto-deploy` → `501`) | `partial` (`auto-deploy` `missing`) | Standalone (`hmac+otp+501=ok`) | Requires external `tempmail/` Worker source + `wrangler` |
+| CodeBuddy CRUD, settings, Ammail alias gen, 9router inject, `debug-vnc`, HTTP `test-proxy` (`run`/`run-all` → `501`) | `partial` (`run`/`run-all` `missing`) | Standalone + Unit tests | Browser signup requires Camoufox/Playwright + `*_signup.py`; SOCKS needs `reqwest/socks` |
+| Leonardo admin config (`GET/PUT/POST`) | `implemented` | Standalone KV CRUD | None |
+| TTS voices (`edge`, `openai`, `deepgram`, `elevenlabs`, `inworld`, `minimax`) | `implemented` + `live-unverified` | Standalone mocks | Live API keys untested |
+| Translator console logs, SSE, allowlisted load/save, live replay | `implemented` | Parity + Standalone | `nativeInRust: true` |
+| CLI tools statuses & 12 JSON writers + Cowork MCP registry & tools probe | `implemented` | Parity + Standalone | `POST cowork-settings` = `403` |
+| MCP stdio SSE bridge | `implemented` (intentional `403`) | Verified in `backend/` & Rust | Intentional RCE safeguard |
+| Antigravity MITM (`GET` status, aliases; privileged ops `403`) | `partial` | Parity + Standalone | Host root / CA / `:443` excluded safely |
+| Tunnels (`cloudflared`, `tailscale`; `enable`/`install` → `501`) | `partial` (external binary) | Standalone (`enable=501`, `tailscale-install=501`) | Requires standalone executables |
+| Static SPA (`frontend/dist`) | `implemented` | Standalone + Parity (`immutable`, safe) | Unchanged visual design; enhanced testing UX |
+| `render.yaml` deployment blueprint | `missing` | File check | Only `Dockerfile`, `docker-compose.yml`, `railway.toml`, `Procfile` exist |
 
 ---
 
@@ -219,3 +224,31 @@ A **fresh `release-fast` Rust binary** (`backend-rust/target/release-fast/ultrar
 - **Docker image build & container run (`docker build` / `docker-compose`):** `docker` is absent in this container.
 - **Live Supavisor + PostgreSQL runtime:** `psql`, `postgres`, and `pg_isready` are absent in this container, and the remote PostgreSQL pooler configured in `.env` was intentionally left untouched. PostgreSQL/Supavisor transaction-pooling behavior was verified via the deterministic in-process PGv3 transaction-pooler wire simulator in `backend-rust/src/db.rs` (`pg_pooler_tests`).
 
+---
+
+## 8. Provider Architecture, Testing Parity & Disabled-Model Safeguards (`2026-12-31`)
+
+### Key Changes Verified
+1. **Modular Rust Provider Organization (`backend-rust/src/providers/`, `docs/providers-architecture.md`):**
+   - Split monolithic `providers.rs` into `registry.rs`, `families/{openai_compatible,anthropic,gemini}.rs`, and `auth/{oauth_flows,signed_clients,cookie_web}.rs`, wired cleanly through `providers/mod.rs` and `executors.rs`.
+2. **Proxy Disabled/Blocked Model Enforcement (`backend-rust/src/routes/proxy.rs`):**
+   - `resolve_targets()` filters individually disabled or blocked combo member models out of request execution paths without altering stored combo definitions (`403` when all members are blocked, `404` when all remaining members are disabled).
+3. **Backend Testing & Auto-Disable Hardening (`batch_test.rs`, `providers_extra.rs`, `models_extra.rs`, `models.rs`, `model_test.rs`):**
+   - `BatchSummary` & final job reports distinguish `confirmedFailed` vs `inconclusive` vs `authIssues`, and `AutoFinishContext` snapshots `provider_conn_revisions` to skip auto-disable (`staleSkippedProviders`) if connections change mid-run.
+   - `POST /api/providers/test-batch` now honors `{ mode, providerId }` (`provider | oauth | free | apikey | compatible | all`) and emits structured per-connection `diagnosis` + `summary` (`total`, `passed`, `failed`, `authIssues`, `inconclusive`).
+   - `disabledModelDetails` (`reason`, `errorCode`, `errorMessage`, `disabledAt`, `source`) persists atomically via `kv_set_many` and returns across `/api/models/bootstrap`, `/api/models`, and `/api/models/disabled`; `POST /api/models/disabled` enforces `409` on `expectedConnections` revision mismatch and `400` on inconclusive/auth/rate-limit/5xx candidates.
+4. **Testing & Disabled-Model UX (`frontend/src/shared/utils/modelTestStatus.js`, `models/page.jsx`, `providers/*`, `ModelBatchTest.jsx`, `AutoTestPanel.jsx`, `model-tester/page.jsx`):**
+   - Unified 6 accessible semantic states (`passed` green/`check_circle`, `confirmed_failed` red/`cancel`, `auth_quota` amber/`warning`, `inconclusive` indigo/`help` or `schedule` — never red, `untested`/`disabled` grey, `testing` blue with `motion-safe:animate-spin` active-only).
+   - Added paid-probe `ConfirmModal`, explicit scope badges, separate `Retry failed` + `Retry inconclusive`, inline `Retry` actions on errors, opt-in `"Automatically disable confirmed failed models"` with durable persistence + `409` stale guard + Undo banner, and Disabled Models view displaying reason, timestamp, and `Re-enable`.
+
+### Measured Verification Results (`2026-12-31`)
+
+| Check | Command | Measured Result |
+|---|---|---|
+| Frontend unit suite | `npm run test:frontend` | **100/100 passed, 0 failed** (`638 ms`, 11 suites incl. `modelTestStatus.test.js`) |
+| Frontend lint & bundle | `node scripts/check-js.mjs && npm run build:frontend` | **350 files clean**, `tsc -b && vite build` clean (`7.36s`, 3,125 modules) |
+| Rust unit & integration suite | `PATH="$HOME/.cargo/bin:$PATH" CARGO_BUILD_JOBS=2 cargo test --profile release-fast --manifest-path backend-rust/Cargo.toml` | **74/74 passed, 0 failed** (`9.98s` run; `1m 10s` build) |
+| Rust release-fast binary build | `PATH="$HOME/.cargo/bin:$PATH" CARGO_BUILD_JOBS=2 cargo build --profile release-fast --manifest-path backend-rust/Cargo.toml` | **Succeeded in `1m 24s`** (`17M`, SHA-256 `2e6a9c4a...`) |
+| Standalone Rust binary suite | `env -u NODE_FALLBACK_URL RUST_BIN=backend-rust/target/release-fast/ultraroute-backend node scripts/standalone-rust-test.mjs` | **29/29 passed, 0 failed** |
+| Backend contract suite | `npm run test:backend` | **351/351 passed, 0 failed, 2 skipped** (`2,609 ms`) |
+| Live Docker / PostgreSQL / live probes | N/A | **Live-unverified** (`docker`/`psql` absent; no live upstream credentials) |

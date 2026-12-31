@@ -1,44 +1,43 @@
 import { useMemo } from "react";
 import PropTypes from "prop-types";
 import { Button } from "@/shared/components";
+import { classifyModelTestState } from "@/shared/utils/modelTestStatus";
 
 // ── DisabledModelsSection ───────────────────────────────────────
 // Dedicated, provider-scoped view of the Disabled models system.
 //
 // Disabled state lives in the shared `disabledModels` kv store keyed by the
-// provider's storage alias (backend/src/lib/db/repos/disabledModelsRepo.js),
-// so this section reflects the same data the Models page, the router and the
-// playground all read. It is intentionally separate from the Added models list
-// so a model never appears in both places.
-//
-// Each row shows the model name, the exact upstream model id (what the request
-// will send), the provider label, and the latest known test status.
+// provider's storage alias, alongside optional metadata in `disabledModelDetails`.
+// It is intentionally separate from the Added models list so a model never appears
+// in both places.
 
-function testBadge(testResults, modelId) {
-  const status = testResults?.[modelId];
-  if (status === "ok") {
-    return (
-      <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-green-500/10 text-green-600 dark:text-green-400">
-        working
-      </span>
-    );
+function formatDisabledAt(iso) {
+  if (!iso) return "";
+  const ms = Date.parse(String(iso));
+  if (!Number.isFinite(ms)) return "";
+  try {
+    return new Date(ms).toLocaleString();
+  } catch {
+    return "";
   }
-  if (status === "error") {
-    return (
-      <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-red-500/10 text-red-500">
-        error
-      </span>
-    );
-  }
+}
+
+function testBadge(testResults, modelId, detail) {
+  const semantic = classifyModelTestState(detail || testResults?.[modelId]);
   return (
-    <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-sidebar text-text-muted">
-      untested
+    <span
+      className={`inline-flex items-center gap-1 text-[10px] px-1.5 py-0.5 rounded font-medium ${semantic.bgClass} ${semantic.textClass}`}
+      aria-label={semantic.ariaLabel}
+    >
+      <span className="material-symbols-outlined text-[11px]" aria-hidden="true">{semantic.icon}</span>
+      {semantic.label}
     </span>
   );
 }
 
 export default function DisabledModelsSection({
   disabledIds = [],
+  disabledDetails = {},
   providerName,
   catalog = [],
   testResults = {},
@@ -49,9 +48,6 @@ export default function DisabledModelsSection({
 }) {
   const providerLabel = providerName || "this provider";
 
-  // Prefer the discovered catalog (real model name + upstream id), then the
-  // added-model aliases, then the bare disabled id. All three sources are
-  // keyed by the same model id, so a disabled model is always rendered once.
   const rows = useMemo(() => {
     const catalogById = new Map(catalog.filter((m) => m?.id).map((m) => [m.id, m]));
     const aliasNames = new Map();
@@ -64,16 +60,16 @@ export default function DisabledModelsSection({
     }
     return (disabledIds || []).map((id) => {
       const entry = catalogById.get(id);
+      const detail = disabledDetails?.[id] || null;
       return {
         id,
-        // The exact upstream id is `id`; `name` is display-only and is never
-        // sent upstream.
         name: entry?.name || aliasNames.get(id) || id,
         type: entry?.type || "llm",
         isFree: entry?.isFree ?? null,
+        detail,
       };
     });
-  }, [disabledIds, catalog, modelAliases]);
+  }, [disabledIds, disabledDetails, catalog, modelAliases]);
 
   if (rows.length === 0) return null;
 
@@ -104,33 +100,57 @@ export default function DisabledModelsSection({
       </div>
 
       <div className="flex flex-col divide-y divide-black/[0.03] dark:divide-white/[0.03]">
-        {rows.map((row) => (
-          <div
-            key={row.id}
-            className="flex flex-wrap items-center gap-2 py-1.5"
-            title={`${row.name} — upstream model id: ${row.id}`}
-          >
-            {testBadge(testResults, row.id)}
-            <span className="text-sm truncate max-w-[280px]">{row.name}</span>
-            {row.name !== row.id && (
-              <code className="text-[11px] font-mono text-text-muted bg-sidebar px-1.5 py-0.5 rounded">
-                {row.id}
-              </code>
-            )}
-            <span className="text-[11px] text-text-muted truncate">{providerLabel}</span>
-            {onEnable && (
-              <button
-                onClick={() => onEnable(row.id)}
-                disabled={busy}
-                className="ml-auto flex items-center gap-1 rounded-lg border border-border px-2 py-1 text-[11px] text-text-muted transition-colors hover:border-primary/40 hover:text-primary disabled:opacity-40"
-                title={`Enable ${row.id} again`}
-              >
-                <span className="material-symbols-outlined text-[13px]">restart_alt</span>
-                Enable
-              </button>
-            )}
-          </div>
-        ))}
+        {rows.map((row) => {
+          const reason = row.detail?.reason || row.detail?.errorMessage || "";
+          const when = formatDisabledAt(row.detail?.disabledAt);
+          const sourceLabel = row.detail?.source === "auto_disable"
+            ? "auto-disabled"
+            : row.detail?.source === "manual"
+            ? "manual"
+            : "";
+          return (
+            <div
+              key={row.id}
+              className="flex flex-wrap items-center justify-between gap-2 py-2"
+              title={`${row.name} — upstream model id: ${row.id}`}
+            >
+              <div className="min-w-0 flex-1 flex flex-col gap-0.5">
+                <div className="flex flex-wrap items-center gap-2">
+                  {testBadge(testResults, row.id, row.detail)}
+                  <span className="text-sm truncate max-w-[280px]">{row.name}</span>
+                  {row.name !== row.id && (
+                    <code className="text-[11px] font-mono text-text-muted bg-sidebar px-1.5 py-0.5 rounded">
+                      {row.id}
+                    </code>
+                  )}
+                  <span className="text-[11px] text-text-muted truncate">{providerLabel}</span>
+                  {sourceLabel && (
+                    <span className="text-[10px] font-mono text-text-muted bg-sidebar px-1.5 py-0.5 rounded">
+                      {sourceLabel}
+                    </span>
+                  )}
+                </div>
+                {(reason || when) && (
+                  <p className="text-[11px] text-text-muted truncate">
+                    {reason || "Disabled"}
+                    {when ? ` · ${when}` : ""}
+                  </p>
+                )}
+              </div>
+              {onEnable && (
+                <button
+                  onClick={() => onEnable(row.id)}
+                  disabled={busy}
+                  className="ml-auto flex items-center gap-1 rounded-lg border border-border px-2 py-1 text-[11px] text-text-muted transition-colors hover:border-primary/40 hover:text-primary disabled:opacity-40"
+                  title={`Enable ${row.id} again`}
+                >
+                  <span className="material-symbols-outlined text-[13px]">restart_alt</span>
+                  Enable
+                </button>
+              )}
+            </div>
+          );
+        })}
       </div>
     </div>
   );
@@ -138,6 +158,7 @@ export default function DisabledModelsSection({
 
 DisabledModelsSection.propTypes = {
   disabledIds: PropTypes.arrayOf(PropTypes.string),
+  disabledDetails: PropTypes.object,
   providerName: PropTypes.string,
   catalog: PropTypes.array,
   testResults: PropTypes.object,

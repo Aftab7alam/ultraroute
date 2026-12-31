@@ -59,9 +59,13 @@ pub fn is_inconclusive_code(code: &str) -> bool {
     matches!(
         code,
         "auth"
+            | "auth_error"
             | "billing"
+            | "billing_quota"
             | "rate_limited"
+            | "rate_limit"
             | "network"
+            | "network_error"
             | "timeout"
             | "not_configured"
             | "not_applicable"

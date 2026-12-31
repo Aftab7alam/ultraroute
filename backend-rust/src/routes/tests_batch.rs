@@ -8,9 +8,9 @@ use crate::routes::model_test::{get_kind_timeout_ms, resolve_probe_timeout_ms};
 use crate::state::AppState;
 use axum::body::Bytes;
 use axum::extract::State as AxumState;
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::post;
+use axum::routing::{get, post};
 use axum::{Json, Router};
 use chrono::{TimeZone, Utc};
 use reqwest::Client;
@@ -215,6 +215,25 @@ async fn mock_video(
     Json(json!({ "id": "vid-job-123", "status": "queued" })).into_response()
 }
 
+async fn mock_models(
+    AxumState(st): AxumState<MockUpstreamState>,
+    headers: HeaderMap,
+) -> Response {
+    st.record_call("__models_list");
+    let auth = headers
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    if auth.contains("bad-key") {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": { "message": "Invalid API key" } })),
+        )
+            .into_response();
+    }
+    Json(json!({ "data": [{ "id": "ok-model", "object": "model" }] })).into_response()
+}
+
 struct TestHarness {
     dir: PathBuf,
     base_url: String,
@@ -249,6 +268,7 @@ async fn start_harness() -> TestHarness {
 
     let mock_state = MockUpstreamState::default();
     let mock_app = Router::new()
+        .route("/v1/models", get(mock_models))
         .route("/v1/chat/completions", post(mock_chat))
         .route("/v1/embeddings", post(mock_embeddings))
         .route("/v1/images/generations", post(mock_images))
@@ -822,3 +842,366 @@ fn timezone_validation_and_next_run_math_work_for_iana_zones() {
     let next = compute_next_run_at("13:30", Some("Asia/Kolkata"), from).unwrap();
     assert_eq!(next, "2026-06-01T08:00:00+00:00");
 }
+
+#[tokio::test]
+async fn proxy_skips_disabled_and_blocked_combo_members_without_modifying_combo() {
+    let h = start_harness().await;
+    seed_custom_provider(&h, "openai-compatible-r", "rp").await;
+
+    // Create combo referencing disabled + ok model
+    let combo_resp = h
+        .client
+        .post(format!("{}/api/combos", h.base_url))
+        .header("x-9r-cli-token", &h.state.cli_token)
+        .json(&json!({
+            "name": "safe-combo",
+            "strategy": "priority",
+            "models": ["rp/disabled-model", "rp/ok-model"]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert!(
+        matches!(combo_resp.status().as_u16(), 200 | 201),
+        "expected combo create 200/201, got {}",
+        combo_resp.status()
+    );
+
+    // Disable first combo member
+    let dis_resp = h
+        .client
+        .post(format!("{}/api/models/disabled", h.base_url))
+        .header("x-9r-cli-token", &h.state.cli_token)
+        .json(&json!({
+            "providerAlias": "rp",
+            "ids": ["disabled-model"],
+            "source": "manual",
+            "reason": "Manually disabled in test"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dis_resp.status(), StatusCode::OK);
+
+    // Route through combo -> should succeed via rp/ok-model without ever hitting disabled-model
+    let chat_resp = h
+        .client
+        .post(format!("{}/v1/chat/completions", h.base_url))
+        .header("x-9r-cli-token", &h.state.cli_token)
+        .json(&json!({
+            "model": "safe-combo",
+            "messages": [{ "role": "user", "content": "hi" }]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(chat_resp.status(), StatusCode::OK);
+    assert_eq!(h.mock_state.calls_for("disabled-model"), 0);
+    assert_eq!(h.mock_state.calls_for("ok-model"), 1);
+
+    // Verify combo definition remained intact in DB
+    let combos = h.state.db.list_combos().await.unwrap();
+    let saved = combos
+        .iter()
+        .find(|c| c.get("name").and_then(|v| v.as_str()) == Some("safe-combo"))
+        .expect("saved combo");
+    assert_eq!(
+        saved["models"],
+        json!(["rp/disabled-model", "rp/ok-model"]),
+        "combo members must never be modified when routing skips disabled entries"
+    );
+
+    // Single disabled model request returns 404
+    let single_dis = h
+        .client
+        .post(format!("{}/v1/chat/completions", h.base_url))
+        .header("x-9r-cli-token", &h.state.cli_token)
+        .json(&json!({
+            "model": "rp/disabled-model",
+            "messages": [{ "role": "user", "content": "hi" }]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(single_dis.status(), StatusCode::NOT_FOUND);
+
+    // Blocked model returns 403
+    h.state
+        .db
+        .kv_set("modelBlocks", "rp", &json!(["blocked-model"]))
+        .await
+        .unwrap();
+    h.state.invalidate_domains(&["models", "v1_models"]).await;
+
+    let blocked_resp = h
+        .client
+        .post(format!("{}/v1/chat/completions", h.base_url))
+        .header("x-9r-cli-token", &h.state.cli_token)
+        .json(&json!({
+            "model": "rp/blocked-model",
+            "messages": [{ "role": "user", "content": "hi" }]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(blocked_resp.status(), StatusCode::FORBIDDEN);
+
+    // Re-enable disabled-model -> clears disabledDetails and succeeds
+    let en_resp = h
+        .client
+        .delete(format!(
+            "{}/api/models/disabled?providerAlias=rp&id=disabled-model",
+            h.base_url
+        ))
+        .header("x-9r-cli-token", &h.state.cli_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(en_resp.status(), StatusCode::OK);
+
+    let dis_after: Value = h
+        .client
+        .get(format!("{}/api/models/disabled?providerAlias=rp", h.base_url))
+        .header("x-9r-cli-token", &h.state.cli_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(dis_after["ids"], json!([]));
+    assert_eq!(dis_after["details"], json!({}));
+
+    let enabled_chat = h
+        .client
+        .post(format!("{}/v1/chat/completions", h.base_url))
+        .header("x-9r-cli-token", &h.state.cli_token)
+        .json(&json!({
+            "model": "rp/disabled-model",
+            "messages": [{ "role": "user", "content": "hi" }]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(enabled_chat.status(), StatusCode::OK);
+    assert_eq!(h.mock_state.calls_for("disabled-model"), 1);
+}
+
+#[tokio::test]
+async fn providers_test_batch_supports_mode_and_classifies_diagnosis() {
+    let h = start_harness().await;
+    seed_custom_provider(&h, "openai-compatible-ok", "pok").await;
+
+    // Seed second connection with invalid key to trigger 401 auth_error diagnosis
+    h.state
+        .db
+        .upsert_connection(&json!({
+            "id": "conn-bad-auth",
+            "provider": "openai-compatible-ok",
+            "name": "Bad Auth Conn",
+            "apiKey": "bad-key-1234",
+            "isActive": true,
+            "providerSpecificData": {
+                "baseUrl": h.mock_url,
+            }
+        }))
+        .await
+        .unwrap();
+    h.state.invalidate_domains(&["providers", "models", "v1_models"]).await;
+
+    let compat_resp: Value = h
+        .client
+        .post(format!("{}/api/providers/test-batch", h.base_url))
+        .header("x-9r-cli-token", &h.state.cli_token)
+        .json(&json!({ "mode": "compatible" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(compat_resp["mode"], "compatible");
+    assert_eq!(compat_resp["summary"]["total"], 2);
+    assert_eq!(compat_resp["summary"]["passed"], 1);
+    assert_eq!(compat_resp["summary"]["failed"], 1);
+    assert_eq!(compat_resp["summary"]["authIssues"], 1);
+    assert_eq!(compat_resp["summary"]["inconclusive"], 0);
+    assert!(compat_resp["testedAt"].as_str().is_some());
+
+    let results = compat_resp["results"].as_array().unwrap();
+    let bad = results
+        .iter()
+        .find(|r| r["connectionId"] == "conn-bad-auth")
+        .expect("bad auth result");
+    assert_eq!(bad["valid"], false);
+    assert_eq!(bad["diagnosis"]["type"], "auth_error");
+    assert!(bad["latencyMs"].is_u64());
+
+    let good = results
+        .iter()
+        .find(|r| r["connectionId"] == "conn-pok")
+        .expect("good result");
+    assert_eq!(good["valid"], true);
+    assert_eq!(good["authType"], "apikey");
+}
+
+#[tokio::test]
+async fn auto_disable_api_enforces_confirmed_only_and_stale_connection_guard() {
+    let h = start_harness().await;
+    seed_custom_provider(&h, "openai-compatible-guard", "grd").await;
+
+    let conn = h
+        .state
+        .db
+        .get_connection_by_id("conn-grd")
+        .await
+        .unwrap()
+        .unwrap();
+    let updated_at = conn["updatedAt"].as_str().unwrap_or("").to_string();
+
+    // 1. Inconclusive / auth failures MUST be rejected (400) for auto_disable
+    let bad_resp = h
+        .client
+        .post(format!("{}/api/models/disabled", h.base_url))
+        .header("x-9r-cli-token", &h.state.cli_token)
+        .json(&json!({
+            "provider": "grd",
+            "ids": ["err-429-temp"],
+            "source": "auto_disable",
+            "expectedConnections": { "conn-grd": updated_at },
+            "details": {
+                "err-429-temp": {
+                    "reason": "Rate limited",
+                    "errorCode": "rate_limit",
+                    "statusCode": 429
+                }
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_resp.status(), StatusCode::BAD_REQUEST);
+
+    // 2. Stale expectedConnections timestamp MUST return 409 Conflict
+    let stale_resp = h
+        .client
+        .post(format!("{}/api/models/disabled", h.base_url))
+        .header("x-9r-cli-token", &h.state.cli_token)
+        .json(&json!({
+            "provider": "grd",
+            "ids": ["err-404-depr"],
+            "source": "auto_disable",
+            "expectedConnections": { "conn-grd": "2020-01-01T00:00:00Z" },
+            "details": {
+                "err-404-depr": {
+                    "reason": "Model deprecated (404)",
+                    "errorCode": "deprecated",
+                    "statusCode": 404
+                }
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stale_resp.status(), StatusCode::CONFLICT);
+    let stale_body: Value = stale_resp.json().await.unwrap();
+    assert_eq!(stale_body["stale"], true);
+
+    // 3. Confirmed failure with matching connection revision succeeds & persists disabledDetails
+    let ok_resp = h
+        .client
+        .post(format!("{}/api/models/disabled", h.base_url))
+        .header("x-9r-cli-token", &h.state.cli_token)
+        .json(&json!({
+            "provider": "grd",
+            "ids": ["err-404-depr"],
+            "source": "auto_disable",
+            "expectedConnections": { "conn-grd": updated_at },
+            "details": {
+                "err-404-depr": {
+                    "reason": "Model deprecated (404)",
+                    "errorCode": "deprecated",
+                    "statusCode": 404,
+                    "errorMessage": "Model not found"
+                }
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok_resp.status(), StatusCode::OK);
+
+    // Visible in GET /api/models/disabled and GET /api/models/bootstrap
+    let dis: Value = h
+        .client
+        .get(format!("{}/api/models/disabled?providerAlias=grd", h.base_url))
+        .header("x-9r-cli-token", &h.state.cli_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(dis["ids"], json!(["err-404-depr"]));
+    assert_eq!(dis["details"]["err-404-depr"]["source"], "auto_disable");
+    assert_eq!(dis["details"]["err-404-depr"]["errorCode"], "deprecated");
+
+    let boot: Value = h
+        .client
+        .get(format!("{}/api/models/bootstrap", h.base_url))
+        .header("x-9r-cli-token", &h.state.cli_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(boot["disabledDetails"]["grd/err-404-depr"].is_object());
+}
+
+#[tokio::test]
+async fn batch_summary_tracks_confirmed_failed_vs_inconclusive() {
+    let h = start_harness().await;
+    seed_custom_provider(&h, "openai-compatible-sum", "sum").await;
+    seed_custom_provider(&h, "openai-compatible-sumauth", "sum-auth").await;
+
+    let created: Value = h
+        .client
+        .post(format!("{}/api/models/test-batch", h.base_url))
+        .header("x-9r-cli-token", &h.state.cli_token)
+        .json(&json!({
+            "models": [
+                { "model": "sum/ok-model", "kind": "llm" },
+                { "model": "sum-auth/err-401-bad", "kind": "llm" },
+                { "model": "sum/err-402-quota", "kind": "llm" },
+                { "model": "sum/err-429-rate", "kind": "llm" },
+                { "model": "sum/err-500-down", "kind": "llm" },
+                { "model": "sum/err-404-depr", "kind": "llm" },
+                { "model": "sum/err-probe-mismatch", "kind": "llm" }
+            ],
+            "concurrency": 3
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let job_id = created["jobId"].as_str().unwrap();
+    let done = poll_until_done(&h, job_id, 10_000).await;
+    assert_eq!(done["status"], "done");
+    assert_eq!(done["summary"]["total"], 7);
+    assert_eq!(done["summary"]["passed"], 1);
+    assert_eq!(done["summary"]["failed"], 4);
+    assert_eq!(done["summary"]["confirmedFailed"], 1);
+    assert_eq!(done["summary"]["authIssues"], 3);
+    assert_eq!(done["summary"]["inconclusive"], 5);
+    assert_eq!(done["report"]["confirmedFailedCount"], 1);
+    assert_eq!(done["report"]["inconclusiveCount"], 5);
+    assert_eq!(
+        done["report"]["confirmedFailedModels"],
+        json!(["sum/err-404-depr"])
+    );
+}
+

@@ -59,17 +59,29 @@ pub(crate) fn normalize_grouped_model_map(rows: Vec<(String, Value)>) -> Map<Str
         .collect()
 }
 
+pub(crate) fn build_disabled_details_map(rows: Vec<(String, Value)>) -> Map<String, Value> {
+    let mut out = Map::new();
+    for (k, v) in rows {
+        let trimmed = k.trim();
+        if trimmed.contains('/') && v.is_object() {
+            out.insert(trimmed.to_string(), v);
+        }
+    }
+    out
+}
+
 pub async fn get_models(State(state): State<AppState>) -> Response {
     let db = state.db.clone();
     let ttl = state.cache.config.catalog_ttl;
     match state
         .cache
         .get_or_load(&state.db, "models:summary", "models", ttl, || async move {
-            const SCOPES: [&str; 4] = [
+            const SCOPES: [&str; 5] = [
                 "modelAliases",
                 "customModels",
                 "disabledModels",
                 "modelBlocks",
+                "disabledModelDetails",
             ];
             let mut scopes = db
                 .kv_get_scopes(&SCOPES)
@@ -88,10 +100,14 @@ pub async fn get_models(State(state): State<AppState>) -> Response {
             );
             let blocked =
                 normalize_grouped_model_map(scopes.remove("modelBlocks").unwrap_or_default());
+            let disabled_details = build_disabled_details_map(
+                scopes.remove("disabledModelDetails").unwrap_or_default(),
+            );
             Ok(json!({
                 "aliases": aliases,
                 "customModels": custom,
                 "disabled": disabled,
+                "disabledDetails": disabled_details,
                 "blocked": blocked,
             }))
         })
@@ -175,12 +191,21 @@ pub async fn get_disabled(
     let item = match state
         .cache
         .get_or_load(&state.db, "models:disabled", "models", ttl, || async move {
-            let rows = db
-                .kv_get_all("disabledModels")
+            const SCOPES: [&str; 2] = ["disabledModels", "disabledModelDetails"];
+            let mut scopes = db
+                .kv_get_scopes(&SCOPES)
                 .await
                 .map_err(|e| format!("Failed to fetch disabled models: {e}"))?;
-            let disabled = normalize_grouped_model_map(rows);
-            Ok(json!({ "disabled": disabled }))
+            let disabled = normalize_grouped_model_map(
+                scopes.remove("disabledModels").unwrap_or_default(),
+            );
+            let disabled_details = build_disabled_details_map(
+                scopes.remove("disabledModelDetails").unwrap_or_default(),
+            );
+            Ok(json!({
+                "disabled": disabled,
+                "disabledDetails": disabled_details,
+            }))
         })
         .await
     {
@@ -203,7 +228,20 @@ pub async fn get_disabled(
             .and_then(|d| d.get(alias))
             .cloned()
             .unwrap_or_else(|| json!([]));
-        return Json(json!({ "ids": ids })).into_response();
+        let prefix = format!("{alias}/");
+        let mut details = Map::new();
+        if let Some(all_details) = item
+            .value
+            .get("disabledDetails")
+            .and_then(|v| v.as_object())
+        {
+            for (k, v) in all_details {
+                if let Some(mid) = k.strip_prefix(&prefix) {
+                    details.insert(mid.to_string(), v.clone());
+                }
+            }
+        }
+        return Json(json!({ "ids": ids, "details": details })).into_response();
     }
 
     item.to_json_response()
@@ -299,7 +337,8 @@ pub async fn update_disabled(
         .and_then(|v| v.as_array())
         .map(|arr| {
             arr.iter()
-                .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                .filter_map(|v| v.as_str().map(|s| s.trim().to_string()))
+                .filter(|s| !s.is_empty())
                 .collect()
         })
         .unwrap_or_default();
@@ -319,14 +358,219 @@ pub async fn update_disabled(
         "set"
     };
 
+    let is_disable_op = matches!(mode, "disable" | "add" | "set");
+    let source = body
+        .get("source")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("manual");
+    let require_confirmed = body
+        .get("requireConfirmedFailure")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(source == "auto_disable");
+
+    if is_disable_op {
+        if let Some(expected_map) = body.get("expectedConnections").and_then(|v| v.as_object()) {
+            if !expected_map.is_empty() {
+                let current_conns = match state.db.list_connections().await {
+                    Ok(c) => c,
+                    Err(_) => return db_unavailable("Failed to verify provider connections"),
+                };
+                for (conn_key, expected_val) in expected_map {
+                    let expected_ts = expected_val.as_str().unwrap_or("");
+                    if let Some(matched) = current_conns
+                        .iter()
+                        .find(|c| c.get("id").and_then(|v| v.as_str()) == Some(conn_key.as_str()))
+                    {
+                        let active = matched
+                            .get("isActive")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(true);
+                        let current_ts = matched
+                            .get("updatedAt")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("");
+                        if !active || current_ts != expected_ts {
+                            return (
+                                StatusCode::CONFLICT,
+                                Json(json!({
+                                    "error": "Provider connections changed after tests started; re-run tests before disabling models.",
+                                    "stale": true,
+                                    "connectionId": conn_key,
+                                })),
+                            )
+                                .into_response();
+                        }
+                    } else {
+                        return (
+                            StatusCode::CONFLICT,
+                            Json(json!({
+                                "error": "Expected provider connection no longer exists; re-run tests before disabling models.",
+                                "stale": true,
+                                "connectionId": conn_key,
+                            })),
+                        )
+                            .into_response();
+                    }
+                }
+            }
+        }
+    }
+
+    let details_obj = body.get("details").and_then(|v| v.as_object());
+    let mut skipped_inconclusive = 0usize;
+    if is_disable_op && require_confirmed && !incoming.is_empty() {
+        let mut filtered = Vec::with_capacity(incoming.len());
+        for mid in incoming {
+            let full_key = format!("{provider}/{mid}");
+            let detail = details_obj
+                .and_then(|m| m.get(&mid).or_else(|| m.get(&full_key)));
+            let Some(d) = detail else {
+                skipped_inconclusive += 1;
+                continue;
+            };
+            let explicit_inconclusive = d
+                .get("inconclusive")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let err_code = d
+                .get("errorCode")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let raw_status = d.get("status").and_then(|v| v.as_str()).unwrap_or("");
+            let disallowed_status = matches!(
+                raw_status,
+                "passed"
+                    | "ok"
+                    | "timeout"
+                    | "not_configured"
+                    | "not_applicable"
+                    | "auth_quota"
+                    | "inconclusive"
+                    | "cancelled"
+                    | "skipped"
+                    | "testing"
+                    | "untested"
+                    | "pending"
+            );
+            let disallowed_code = err_code.is_empty()
+                || crate::routes::model_test::is_inconclusive_code(err_code);
+            let status_code_num = d
+                .get("statusCode")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            let disallowed_http_status =
+                matches!(status_code_num, 401 | 402 | 403 | 429) || status_code_num >= 500;
+            if explicit_inconclusive
+                || disallowed_status
+                || disallowed_code
+                || disallowed_http_status
+            {
+                skipped_inconclusive += 1;
+                continue;
+            }
+            filtered.push(mid);
+        }
+        incoming = filtered;
+        if incoming.is_empty() {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "error": "Only confirmed model failures can be auto-disabled; auth, billing, rate-limit, timeout, and inconclusive errors were excluded.",
+                    "skippedInconclusive": skipped_inconclusive,
+                })),
+            )
+                .into_response();
+        }
+    }
+
+    let existing_for_clear = if mode == "clear" {
+        state.db.kv_get_all("disabledModelDetails").await.ok()
+    } else {
+        None
+    };
+
+    let incoming_for_details = incoming.clone();
     let next = match mutate_grouped_scope(&state, "disabledModels", &provider, incoming, mode).await {
         Ok(n) => n,
         Err(_) => return db_unavailable("Failed to update disabled models"),
     };
+
+    if is_disable_op {
+        let now_iso = chrono::Utc::now().to_rfc3339();
+        let top_reason = body
+            .get("reason")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let mut detail_entries: Vec<(String, Value)> = Vec::new();
+        for mid in &incoming_for_details {
+            let full_key = format!("{provider}/{mid}");
+            let d = details_obj.and_then(|m| m.get(mid).or_else(|| m.get(&full_key)));
+            let error_code = d
+                .and_then(|x| x.get("errorCode"))
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            let error_message = d
+                .and_then(|x| x.get("errorMessage").or_else(|| x.get("message")))
+                .and_then(|v| v.as_str())
+                .map(crate::safety::redact_secrets);
+            let reason = d
+                .and_then(|x| x.get("reason"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or(top_reason)
+                .or(error_code.as_deref())
+                .unwrap_or("Disabled manually")
+                .to_string();
+            let rec = json!({
+                "reason": reason,
+                "errorCode": error_code,
+                "errorMessage": error_message,
+                "disabledAt": now_iso,
+                "source": source,
+                "connectionId": d.and_then(|x| x.get("connectionId")).cloned().unwrap_or(Value::Null),
+                "connectionUpdatedAt": d.and_then(|x| x.get("connectionUpdatedAt")).cloned().unwrap_or(Value::Null),
+            });
+            detail_entries.push((full_key, rec));
+        }
+        if !detail_entries.is_empty()
+            && state
+                .db
+                .kv_set_many("disabledModelDetails", &detail_entries)
+                .await
+                .is_err()
+        {
+            return db_unavailable("Failed to persist disabled model metadata");
+        }
+    } else if mode == "clear" {
+        let prefix = format!("{provider}/");
+        for (k, _) in existing_for_clear.unwrap_or_default() {
+            if k.starts_with(&prefix) {
+                let _ = state.db.kv_delete("disabledModelDetails", &k).await;
+            }
+        }
+    } else {
+        for mid in &incoming_for_details {
+            let _ = state
+                .db
+                .kv_delete("disabledModelDetails", &format!("{provider}/{mid}"))
+                .await;
+        }
+    }
+
     state
         .invalidate_domains(&["models", "v1_models", "availability"])
         .await;
-    Json(json!({ "success": true, "provider": provider, "models": next })).into_response()
+    Json(json!({
+        "success": true,
+        "provider": provider,
+        "models": next,
+        "skippedInconclusive": skipped_inconclusive,
+    }))
+    .into_response()
 }
 
 pub async fn get_blocks(State(state): State<AppState>) -> Response {

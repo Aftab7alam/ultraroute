@@ -487,8 +487,14 @@ export default function ProviderHealthPage() {
       </div>
 
       {error && (
-        <div className="rounded-[10px] border border-red-500/30 bg-red-500/10 px-3 py-2 text-sm text-red-600 dark:text-red-400">
-          {error}
+        <div className="flex items-center justify-between gap-3 rounded-[10px] border border-red-500/30 bg-red-500/10 px-3 py-2 text-sm text-red-600 dark:text-red-400">
+          <div className="flex items-center gap-2 min-w-0">
+            <span className="material-symbols-outlined text-[16px] shrink-0">error</span>
+            <span className="truncate">{error}</span>
+          </div>
+          <Button size="sm" variant="secondary" onClick={load}>
+            Retry
+          </Button>
         </div>
       )}
 

@@ -5,6 +5,7 @@ import { AI_PROVIDERS, getProviderAlias } from "@/shared/constants/providers";
 import { cachedJson, invalidateCache } from "@/shared/utils/cachedJson";
 import { buildActiveModelCatalog, normalizeProviderKey } from "@/shared/utils/activeModelCatalog";
 import { modelPrimaryLabel } from "@/shared/utils/modelDisplay";
+import { classifyModelTestState } from "@/shared/utils/modelTestStatus";
 import ModelBatchTest from "@/pages/providers/components/ModelBatchTest";
 
 const TABS = [
@@ -803,6 +804,7 @@ export default function ModelTesterPage() {
   ), [suiteFiltered]);
 
   const [suiteTestStatusMap, setSuiteTestStatusMap] = useState({});
+  const [suiteTestDetailsMap, setSuiteTestDetailsMap] = useState({});
   const effectiveSuiteResults = useMemo(() => {
     const out = {};
     for (const e of allEntries) {
@@ -810,9 +812,18 @@ export default function ModelTesterPage() {
       else if (e.testStatus === "failed") out[e.fullModel] = "error";
       else if (e.testStatus === "deprecated") out[e.fullModel] = "deprecated";
       else if (e.testStatus === "not_configured") out[e.fullModel] = "not_configured";
+      else if (e.testStatus === "timeout") out[e.fullModel] = "timeout";
     }
     return { ...out, ...suiteTestStatusMap };
   }, [allEntries, suiteTestStatusMap]);
+
+  const effectiveSuiteDetails = useMemo(() => {
+    const out = {};
+    for (const e of allEntries) {
+      if (testResults[e.key]) out[e.fullModel] = testResults[e.key];
+    }
+    return { ...out, ...suiteTestDetailsMap };
+  }, [allEntries, testResults, suiteTestDetailsMap]);
 
   const handleSuiteSingleProbe = async (entry) => {
     if (suiteSingleTesting.includes(entry.fullModel)) return;
@@ -823,13 +834,27 @@ export default function ModelTesterPage() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ model: entry.fullModel, kind: toProbeKind(entry.kind || entry.category) }),
       });
-      const data = await res.json();
+      const data = await res.json().catch(() => ({}));
       setSuiteTestStatusMap((prev) => ({
         ...prev,
         [entry.fullModel]: data.ok ? "ok" : data.errorCode === "not_configured" ? "not_configured" : "error",
       }));
+      setSuiteTestDetailsMap((prev) => ({
+        ...prev,
+        [entry.fullModel]: {
+          status: data.ok ? "passed" : "failed",
+          errorCode: data.errorCode || null,
+          statusCode: data.status ?? data.statusCode ?? null,
+          errorMessage: data.ok ? null : (data.error || "Probe failed"),
+          inconclusive: Boolean(!data.ok && data.inconclusive),
+        },
+      }));
     } catch {
       setSuiteTestStatusMap((prev) => ({ ...prev, [entry.fullModel]: "error" }));
+      setSuiteTestDetailsMap((prev) => ({
+        ...prev,
+        [entry.fullModel]: { status: "failed", errorCode: "network_error", inconclusive: true, errorMessage: "Network error" },
+      }));
     } finally {
       setSuiteSingleTesting((prev) => prev.filter((id) => id !== entry.fullModel));
     }
@@ -1699,9 +1724,12 @@ export default function ModelTesterPage() {
               models={suiteBatchModels}
               disabled={suiteBatchModels.length === 0}
               testResults={effectiveSuiteResults}
-              onResult={(fullModel, status) => {
+              testDetails={effectiveSuiteDetails}
+              scopeLabel={`Scope: ${suiteBatchModels.length} suite model${suiteBatchModels.length === 1 ? "" : "s"}`}
+              onResult={(fullModel, status, rec) => {
                 if (status === "testing") return;
                 setSuiteTestStatusMap((prev) => ({ ...prev, [fullModel]: status }));
+                if (rec) setSuiteTestDetailsMap((prev) => ({ ...prev, [fullModel]: rec }));
               }}
               onBatchEnd={() => loadCatalog()}
               scopeLocked
@@ -1710,21 +1738,20 @@ export default function ModelTesterPage() {
             <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
               {suiteFiltered.slice(0, 120).map((entry) => {
                 const st = effectiveSuiteResults[entry.fullModel];
+                const detail = effectiveSuiteDetails[entry.fullModel] || null;
                 const isSingleTesting = suiteSingleTesting.includes(entry.fullModel);
-                const borderCls = st === "ok"
-                  ? "border-green-500/40"
-                  : st === "error"
-                    ? "border-red-500/40"
-                    : st === "deprecated"
-                      ? "border-amber-500/40"
-                      : "border-border";
+                const semantic = classifyModelTestState(detail || st, { isTesting: isSingleTesting });
+                const inlineErr = (semantic.isConfirmedFailure || semantic.isAuthQuota || semantic.isInconclusive)
+                  ? (detail?.errorMessage || "")
+                  : "";
                 return (
-                  <div key={entry.key} className={`min-w-0 flex items-center gap-2 px-3 py-2.5 rounded-xl border bg-background/60 ${borderCls}`}>
+                  <div key={entry.key} className={`min-w-0 flex items-center gap-2 px-3 py-2.5 rounded-xl border bg-background/60 ${semantic.borderClass}`}>
                     <span
-                      className="material-symbols-outlined text-base shrink-0"
-                      style={st === "ok" ? { color: "#22c55e" } : st === "error" ? { color: "#ef4444" } : st === "deprecated" ? { color: "#f59e0b" } : undefined}
+                      className={`material-symbols-outlined text-base shrink-0 ${semantic.semanticState === "untested" && !isSingleTesting ? "text-text-muted" : semantic.textClass} ${semantic.isSpinning ? "motion-safe:animate-spin" : ""}`}
+                      aria-label={semantic.ariaLabel}
+                      title={semantic.ariaLabel}
                     >
-                      {st === "ok" ? "check_circle" : st === "error" ? "cancel" : isSingleTesting ? "progress_activity" : "smart_toy"}
+                      {semantic.semanticState === "untested" && !isSingleTesting ? "smart_toy" : semantic.icon}
                     </span>
                     <div className="min-w-0 flex-1 flex flex-col gap-0.5">
                       <span className="text-xs font-mono truncate" title={entry.fullModel}>
@@ -1734,18 +1761,28 @@ export default function ModelTesterPage() {
                         <span className="text-[9px] font-bold px-1.5 py-0.5 rounded bg-sidebar text-text-muted uppercase">
                           {entry.kind || entry.category}
                         </span>
+                        {semantic.semanticState !== "untested" && (
+                          <span className={`text-[9px] font-semibold px-1.5 py-0.5 rounded ${semantic.bgClass} ${semantic.textClass}`}>
+                            {semantic.label}
+                          </span>
+                        )}
                         {!entry.hasConnection && (
                           <span className="text-[9px] px-1.5 py-0.5 rounded bg-sidebar text-text-muted">NO CONNECTION</span>
                         )}
                       </div>
+                      {inlineErr && (
+                        <span className={`text-[10px] truncate ${semantic.textClass}`} title={inlineErr}>
+                          {inlineErr}
+                        </span>
+                      )}
                     </div>
                     <button
                       onClick={() => handleSuiteSingleProbe(entry)}
                       disabled={isSingleTesting || !entry.hasConnection}
                       title={entry.hasConnection ? "Quick ping" : "No connection"}
-                      className="p-1 rounded text-text-muted hover:text-primary hover:bg-sidebar disabled:opacity-40"
+                      className={`p-1 rounded hover:bg-sidebar disabled:opacity-40 ${isSingleTesting ? "text-blue-500" : "text-text-muted hover:text-primary"}`}
                     >
-                      <span className="material-symbols-outlined text-base" style={isSingleTesting ? { animation: "spin 1s linear infinite" } : undefined}>
+                      <span className={`material-symbols-outlined text-base ${isSingleTesting ? "motion-safe:animate-spin" : ""}`}>
                         {isSingleTesting ? "progress_activity" : "play_arrow"}
                       </span>
                     </button>

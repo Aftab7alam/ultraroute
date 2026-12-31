@@ -4,6 +4,7 @@ mod config;
 mod db;
 mod executors;
 mod provider_translators;
+mod providers;
 mod qoder_and_cursor;
 mod registry;
 mod routes;

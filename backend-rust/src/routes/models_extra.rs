@@ -1006,6 +1006,7 @@ pub fn build_bootstrap_payload(
         "syncedModels": synced_models,
         "aliases": aliases,
         "disabled": disabled,
+        "disabledDetails": json!({}),
         "blocked": blocked,
         "testResults": test_results,
         "capabilities": capabilities,
@@ -1019,7 +1020,7 @@ pub async fn get_bootstrap(State(state): State<AppState>) -> Response {
     match state
         .cache
         .get_or_load(&state.db, "models:bootstrap", "models", ttl, || async move {
-            const SCOPES: [&str; 7] = [
+            const SCOPES: [&str; 8] = [
                 "customModels",
                 "syncedModels",
                 "modelAliases",
@@ -1027,13 +1028,17 @@ pub async fn get_bootstrap(State(state): State<AppState>) -> Response {
                 "modelBlocks",
                 "modelTestResults",
                 "modelMetadata",
+                "disabledModelDetails",
             ];
             let (connections, nodes, mut scopes_map) = db
                 .load_bootstrap_snapshot(&SCOPES)
                 .await
                 .map_err(|e| format!("Failed to load bootstrap snapshot: {e}"))?;
 
-            Ok(build_bootstrap_payload(
+            let disabled_details = crate::routes::models::build_disabled_details_map(
+                scopes_map.remove("disabledModelDetails").unwrap_or_default(),
+            );
+            let mut payload = build_bootstrap_payload(
                 connections,
                 nodes,
                 scopes_map.remove("customModels").unwrap_or_default(),
@@ -1043,7 +1048,14 @@ pub async fn get_bootstrap(State(state): State<AppState>) -> Response {
                 scopes_map.remove("modelBlocks").unwrap_or_default(),
                 scopes_map.remove("modelTestResults").unwrap_or_default(),
                 scopes_map.remove("modelMetadata").unwrap_or_default(),
-            ))
+            );
+            if let Some(obj) = payload.as_object_mut() {
+                obj.insert(
+                    "disabledDetails".to_string(),
+                    Value::Object(disabled_details),
+                );
+            }
+            Ok(payload)
         })
         .await
     {
@@ -1071,9 +1083,48 @@ pub async fn bootstrap(State(state): State<AppState>) -> Response {
     .into_response()
 }
 
-/// POST /api/providers/test-batch — tests multiple saved connections concurrently in-process.
+fn provider_auth_group(provider_id: &str, conn: &Value) -> String {
+    const FREE_SET: &[&str] = &[
+        "kiro",
+        "gemini-cli",
+        "gitlab",
+        "codebuddy",
+        "qoder",
+        "iflow",
+        "opencode",
+    ];
+    if let Some(auth_type) = conn.get("authType").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+        if auth_type == "oauth" && FREE_SET.contains(&provider_id) {
+            return "free".to_string();
+        }
+        return auth_type.to_string();
+    }
+    if FREE_SET.contains(&provider_id) {
+        return "free".to_string();
+    }
+    if crate::registry::is_custom_node_provider(provider_id) {
+        return "compatible".to_string();
+    }
+    "apikey".to_string()
+}
+
+/// POST /api/providers/test-batch — tests saved connections concurrently in-process
+/// supporting both `{ mode, providerId }` (UI) and `{ connectionIds }` / `{ ids }`.
 pub async fn providers_test_batch(State(state): State<AppState>, Json(body): Json<Value>) -> Response {
-    let ids: Vec<String> = body
+    let mode_opt = body
+        .get("mode")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let provider_id_opt = body
+        .get("providerId")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let explicit_ids: Vec<String> = body
         .get("connectionIds")
         .or_else(|| body.get("ids"))
         .and_then(|v| v.as_array())
@@ -1083,17 +1134,116 @@ pub async fn providers_test_batch(State(state): State<AppState>, Json(body): Jso
                 .collect()
         })
         .unwrap_or_default();
-    if ids.is_empty() {
+
+    let target_ids: Vec<String> = if let Some(ref mode) = mode_opt {
+        let all_conns = match state.db.list_connections().await {
+            Ok(cs) => cs,
+            Err(_) => {
+                return (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(json!({ "error": "Failed to load connections" })),
+                )
+                    .into_response();
+            }
+        };
+        let active_conns: Vec<Value> = all_conns
+            .into_iter()
+            .filter(|c| c.get("isActive").and_then(|v| v.as_bool()).unwrap_or(true))
+            .collect();
+
+        let filtered: Vec<Value> = match mode.as_str() {
+            "provider" => {
+                let Some(ref target_pid) = provider_id_opt else {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        Json(json!({ "error": "providerId is required when mode is 'provider'" })),
+                    )
+                        .into_response();
+                };
+                let norm_target = state.registry.normalize_id(target_pid);
+                active_conns
+                    .into_iter()
+                    .filter(|c| {
+                        let p = c.get("provider").and_then(|v| v.as_str()).unwrap_or("");
+                        p == target_pid || state.registry.normalize_id(p) == norm_target
+                    })
+                    .collect()
+            }
+            "oauth" => active_conns
+                .into_iter()
+                .filter(|c| {
+                    let p = c.get("provider").and_then(|v| v.as_str()).unwrap_or("");
+                    provider_auth_group(p, c) == "oauth"
+                })
+                .collect(),
+            "free" => active_conns
+                .into_iter()
+                .filter(|c| {
+                    let p = c.get("provider").and_then(|v| v.as_str()).unwrap_or("");
+                    provider_auth_group(p, c) == "free"
+                })
+                .collect(),
+            "apikey" => active_conns
+                .into_iter()
+                .filter(|c| {
+                    let p = c.get("provider").and_then(|v| v.as_str()).unwrap_or("");
+                    provider_auth_group(p, c) == "apikey"
+                })
+                .collect(),
+            "compatible" => active_conns
+                .into_iter()
+                .filter(|c| {
+                    let p = c.get("provider").and_then(|v| v.as_str()).unwrap_or("");
+                    crate::registry::is_openai_compatible_provider(p)
+                        || crate::registry::is_anthropic_compatible_provider(p)
+                })
+                .collect(),
+            "all" => active_conns,
+            _ => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({
+                        "error": "Invalid mode. Use: provider, oauth, free, apikey, compatible, all"
+                    })),
+                )
+                    .into_response();
+            }
+        };
+        filtered
+            .into_iter()
+            .filter_map(|c| c.get("id").and_then(|v| v.as_str()).map(str::to_string))
+            .collect()
+    } else if !explicit_ids.is_empty() {
+        explicit_ids
+    } else {
         return (
             StatusCode::BAD_REQUEST,
-            Json(json!({ "error": "connectionIds[] is required" })),
+            Json(json!({ "error": "mode or connectionIds[] is required" })),
         )
             .into_response();
+    };
+
+    let tested_at = chrono::Utc::now().to_rfc3339();
+    if target_ids.is_empty() {
+        return Json(json!({
+            "mode": mode_opt,
+            "providerId": provider_id_opt,
+            "results": [],
+            "summary": {
+                "total": 0,
+                "passed": 0,
+                "failed": 0,
+                "authIssues": 0,
+                "inconclusive": 0,
+            },
+            "testedAt": tested_at,
+        }))
+        .into_response();
     }
 
     let sem = Arc::new(tokio::sync::Semaphore::new(5));
     let mut handles = Vec::new();
-    for (idx, id) in ids.into_iter().take(50).enumerate() {
+    for (idx, id) in target_ids.into_iter().take(200).enumerate() {
         let permit = sem.clone().acquire_owned().await.ok();
         let st = state.clone();
         handles.push(tokio::spawn(async move {
@@ -1111,7 +1261,48 @@ pub async fn providers_test_batch(State(state): State<AppState>, Json(body): Jso
     }
     ordered.sort_by_key(|(idx, _)| *idx);
     let results: Vec<Value> = ordered.into_iter().map(|(_, v)| v).collect();
-    Json(json!({ "results": results })).into_response()
+
+    let total = results.len();
+    let passed = results
+        .iter()
+        .filter(|r| r.get("valid").and_then(|v| v.as_bool()).unwrap_or(false))
+        .count();
+    let auth_issues = results
+        .iter()
+        .filter(|r| {
+            !r.get("valid").and_then(|v| v.as_bool()).unwrap_or(false)
+                && matches!(
+                    r.get("diagnosis").and_then(|d| d.get("type")).and_then(|v| v.as_str()),
+                    Some("auth_error" | "billing_quota" | "rate_limited")
+                )
+        })
+        .count();
+    let inconclusive = results
+        .iter()
+        .filter(|r| {
+            !r.get("valid").and_then(|v| v.as_bool()).unwrap_or(false)
+                && matches!(
+                    r.get("diagnosis").and_then(|d| d.get("type")).and_then(|v| v.as_str()),
+                    Some("timeout" | "network_error")
+                )
+        })
+        .count();
+    let failed = total.saturating_sub(passed);
+
+    Json(json!({
+        "mode": mode_opt,
+        "providerId": provider_id_opt,
+        "results": results,
+        "summary": {
+            "total": total,
+            "passed": passed,
+            "failed": failed,
+            "authIssues": auth_issues,
+            "inconclusive": inconclusive,
+        },
+        "testedAt": chrono::Utc::now().to_rfc3339(),
+    }))
+    .into_response()
 }
 
 #[cfg(test)]
