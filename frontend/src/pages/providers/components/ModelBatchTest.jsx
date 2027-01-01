@@ -40,6 +40,7 @@ export default function ModelBatchTest({
   testDetails,
   onResult,
   onBatchActiveChange,
+  onActiveModelsChange,
   onBatchStart,
   onBatchEnd,
   scopeLocked,
@@ -67,11 +68,13 @@ export default function ModelBatchTest({
   const startAbortRef = useRef(null);
   const onResultRef = useRef(onResult);
   const onBatchActiveChangeRef = useRef(onBatchActiveChange);
+  const onActiveModelsChangeRef = useRef(onActiveModelsChange);
   const onBatchStartRef = useRef(onBatchStart);
   const onBatchEndRef = useRef(onBatchEnd);
   const endedJobsRef = useRef(new Set());
   onResultRef.current = onResult;
   onBatchActiveChangeRef.current = onBatchActiveChange;
+  onActiveModelsChangeRef.current = onActiveModelsChange;
   onBatchStartRef.current = onBatchStart;
   onBatchEndRef.current = onBatchEnd;
 
@@ -117,6 +120,15 @@ export default function ModelBatchTest({
       }
     }
     const isFinished = snapshot.status === "done" || snapshot.status === "cancelled";
+    const isPausedOrStopping = snapshot.status === "paused"
+      || snapshot.status === "pausing"
+      || snapshot.status === "stopping";
+    const nextActiveModels = (isFinished || isPausedOrStopping)
+      ? []
+      : (Array.isArray(snapshot.activeModels)
+        ? snapshot.activeModels.filter(Boolean)
+        : (snapshot.current && snapshot.summary?.testing > 0 ? [snapshot.current] : []));
+    onActiveModelsChangeRef.current?.(nextActiveModels);
     setJob((j) => (j ? {
       ...j,
       summary: snapshot.summary,
@@ -132,6 +144,7 @@ export default function ModelBatchTest({
     if (isFinished) {
       activeRef.current = false;
       onBatchActiveChangeRef.current?.(false);
+      onActiveModelsChangeRef.current?.([]);
       if (!endedJobsRef.current.has(snapshot.jobId)) {
         endedJobsRef.current.add(snapshot.jobId);
         onBatchEndRef.current?.(snapshot);
@@ -148,6 +161,7 @@ export default function ModelBatchTest({
         activeRef.current = false;
         if (!mountedRef.current) return;
         onBatchActiveChangeRef.current?.(false);
+        onActiveModelsChangeRef.current?.([]);
         setJob((current) => (current ? { ...current, finished: true, status: "expired" } : current));
         setBatchError("This test job expired before it finished. Results are incomplete — run the test again.");
         onBatchEndRef.current?.({ jobId, status: "expired", aborted: true, results: [] });
@@ -322,6 +336,7 @@ export default function ModelBatchTest({
       setBatchError(e.message);
       activeRef.current = false;
       onBatchActiveChangeRef.current?.(false);
+      onActiveModelsChangeRef.current?.([]);
       setJob(null);
       onBatchEndRef.current?.({ aborted: true, status: "error", error: e.message, results: [] });
     }
@@ -689,6 +704,7 @@ ModelBatchTest.propTypes = {
   testDetails: PropTypes.object,
   onResult: PropTypes.func.isRequired,
   onBatchActiveChange: PropTypes.func,
+  onActiveModelsChange: PropTypes.func,
   onBatchStart: PropTypes.func,
   onBatchEnd: PropTypes.func,
   scopeLocked: PropTypes.bool,

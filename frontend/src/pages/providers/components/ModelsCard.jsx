@@ -285,9 +285,16 @@ export default function ModelsCard({ providerId, kindFilter, providerAliasOverri
           disabled={connections.length === 0}
           testResults={modelTestResults}
           onResult={handleBatchResult}
+          onActiveModelsChange={(activeFullIds) => {
+            const prefix = `${providerAlias}/`;
+            setBatchTestingIds((activeFullIds || []).map((fid) => (
+              typeof fid === "string" && fid.startsWith(prefix) ? fid.slice(prefix.length) : fid
+            )));
+          }}
+          onBatchEnd={() => setBatchTestingIds([])}
         />
 
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+        <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3">
           {displayModels.map((model) => {
             const fullModel = `${providerAlias}/${model.id}`;
             const existingAlias = Object.entries(modelAliases).find(([, m]) => m === fullModel)?.[0];

@@ -220,12 +220,27 @@ impl Db {
                 .ok()
                 .and_then(|v| v.trim().parse::<u32>().ok())
                 .unwrap_or(8)
-                .clamp(1, 15);
+                .clamp(1, 32);
+            let acquire_timeout_secs: u64 = std::env::var("PG_ACQUIRE_TIMEOUT_SECS")
+                .ok()
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .unwrap_or(15)
+                .clamp(2, 120);
+            let idle_timeout_secs: u64 = std::env::var("PG_IDLE_TIMEOUT_SECS")
+                .ok()
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .unwrap_or(60)
+                .clamp(5, 3600);
+            let max_lifetime_secs: u64 = std::env::var("PG_MAX_LIFETIME_SECS")
+                .ok()
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .unwrap_or(900)
+                .clamp(30, 7200);
             let pool = PgPoolOptions::new()
                 .max_connections(max_conns)
-                .acquire_timeout(Duration::from_secs(15))
-                .idle_timeout(Some(Duration::from_secs(60)))
-                .max_lifetime(Some(Duration::from_secs(900)))
+                .acquire_timeout(Duration::from_secs(acquire_timeout_secs))
+                .idle_timeout(Some(Duration::from_secs(idle_timeout_secs)))
+                .max_lifetime(Some(Duration::from_secs(max_lifetime_secs)))
                 .test_before_acquire(true)
                 .after_release(|conn, _meta| {
                     Box::pin(async move { Ok(!Connection::should_flush(conn)) })
@@ -238,7 +253,13 @@ impl Db {
                 metrics: Arc::new(DbMetrics::default()),
             };
             db.ensure_schema().await?;
-            tracing::info!("DB dialect: PostgreSQL (transaction-pinned + simple-query pooler mode)");
+            tracing::info!(
+                max_conns,
+                acquire_timeout_secs,
+                idle_timeout_secs,
+                max_lifetime_secs,
+                "DB dialect: PostgreSQL (transaction-pinned + simple-query pooler mode)"
+            );
             Ok(db)
         } else {
             if let Some(parent) = cfg.sqlite_path.parent() {
@@ -3952,6 +3973,61 @@ mod pg_pooler_tests {
             state.total_client_conns.load(Ordering::SeqCst) >= 3,
             "expected pool to establish fresh connections after cancellation and error"
         );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn tight_session_pooler_cap_handles_concurrent_burst_and_acquire_timeout_recovery() {
+        // Simulate a tight session-mode pooler budget (e.g. PG_POOL_MAX=2) under higher concurrency
+        let (url, state, server) = spawn_pooler(2, 25).await;
+        let tight_pool = PgPoolOptions::new()
+            .max_connections(2)
+            .acquire_timeout(Duration::from_millis(250))
+            .connect_with(
+                sqlx::postgres::PgConnectOptions::from_str(&url)
+                    .expect("valid pg url")
+                    .statement_cache_capacity(0),
+            )
+            .await
+            .expect("tight pool connect");
+
+        let db = Db {
+            backend: DbBackend::Postgres(tight_pool.clone()),
+            metrics: Arc::new(DbMetrics::default()),
+        };
+
+        // 1. Burst of 16 concurrent reads sharing 2 pool connections succeeds cleanly
+        let mut burst = Vec::new();
+        for _ in 0..16 {
+            let d = db.clone();
+            burst.push(tokio::spawn(async move {
+                let (conns, nodes) = d.load_providers_snapshot().await.expect("providers read");
+                assert_eq!(conns.len(), 2);
+                assert_eq!(nodes.len(), 1);
+            }));
+        }
+        for t in burst {
+            t.await.expect("burst task succeeded");
+        }
+
+        // 2. Exhaustion + timeout + clean recovery: hold both pool connections longer than acquire_timeout
+        let c1 = tight_pool.acquire().await.expect("acquire slot 1");
+        let c2 = tight_pool.acquire().await.expect("acquire slot 2");
+        let exhausted = db.list_connections().await;
+        assert!(
+            exhausted.is_err(),
+            "3rd concurrent caller must surface bounded timeout when PG_POOL_MAX is exhausted"
+        );
+        drop(c1);
+        drop(c2);
+
+        // Once pool slots are released, subsequent queries recover immediately without wedging
+        let recovered = db
+            .list_connections()
+            .await
+            .expect("pool must recover cleanly once connections are returned");
+        assert_eq!(recovered.len(), 2);
+        assert_eq!(state.errored_conn_reuses.load(Ordering::SeqCst), 0);
         server.abort();
     }
 }

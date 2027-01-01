@@ -44,7 +44,13 @@ FRONTEND_DIST=/mnt/hdd/ultraroute/frontend/dist
 JWT_SECRET=replace-with-a-long-random-secret
 INITIAL_PASSWORD=replace-with-a-secure-password
 API_KEY_SECRET=replace-with-a-long-random-secret
+# Optional external PostgreSQL instead of SQLite:
+# DATABASE_URL=postgresql://USER:PASS@HOST:5432/DB
+# PG_POOL_MAX=8
+# PG_ACQUIRE_TIMEOUT_SECS=15
 ```
+
+When using hosted PostgreSQL (e.g. **Supabase Session Pooler** for long-running instances on port `5432`), keep `PG_POOL_MAX` conservative (`4`–`8`) so pooler connection slots are never exhausted.
 
 Create the data directory:
 

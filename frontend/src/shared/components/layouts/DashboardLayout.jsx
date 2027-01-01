@@ -1,7 +1,12 @@
 
-import { useState, Suspense } from "react";
+import { useEffect, useState, Suspense } from "react";
 import { useLocation, Outlet } from 'react-router-dom';
 import { useNotificationStore } from "@/store/notificationStore";
+import {
+  readSidebarPreferences,
+  writeSidebarPreferences,
+  clampSidebarWidth,
+} from "@/shared/utils/sidebarState";
 import Sidebar from "../Sidebar";
 import Header from "../Header";
 import { PageFallback } from "../PageFallback";
@@ -33,9 +38,38 @@ function getToastStyle(type) {
 
 export default function DashboardLayout() {
   const [sidebarOpen, setSidebarOpen] = useState(false);
+  const [sidebarPrefs, setSidebarPrefs] = useState(() =>
+    readSidebarPreferences(typeof globalThis !== "undefined" ? globalThis.localStorage : null)
+  );
   const { pathname } = useLocation();
   const notifications = useNotificationStore((state) => state.notifications);
   const removeNotification = useNotificationStore((state) => state.removeNotification);
+
+  useEffect(() => {
+    writeSidebarPreferences(
+      typeof globalThis !== "undefined" ? globalThis.localStorage : null,
+      sidebarPrefs
+    );
+  }, [sidebarPrefs]);
+
+  useEffect(() => {
+    if (!sidebarOpen) return undefined;
+    const handleKeyDown = (e) => {
+      if (e.key === "Escape") {
+        setSidebarOpen(false);
+      }
+    };
+    globalThis.addEventListener("keydown", handleKeyDown);
+    return () => globalThis.removeEventListener("keydown", handleKeyDown);
+  }, [sidebarOpen]);
+
+  const handleToggleCollapse = () => {
+    setSidebarPrefs((prev) => ({ ...prev, collapsed: !prev.collapsed }));
+  };
+
+  const handleWidthChange = (nextWidth) => {
+    setSidebarPrefs((prev) => ({ ...prev, width: clampSidebarWidth(nextWidth) }));
+  };
 
   return (
     <div className="flex h-screen w-full overflow-hidden bg-bg">
@@ -77,8 +111,13 @@ export default function DashboardLayout() {
       )}
 
       {/* Sidebar - Desktop */}
-      <div className="hidden lg:flex">
-        <Sidebar />
+      <div className="hidden lg:flex shrink-0">
+        <Sidebar
+          collapsed={sidebarPrefs.collapsed}
+          onToggleCollapse={handleToggleCollapse}
+          width={sidebarPrefs.width}
+          onWidthChange={handleWidthChange}
+        />
       </div>
 
       {/* Sidebar - Mobile */}

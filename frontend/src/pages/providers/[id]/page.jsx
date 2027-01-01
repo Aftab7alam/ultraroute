@@ -1321,6 +1321,12 @@ export default function ProviderDetailPage() {
             testDetails={modelTestDetails}
             scopeLabel={`Scope: ${providerDisplayAlias} models (${testableModels.length})`}
             onResult={handleBatchResult}
+            onActiveModelsChange={(activeFullIds) => {
+              const prefix = `${providerStorageAlias}/`;
+              setBatchTestingIds((activeFullIds || []).map((fid) => (
+                typeof fid === "string" && fid.startsWith(prefix) ? fid.slice(prefix.length) : fid
+              )));
+            }}
             onBatchEnd={() => setBatchTestingIds([])}
             scopeLocked
           />
@@ -1331,7 +1337,7 @@ export default function ProviderDetailPage() {
             {(hasMultipleKinds || displayModels.length > 0) && (
               <SectionHeader icon="star" label="Custom Models" count={providerCustomModels.length} />
             )}
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+            <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3">
               {providerCustomModels.map((model) => (
                 <ModelRow
                   key={`${model.id}-${model.type}`}
@@ -1365,7 +1371,7 @@ export default function ProviderDetailPage() {
         {hasMultipleKinds && imageModels.length > 0 && (
           <>
             <SectionHeader icon="brush" label="Image Generation" count={imageModels.length} />
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+            <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3">
               {renderModelChips(imageModels)}
             </div>
           </>
@@ -1375,7 +1381,7 @@ export default function ProviderDetailPage() {
         {hasMultipleKinds && videoModels.length > 0 && (
           <>
             <SectionHeader icon="movie" label="Video Generation" count={videoModels.length} />
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+            <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3">
               {renderModelChips(videoModels)}
             </div>
           </>
@@ -1385,7 +1391,7 @@ export default function ProviderDetailPage() {
         {hasMultipleKinds && ttsModels.length > 0 && (
           <>
             <SectionHeader icon="record_voice_over" label="Speech (TTS)" count={ttsModels.length} />
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+            <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3">
               {renderModelChips(ttsModels)}
             </div>
           </>
@@ -1395,7 +1401,7 @@ export default function ProviderDetailPage() {
         {hasMultipleKinds && sttModels.length > 0 && (
           <>
             <SectionHeader icon="mic" label="Speech-to-Text" count={sttModels.length} />
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+            <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3">
               {renderModelChips(sttModels)}
             </div>
           </>
@@ -1405,7 +1411,7 @@ export default function ProviderDetailPage() {
         {hasMultipleKinds && embeddingModels.length > 0 && (
           <>
             <SectionHeader icon="hub" label="Embeddings" count={embeddingModels.length} />
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+            <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3">
               {renderModelChips(embeddingModels)}
             </div>
           </>
@@ -1417,7 +1423,7 @@ export default function ProviderDetailPage() {
             {hasMultipleKinds && (imageModels.length > 0 || videoModels.length > 0 || ttsModels.length > 0 || sttModels.length > 0 || embeddingModels.length > 0) && (
               <SectionHeader icon="smart_toy" label="Chat / LLM" count={llmModels.length} />
             )}
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+            <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3">
               {!hasMultipleKinds
                 ? renderModelChips(displayModels)
                 : renderModelChips(llmModels)

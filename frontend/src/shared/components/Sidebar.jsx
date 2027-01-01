@@ -1,12 +1,19 @@
 
 import { useState, useEffect } from "react";
 import PropTypes from "prop-types";
-import { Link } from 'react-router-dom';
-import { useLocation } from 'react-router-dom';
+import { Link, useLocation } from "react-router-dom";
 import { cn } from "@/shared/utils/cn";
 import { APP_CONFIG, UPDATER_CONFIG } from "@/shared/constants/config";
 import { MEDIA_PROVIDER_KINDS } from "@/shared/constants/providers";
 import { useCopyToClipboard } from "@/shared/hooks/useCopyToClipboard";
+import {
+  SIDEBAR_COLLAPSED_WIDTH,
+  SIDEBAR_DEFAULT_WIDTH,
+  SIDEBAR_MAX_WIDTH,
+  SIDEBAR_MIN_WIDTH,
+  clampSidebarWidth,
+  stepSidebarWidth,
+} from "@/shared/utils/sidebarState";
 import Button from "./Button";
 import { ConfirmModal } from "./Modal";
 import NineRemotePromoModal from "./NineRemotePromoModal";
@@ -43,7 +50,13 @@ const systemItems = [
   { href: "/dashboard/skills", label: "Skills", icon: "extension" },
 ];
 
-export default function Sidebar({ onClose }) {
+export default function Sidebar({
+  onClose,
+  collapsed = false,
+  onToggleCollapse,
+  width = SIDEBAR_DEFAULT_WIDTH,
+  onWidthChange,
+}) {
   const { pathname } = useLocation();
   const [mediaOpen, setMediaOpen] = useState(false);
   const [showRemoteModal, setShowRemoteModal] = useState(false);
@@ -53,7 +66,12 @@ export default function Sidebar({ onClose }) {
   const [isUpdating, setIsUpdating] = useState(false);
   const [shutdownCountdown, setShutdownCountdown] = useState(0);
   const [enableTranslator, setEnableTranslator] = useState(false);
+  const [isResizing, setIsResizing] = useState(false);
   const { copied, copy } = useCopyToClipboard(2000);
+
+  const isDesktop = !onClose;
+  const isCollapsed = Boolean(isDesktop && collapsed);
+  const resolvedWidth = isCollapsed ? SIDEBAR_COLLAPSED_WIDTH : clampSidebarWidth(width);
 
   const INSTALL_CMD = UPDATER_CONFIG.installCmdLatest;
 
@@ -107,33 +125,108 @@ export default function Sidebar({ onClose }) {
     setShutdownCountdown(0);
   };
 
-  // Note: legacy updater poll removed. New flow: copy install cmd + shutdown server,
-  // user runs the command manually in another terminal.
+  const handleResizePointerDown = (e) => {
+    if (!isDesktop || isCollapsed || typeof onWidthChange !== "function") return;
+    e.preventDefault();
+    const startX = e.clientX;
+    const startWidth = resolvedWidth;
+    setIsResizing(true);
 
+    const handleMove = (moveEvent) => {
+      const next = clampSidebarWidth(startWidth + (moveEvent.clientX - startX));
+      onWidthChange(next);
+    };
+    const handleUp = () => {
+      setIsResizing(false);
+      globalThis.removeEventListener("pointermove", handleMove);
+      globalThis.removeEventListener("pointerup", handleUp);
+      globalThis.removeEventListener("pointercancel", handleUp);
+    };
+
+    globalThis.addEventListener("pointermove", handleMove);
+    globalThis.addEventListener("pointerup", handleUp);
+    globalThis.addEventListener("pointercancel", handleUp);
+  };
+
+  const handleResizeKeyDown = (e) => {
+    if (!isDesktop || isCollapsed || typeof onWidthChange !== "function") return;
+    if (e.key === "ArrowRight") {
+      e.preventDefault();
+      onWidthChange(stepSidebarWidth(resolvedWidth, 16));
+    } else if (e.key === "ArrowLeft") {
+      e.preventDefault();
+      onWidthChange(stepSidebarWidth(resolvedWidth, -16));
+    } else if (e.key === "Home") {
+      e.preventDefault();
+      onWidthChange(SIDEBAR_MIN_WIDTH);
+    } else if (e.key === "End") {
+      e.preventDefault();
+      onWidthChange(SIDEBAR_MAX_WIDTH);
+    }
+  };
 
   return (
     <>
-      <aside className="flex w-72 flex-col border-r border-border-subtle bg-vibrancy backdrop-blur-xl transition-colors duration-300 min-h-full">
-        {/* Traffic lights */}
-        <div className="flex items-center gap-2 px-6 pt-5 pb-2">
-          <div className="w-3 h-3 rounded-full bg-[#FF5F56]" />
-          <div className="w-3 h-3 rounded-full bg-[#FFBD2E]" />
-          <div className="w-3 h-3 rounded-full bg-[#27C93F]" />
+      <aside
+        data-testid={isDesktop ? "desktop-sidebar" : "mobile-sidebar"}
+        data-collapsed={isCollapsed ? "true" : "false"}
+        style={isDesktop ? { width: `${resolvedWidth}px` } : undefined}
+        className={cn(
+          "relative flex shrink-0 flex-col border-r border-border-subtle bg-vibrancy backdrop-blur-xl min-h-full",
+          isDesktop ? (isResizing ? "transition-none select-none" : "transition-[width,background-color] duration-200") : "w-72 transition-colors duration-300"
+        )}
+      >
+        {/* Traffic lights + desktop collapse toggle */}
+        <div
+          className={cn(
+            "flex items-center pt-5 pb-2",
+            isCollapsed ? "justify-center px-2" : "justify-between px-6"
+          )}
+        >
+          {!isCollapsed && (
+            <div className="flex items-center gap-2">
+              <div className="w-3 h-3 rounded-full bg-[#FF5F56]" />
+              <div className="w-3 h-3 rounded-full bg-[#FFBD2E]" />
+              <div className="w-3 h-3 rounded-full bg-[#27C93F]" />
+            </div>
+          )}
+          {isDesktop && typeof onToggleCollapse === "function" && (
+            <button
+              type="button"
+              data-testid="sidebar-collapse-toggle"
+              onClick={onToggleCollapse}
+              title={isCollapsed ? "Expand sidebar" : "Collapse sidebar"}
+              aria-label={isCollapsed ? "Expand sidebar" : "Collapse sidebar"}
+              aria-expanded={!isCollapsed}
+              className="flex items-center justify-center size-7 rounded-md text-text-muted hover:text-text-main hover:bg-surface-2 transition-colors cursor-pointer"
+            >
+              <span className="material-symbols-outlined text-[18px]">
+                {isCollapsed ? "left_panel_open" : "left_panel_close"}
+              </span>
+            </button>
+          )}
         </div>
 
         {/* Logo */}
-        <div className="px-6 py-4 flex flex-col gap-2">
-          <Link to="/dashboard" className="flex items-center gap-3">
+        <div className={cn("flex flex-col gap-2", isCollapsed ? "px-2 py-3 items-center" : "px-6 py-4")}>
+          <Link
+            to="/dashboard"
+            onClick={onClose}
+            title="Ultraroute"
+            className={cn("flex items-center", isCollapsed ? "justify-center" : "gap-3")}
+          >
             <img src="/branding/ultraroute-logo.png" alt="Ultraroute" width={36} height={36} className="size-9 shrink-0 rounded-[10px] object-cover" />
-            <div className="flex flex-col">
-              <h1 className="text-lg font-semibold tracking-tight text-text-main leading-tight">
-                Ultraroute
-              </h1>
-              <span className="text-[10px] text-text-muted mt-0.5 leading-none">AI Provider Router</span>
-              <span className="text-[10px] text-text-muted opacity-75 mt-0.5 leading-none">v{APP_CONFIG.version}</span>
-            </div>
+            {!isCollapsed && (
+              <div className="flex flex-col min-w-0">
+                <h1 className="text-lg font-semibold tracking-tight text-text-main leading-tight truncate">
+                  Ultraroute
+                </h1>
+                <span className="text-[10px] text-text-muted mt-0.5 leading-none">AI Provider Router</span>
+                <span className="text-[10px] text-text-muted opacity-75 mt-0.5 leading-none">v{APP_CONFIG.version}</span>
+              </div>
+            )}
           </Link>
-          {updateInfo && (
+          {updateInfo && !isCollapsed && (
             <div className="flex flex-col gap-1.5 rounded p-1 -m-1">
               <span className="text-xs font-semibold text-green-600 dark:text-amber-500">
                 ↑ New version available: v{updateInfo.latestVersion}
@@ -160,14 +253,17 @@ export default function Sidebar({ onClose }) {
         </div>
 
         {/* Navigation */}
-        <nav className="flex-1 px-4 py-2 space-y-0.5 overflow-y-auto custom-scrollbar">
+        <nav className={cn("flex-1 py-2 space-y-0.5 overflow-y-auto custom-scrollbar", isCollapsed ? "px-2" : "px-4")}>
           {navItems.map((item) => (
             <Link
               key={item.href}
               to={item.href}
               onClick={onClose}
+              title={isCollapsed ? item.label : undefined}
+              aria-label={isCollapsed ? item.label : undefined}
               className={cn(
-                "flex items-center gap-3 px-3 py-1 rounded-lg transition-all group",
+                "flex items-center rounded-lg transition-all group",
+                isCollapsed ? "justify-center px-2 py-1.5" : "gap-3 px-3 py-1",
                 isActive(item.href)
                   ? "bg-primary/10 text-primary"
                   : "text-text-muted hover:bg-surface-2 hover:text-text-main"
@@ -175,69 +271,88 @@ export default function Sidebar({ onClose }) {
             >
               <span
                 className={cn(
-                  "material-symbols-outlined text-[18px]",
+                  "material-symbols-outlined text-[18px] shrink-0",
                   isActive(item.href) ? "fill-1" : "group-hover:text-primary transition-colors"
                 )}
               >
                 {item.icon}
               </span>
-              <span className="text-[13px] font-medium">{item.label}</span>
+              {!isCollapsed && <span className="text-[13px] font-medium truncate">{item.label}</span>}
             </Link>
           ))}
 
           {/* System section */}
           <div className="pt-3 mt-2 space-y-0.5">
-            <p className="px-4 text-xs font-semibold text-text-muted/60 uppercase tracking-wider mb-2">
-              System
-            </p>
+            {isCollapsed ? (
+              <div className="border-t border-border-subtle mx-1 my-2" aria-hidden="true" />
+            ) : (
+              <p className="px-4 text-xs font-semibold text-text-muted/60 uppercase tracking-wider mb-2">
+                System
+              </p>
+            )}
 
             {/* Media Providers accordion */}
             <button
+              type="button"
               onClick={() => setMediaOpen((v) => !v)}
+              title={isCollapsed ? "Media Providers" : undefined}
+              aria-label={isCollapsed ? "Media Providers" : undefined}
+              aria-expanded={mediaOpen}
               className={cn(
-                "w-full flex items-center gap-3 px-3 py-1 rounded-lg transition-all group",
+                "w-full flex items-center rounded-lg transition-all group cursor-pointer",
+                isCollapsed ? "justify-center px-2 py-1.5" : "gap-3 px-3 py-1",
                 pathname.startsWith("/dashboard/media-providers")
                   ? "bg-primary/10 text-primary"
                   : "text-text-muted hover:bg-surface-2 hover:text-text-main"
               )}
             >
-              <span className="material-symbols-outlined text-[18px]">perm_media</span>
-              <span className="text-[13px] font-medium flex-1 text-left">Media Providers</span>
-              <span className="material-symbols-outlined text-[14px] transition-transform" style={{ transform: mediaOpen ? "rotate(180deg)" : "rotate(0deg)" }}>
-                expand_more
-              </span>
+              <span className="material-symbols-outlined text-[18px] shrink-0">perm_media</span>
+              {!isCollapsed && (
+                <>
+                  <span className="text-[13px] font-medium flex-1 text-left truncate">Media Providers</span>
+                  <span className="material-symbols-outlined text-[14px] transition-transform" style={{ transform: mediaOpen ? "rotate(180deg)" : "rotate(0deg)" }}>
+                    expand_more
+                  </span>
+                </>
+              )}
             </button>
             {mediaOpen && (
-              <div className="pl-4">
+              <div className={cn(isCollapsed ? "space-y-0.5 pt-0.5" : "pl-4")}>
                 {MEDIA_PROVIDER_KINDS.filter((k) => VISIBLE_MEDIA_KINDS.includes(k.id)).map((kind) => (
                   <Link
                     key={kind.id}
                     to={`/dashboard/media-providers/${kind.id}`}
                     onClick={onClose}
+                    title={isCollapsed ? kind.label : undefined}
+                    aria-label={isCollapsed ? kind.label : undefined}
                     className={cn(
-                      "flex items-center gap-3 px-4 py-1 rounded-lg transition-all group",
+                      "flex items-center rounded-lg transition-all group",
+                      isCollapsed ? "justify-center px-2 py-1.5" : "gap-3 px-4 py-1",
                       pathname.startsWith(`/dashboard/media-providers/${kind.id}`)
                         ? "bg-primary/10 text-primary"
                         : "text-text-muted hover:bg-surface-2 hover:text-text-main"
                     )}
                   >
-                    <span className="material-symbols-outlined text-[16px]">{kind.icon}</span>
-                    <span className="text-sm">{kind.label}</span>
+                    <span className="material-symbols-outlined text-[16px] shrink-0">{kind.icon}</span>
+                    {!isCollapsed && <span className="text-sm truncate">{kind.label}</span>}
                   </Link>
                 ))}
                 <Link
                   key={COMBINED_WEB_ITEM.id}
                   to={COMBINED_WEB_ITEM.href}
                   onClick={onClose}
+                  title={isCollapsed ? COMBINED_WEB_ITEM.label : undefined}
+                  aria-label={isCollapsed ? COMBINED_WEB_ITEM.label : undefined}
                   className={cn(
-                    "flex items-center gap-3 px-4 py-1 rounded-lg transition-all group",
+                    "flex items-center rounded-lg transition-all group",
+                    isCollapsed ? "justify-center px-2 py-1.5" : "gap-3 px-4 py-1",
                     pathname.startsWith(COMBINED_WEB_ITEM.href)
                       ? "bg-primary/10 text-primary"
                       : "text-text-muted hover:bg-surface-2 hover:text-text-main"
                   )}
                 >
-                  <span className="material-symbols-outlined text-[16px]">{COMBINED_WEB_ITEM.icon}</span>
-                  <span className="text-sm">{COMBINED_WEB_ITEM.label}</span>
+                  <span className="material-symbols-outlined text-[16px] shrink-0">{COMBINED_WEB_ITEM.icon}</span>
+                  {!isCollapsed && <span className="text-sm truncate">{COMBINED_WEB_ITEM.label}</span>}
                 </Link>
               </div>
             )}
@@ -247,8 +362,11 @@ export default function Sidebar({ onClose }) {
                 key={item.href}
                 to={item.href}
                 onClick={onClose}
+                title={isCollapsed ? item.label : undefined}
+                aria-label={isCollapsed ? item.label : undefined}
                 className={cn(
-                  "flex items-center gap-3 px-3 py-1 rounded-lg transition-all group",
+                  "flex items-center rounded-lg transition-all group",
+                  isCollapsed ? "justify-center px-2 py-1.5" : "gap-3 px-3 py-1",
                   isActive(item.href)
                     ? "bg-primary/10 text-primary"
                     : "text-text-muted hover:bg-surface-2 hover:text-text-main"
@@ -256,13 +374,13 @@ export default function Sidebar({ onClose }) {
               >
                 <span
                   className={cn(
-                    "material-symbols-outlined text-[18px]",
+                    "material-symbols-outlined text-[18px] shrink-0",
                     isActive(item.href) ? "fill-1" : "group-hover:text-primary transition-colors"
                   )}
                 >
                   {item.icon}
                 </span>
-                <span className="text-[13px] font-medium">{item.label}</span>
+                {!isCollapsed && <span className="text-[13px] font-medium truncate">{item.label}</span>}
               </Link>
             ))}
 
@@ -274,8 +392,11 @@ export default function Sidebar({ onClose }) {
                   key={item.href}
                   to={item.href}
                   onClick={onClose}
+                  title={isCollapsed ? item.label : undefined}
+                  aria-label={isCollapsed ? item.label : undefined}
                   className={cn(
-                    "flex items-center gap-3 px-3 py-1 rounded-lg transition-all group",
+                    "flex items-center rounded-lg transition-all group",
+                    isCollapsed ? "justify-center px-2 py-1.5" : "gap-3 px-3 py-1",
                     isActive(item.href)
                       ? "bg-primary/10 text-primary"
                       : "text-text-muted hover:bg-surface-2 hover:text-text-main"
@@ -283,37 +404,44 @@ export default function Sidebar({ onClose }) {
                 >
                   <span
                     className={cn(
-                      "material-symbols-outlined text-[18px]",
+                      "material-symbols-outlined text-[18px] shrink-0",
                       isActive(item.href) ? "fill-1" : "group-hover:text-primary transition-colors"
                     )}
                   >
                     {item.icon}
                   </span>
-                  <span className="text-[13px] font-medium">{item.label}</span>
+                  {!isCollapsed && <span className="text-[13px] font-medium truncate">{item.label}</span>}
                 </Link>
               ) : null;
             })}
 
             {/* Remote */}
             <button
+              type="button"
               onClick={() => setShowRemoteModal(true)}
+              title={isCollapsed ? "Remote" : undefined}
+              aria-label={isCollapsed ? "Remote" : undefined}
               className={cn(
-                "flex items-center gap-3 px-3 py-1 rounded-lg transition-all group w-full",
+                "flex items-center rounded-lg transition-all group w-full cursor-pointer",
+                isCollapsed ? "justify-center px-2 py-1.5" : "gap-3 px-3 py-1",
                 "text-text-muted hover:bg-surface-2 hover:text-text-main"
               )}
             >
-              <span className="material-symbols-outlined text-[18px] group-hover:text-primary transition-colors">
+              <span className="material-symbols-outlined text-[18px] shrink-0 group-hover:text-primary transition-colors">
                 computer
               </span>
-              <span className="text-[13px] font-medium">Remote</span>
+              {!isCollapsed && <span className="text-[13px] font-medium truncate">Remote</span>}
             </button>
 
             {/* Settings */}
             <Link
               to="/dashboard/profile"
               onClick={onClose}
+              title={isCollapsed ? "Settings" : undefined}
+              aria-label={isCollapsed ? "Settings" : undefined}
               className={cn(
-                "flex items-center gap-3 px-3 py-1 rounded-lg transition-all group",
+                "flex items-center rounded-lg transition-all group",
+                isCollapsed ? "justify-center px-2 py-1.5" : "gap-3 px-3 py-1",
                 isActive("/dashboard/profile")
                   ? "bg-primary/10 text-primary"
                   : "text-text-muted hover:bg-surface-2 hover:text-text-main"
@@ -321,17 +449,36 @@ export default function Sidebar({ onClose }) {
             >
               <span
                 className={cn(
-                  "material-symbols-outlined text-[18px]",
+                  "material-symbols-outlined text-[18px] shrink-0",
                   isActive("/dashboard/profile") ? "fill-1" : "group-hover:text-primary transition-colors"
                 )}
               >
                 settings
               </span>
-              <span className="text-[13px] font-medium">Settings</span>
+              {!isCollapsed && <span className="text-[13px] font-medium truncate">Settings</span>}
             </Link>
           </div>
         </nav>
 
+        {/* Desktop horizontal resize handle */}
+        {isDesktop && !isCollapsed && typeof onWidthChange === "function" && (
+          <div
+            role="separator"
+            aria-orientation="vertical"
+            aria-label="Resize sidebar"
+            aria-valuemin={SIDEBAR_MIN_WIDTH}
+            aria-valuemax={SIDEBAR_MAX_WIDTH}
+            aria-valuenow={resolvedWidth}
+            tabIndex={0}
+            data-testid="sidebar-resizer"
+            onPointerDown={handleResizePointerDown}
+            onKeyDown={handleResizeKeyDown}
+            className={cn(
+              "absolute inset-y-0 -right-0.5 w-1.5 cursor-col-resize transition-colors focus:outline-none z-20",
+              isResizing ? "bg-primary/50" : "hover:bg-primary/35 focus:bg-primary/45"
+            )}
+          />
+        )}
       </aside>
 
       {/* Remote Promo Modal */}
@@ -382,6 +529,10 @@ export default function Sidebar({ onClose }) {
 
 Sidebar.propTypes = {
   onClose: PropTypes.func,
+  collapsed: PropTypes.bool,
+  onToggleCollapse: PropTypes.func,
+  width: PropTypes.number,
+  onWidthChange: PropTypes.func,
 };
 
 function ManualUpdatePanel({ latestVersion, installCmd, copied, onCopyAndShutdown, onCancel, countdown, isDisconnected }) {

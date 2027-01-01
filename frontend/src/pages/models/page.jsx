@@ -506,6 +506,7 @@ export default function ModelsPage() {
   });
   const [testResults, setTestResults] = useState({});
   const [testDetails, setTestDetails] = useState({});
+  const [batchActiveModels, setBatchActiveModels] = useState([]);
   const [, setTestingVersion] = useState(0);
   const testingSetRef = useRef(null);
   if (testingSetRef.current === null) testingSetRef.current = new Set();
@@ -518,6 +519,9 @@ export default function ModelsPage() {
   const batchConnRevisionsRef = useRef({});
   const inflightSingleRef = useRef(null);
   if (inflightSingleRef.current === null) inflightSingleRef.current = new Set();
+  const fetchedMetadataIdsRef = useRef(new Set());
+  const inflightMetadataIdsRef = useRef(new Set());
+  const loadMoreSentinelRef = useRef(null);
   const [compatEntry, setCompatEntry] = useState(null);
   const [confirmDisable, setConfirmDisable] = useState(null);
   const [notice, setNotice] = useState(null); // { type: "success" | "error", text }
@@ -526,11 +530,12 @@ export default function ModelsPage() {
   const [staleError, setStaleError] = useState("");
   const hasLoadedRef = useRef(false);
 
+  const INITIAL_VISIBLE_MODELS = 60;
+  const LOAD_MORE_MODELS_BATCH = 60;
   const [providerFilter, setProviderFilter] = useState("connected");
   const [search, setSearch] = useState("");
   const [debouncedSearch, setDebouncedSearch] = useState("");
-  const [page, setPage] = useState(1);
-  const PAGE_SIZE = 100;
+  const [visibleLimit, setVisibleLimit] = useState(INITIAL_VISIBLE_MODELS);
   const [visibility, setVisibility] = useState("all"); // all | visible | hidden
   const [statusFilter, setStatusFilter] = useState("all"); // all | working | error | hidden | disabled
   const [modelTypeFilter, setModelTypeFilter] = useState("chat");
@@ -572,6 +577,9 @@ export default function ModelsPage() {
   const refresh = useCallback(async ({ force = false } = {}) => {
     const isInitial = !hasLoadedRef.current;
     if (isInitial) setLoading(true);
+    if (force) {
+      fetchedMetadataIdsRef.current.clear();
+    }
     setLoadError("");
     try {
       const bootRes = await cachedJson("/api/models/bootstrap", { force });
@@ -614,12 +622,12 @@ export default function ModelsPage() {
 
   // Debounce the search box so filtering a huge catalog doesn't re-run per keystroke.
   useEffect(() => {
-    const t = setTimeout(() => { setDebouncedSearch(search); setPage(1); }, 300);
+    const t = setTimeout(() => { setDebouncedSearch(search); setVisibleLimit(INITIAL_VISIBLE_MODELS); }, 300);
     return () => clearTimeout(t);
   }, [search]);
 
-  // Reset to first page whenever the result set criteria change.
-  useEffect(() => { setPage(1); }, [providerFilter, visibility, statusFilter, modelTypeFilter, price, freeFirst, capabilityFilter]);
+  // Reset rendered window whenever the result set criteria change.
+  useEffect(() => { setVisibleLimit(INITIAL_VISIBLE_MODELS); }, [providerFilter, visibility, statusFilter, modelTypeFilter, price, freeFirst, capabilityFilter]);
 
   const connectedProviders = useMemo(() => {
     const set = new Set(connections.filter((connection) => connection.isActive === true).map((connection) => connection.provider));
@@ -720,40 +728,79 @@ export default function ModelsPage() {
     return list;
   }, [filteredByStatus, modelTypeFilter, capabilityFilter, capabilityMap]);
 
-  const pageCount = Math.max(1, Math.ceil(filtered.length / PAGE_SIZE));
-  const safePage = Math.min(page, pageCount);
-  const paged = useMemo(() => filtered.slice((safePage - 1) * PAGE_SIZE, safePage * PAGE_SIZE), [filtered, safePage]);
+  const visibleEntries = useMemo(() => filtered.slice(0, visibleLimit), [filtered, visibleLimit]);
+  const batchActiveSet = useMemo(() => new Set(batchActiveModels), [batchActiveModels]);
 
-  // Metadata is fetched only for the visible page once initial catalog load completes.
-  const pagedSignature = useMemo(
-    () => (loading ? "" : paged.map((entry) => entry.fullModel).join("|")),
-    [loading, paged]
-  );
+  // Automatically reveal more batches as the user scrolls near the bottom.
   useEffect(() => {
-    if (!pagedSignature) return;
+    if (loading || visibleEntries.length >= filtered.length) return undefined;
+    const node = loadMoreSentinelRef.current;
+    if (!node || typeof IntersectionObserver !== "function") return undefined;
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((e) => e.isIntersecting)) {
+          setVisibleLimit((prev) => Math.min(filtered.length, prev + LOAD_MORE_MODELS_BATCH));
+        }
+      },
+      { rootMargin: "400px 0px" }
+    );
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, [loading, visibleEntries.length, filtered.length]);
+
+  // Fetch metadata incrementally in comma-separated chunks (<= 100 unseen IDs per request).
+  const missingMetadataKey = useMemo(() => {
+    if (loading) return "";
+    const missing = [];
+    for (const entry of visibleEntries) {
+      if (!entry?.fullModel) continue;
+      if (fetchedMetadataIdsRef.current.has(entry.fullModel)) continue;
+      if (inflightMetadataIdsRef.current.has(entry.fullModel)) continue;
+      missing.push(entry.fullModel);
+    }
+    return missing.join(",");
+  }, [loading, visibleEntries]);
+
+  useEffect(() => {
+    if (!missingMetadataKey) return;
     let cancelled = false;
+    const ids = missingMetadataKey.split(",").filter(Boolean);
+    const chunks = [];
+    for (let i = 0; i < ids.length; i += 100) {
+      chunks.push(ids.slice(i, i + 100));
+    }
+    for (const id of ids) inflightMetadataIdsRef.current.add(id);
     const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
     const timer = controller ? setTimeout(() => controller.abort(), 15000) : null;
     (async () => {
       try {
-        const res = await fetch(`/api/models/metadata?ids=${encodeURIComponent(pagedSignature)}`, {
-          cache: "no-store",
-          ...(controller ? { signal: controller.signal } : {}),
-        });
-        if (!res.ok) return;
-        const body = await res.json().catch(() => ({}));
-        if (!cancelled) setMetadataById((prev) => ({ ...prev, ...(body.metadata || {}) }));
+        for (const chunk of chunks) {
+          if (cancelled) break;
+          const res = await fetch(`/api/models/metadata?ids=${encodeURIComponent(chunk.join(","))}`, {
+            cache: "no-store",
+            ...(controller ? { signal: controller.signal } : {}),
+          });
+          if (!res.ok) continue;
+          const body = await res.json().catch(() => ({}));
+          if (cancelled) break;
+          for (const id of chunk) fetchedMetadataIdsRef.current.add(id);
+          if (body?.metadata && Object.keys(body.metadata).length > 0) {
+            setMetadataById((prev) => ({ ...prev, ...body.metadata }));
+          }
+        }
       } catch { /* chips stay unknown */ }
       finally {
+        for (const id of ids) inflightMetadataIdsRef.current.delete(id);
         if (timer) clearTimeout(timer);
       }
     })();
     return () => {
       cancelled = true;
+      for (const id of ids) inflightMetadataIdsRef.current.delete(id);
       if (timer) clearTimeout(timer);
       controller?.abort();
     };
-  }, [pagedSignature]);
+  }, [missingMetadataKey]);
 
   const visibleCount = useMemo(() => allEntries.reduce((count, entry) => (
     !entry.hidden && !entry.disabled && !entry.blocked ? count + 1 : count
@@ -810,11 +857,16 @@ export default function ModelsPage() {
 
   const handleBatchResult = useCallback((fullModel, status, record) => {
     batchStatusBufferRef.current.set(fullModel, status);
+    if (status === "testing") {
+      setBatchActiveModels((prev) => (prev.includes(fullModel) ? prev : [...prev, fullModel]));
+    } else {
+      setBatchActiveModels((prev) => (prev.includes(fullModel) ? prev.filter((id) => id !== fullModel) : prev));
+    }
     if (record && status !== "testing") {
       batchDetailsBufferRef.current.set(fullModel, record);
     }
     if (batchFlushTimerRef.current) return;
-    batchFlushTimerRef.current = setTimeout(flushBatchResults, 150);
+    batchFlushTimerRef.current = setTimeout(flushBatchResults, 120);
   }, [flushBatchResults]);
 
   useEffect(() => () => {
@@ -1010,6 +1062,7 @@ export default function ModelsPage() {
       batchFlushTimerRef.current = null;
     }
     flushBatchResults();
+    setBatchActiveModels([]);
     if (testingSetRef.current.size > 0) {
       testingSetRef.current.clear();
       setTestingVersion((version) => version + 1);
@@ -1264,7 +1317,7 @@ export default function ModelsPage() {
   );
   const handleShowWorking = useCallback(() => {
     setStatusFilter("working");
-    setPage(1);
+    setVisibleLimit(INITIAL_VISIBLE_MODELS);
   }, []);
   // A scheduled or manual auto-test changes disabled flags and test results,
   // so refresh everything the page reads once the run ends.
@@ -1315,8 +1368,8 @@ export default function ModelsPage() {
             <span className="text-xs text-text-muted">Fetching connected providers, synced catalog, and test results.</span>
           </div>
         </div>
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-          {Array.from({ length: 8 }).map((_, idx) => (
+        <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3">
+          {Array.from({ length: 9 }).map((_, idx) => (
             <div key={idx} className="flex items-center gap-3 px-3 py-3 rounded-xl border border-border bg-card">
               <Skeleton className="size-6 rounded-md shrink-0" />
               <div className="flex flex-col gap-1.5 flex-1 min-w-0">
@@ -1409,16 +1462,16 @@ export default function ModelsPage() {
       ) : null}
 
       <div className="flex flex-wrap items-center gap-2">
-        <div className="relative">
+        <div className="relative w-full sm:w-52">
           <span className="material-symbols-outlined absolute left-2 top-1/2 -translate-y-1/2 text-sm text-text-muted">search</span>
           <input
             value={search}
             onChange={(e) => setSearch(e.target.value)}
             placeholder="Filter models..."
-            className="pl-8 pr-3 py-1.5 text-xs bg-background border border-border rounded-lg focus:outline-none focus:border-primary w-48"
+            className="w-full pl-8 pr-3 py-1.5 text-xs bg-background border border-border rounded-lg focus:outline-none focus:border-primary"
           />
         </div>
-        <select value={providerFilter} onChange={(e) => setProviderFilter(e.target.value)} className="text-xs bg-background border border-border rounded-lg px-2 py-1.5 text-text-muted focus:outline-none focus:border-primary">
+        <select value={providerFilter} onChange={(e) => setProviderFilter(e.target.value)} className="w-full sm:w-auto max-w-full text-xs bg-background border border-border rounded-lg px-2.5 py-1.5 text-text-muted focus:outline-none focus:border-primary">
           <option value="connected">Connected providers</option>
           <option value="all">All providers</option>
           {providerOptions.map((p) => (
@@ -1430,7 +1483,7 @@ export default function ModelsPage() {
         ].map(([v, label]) => (
           <button key={v} onClick={() => setVisibility(v)} className={`px-2.5 py-1.5 text-xs rounded-lg border transition-colors ${visibility === v ? "bg-red-500 text-white border-red-500" : "border-border text-text-muted hover:text-primary"}`}>{label}</button>
         ))}
-        <span className="text-text-muted/40 text-xs select-none">|</span>
+        <span className="hidden sm:inline text-text-muted/40 text-xs select-none">|</span>
         {[
           ["all", "All statuses"], ["working", "Working"], ["error", "Error"], ["hidden", "Hidden"], ["disabled", "Disabled"],
         ].map(([v, label]) => (
@@ -1502,6 +1555,7 @@ export default function ModelsPage() {
         testResults={batchTestResults}
         testDetails={batchTestDetails}
         onResult={handleBatchResult}
+        onActiveModelsChange={setBatchActiveModels}
         onBatchStart={handleBatchStart}
         onBatchEnd={handleBatchEnd}
         retryTimeoutModels={retryTimeoutModels}
@@ -1511,10 +1565,13 @@ export default function ModelsPage() {
         scopeLocked
       />
 
-      <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-        {paged.map((entry) => {
+      <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3">
+        {visibleEntries.map((entry) => {
           const status = entry.testStatus;
-          const testing = testingSetRef.current.has(entry.key) || singleTestingIds.includes(entry.key);
+          const testing = batchActiveSet.has(entry.fullModel)
+            || batchActiveSet.has(entry.key)
+            || testingSetRef.current.has(entry.key)
+            || singleTestingIds.includes(entry.key);
           const primaryLabel = modelPrimaryLabel(entry);
           const secondaryName = hasDistinctDisplayName(entry.name, { id: entry.id, fullModel: entry.fullModel })
             ? entry.name
@@ -1552,106 +1609,125 @@ export default function ModelsPage() {
           const testerHref = `/dashboard/model-tester?model=${encodeURIComponent(entry.fullModel)}&kind=${encodeURIComponent(testerKind)}`;
 
           return (
-            <div key={entry.key} className={`min-w-0 flex items-center gap-2 px-3 py-2.5 rounded-xl border bg-card ${entry.disabled ? "border-amber-500/40 opacity-85" : semantic.borderClass}`}>
-              <span
-                className={`material-symbols-outlined text-lg shrink-0 ${semantic.semanticState === "untested" && !testing ? "text-text-muted" : semantic.textClass} ${semantic.isSpinning ? "motion-safe:animate-spin" : ""}`}
-                aria-label={semantic.ariaLabel}
-                title={describeTestRecord(entry.testRecord) || semantic.ariaLabel}
-              >
-                {semantic.semanticState === "untested" && !testing && !entry.disabled ? "smart_toy" : semantic.icon}
-              </span>
-              <div className="flex flex-col gap-1 min-w-0 flex-1">
+            <div key={entry.key} data-model-card={entry.fullModel} className={`min-w-0 flex flex-col justify-between gap-2.5 p-3 rounded-xl border bg-card transition-colors ${entry.disabled ? "border-amber-500/40 opacity-85" : semantic.borderClass}`}>
+              <div className="flex items-start gap-2.5 min-w-0">
                 <span
-                  className="text-xs text-text-muted font-mono truncate"
-                  title={`${entry.fullModel}${secondaryName && secondaryName !== primaryLabel ? ` — ${secondaryName}` : ""}`}
+                  className={`material-symbols-outlined text-lg shrink-0 mt-0.5 ${semantic.semanticState === "untested" && !testing ? "text-text-muted" : semantic.textClass} ${semantic.isSpinning ? "motion-safe:animate-spin" : ""}`}
+                  aria-label={semantic.ariaLabel}
+                  title={describeTestRecord(entry.testRecord) || semantic.ariaLabel}
                 >
-                  {primaryLabel}
+                  {semantic.semanticState === "untested" && !testing && !entry.disabled ? "smart_toy" : semantic.icon}
                 </span>
-                <div className="flex flex-wrap items-center gap-1.5">
-                  <span className="text-[9px] font-bold px-1.5 py-0.5 rounded bg-sidebar text-text-muted">{entry.isCustom ? "CUSTOM" : "BUILT-IN"}</span>
-                  {categoryBadge && <span className={`text-[9px] font-bold px-1.5 py-0.5 rounded ${categoryBadge.cls}`}>{categoryBadge.label}</span>}
-                  {entry.isFree && <span className="text-[9px] font-bold text-green-500 bg-green-500/10 px-1.5 py-0.5 rounded">FREE</span>}
-                  {entry.disabled && <span className="text-[9px] font-bold text-amber-500 bg-amber-500/10 px-1.5 py-0.5 rounded">DISABLED</span>}
-                  {entry.hidden && !entry.disabled && <span className="text-[9px] font-bold text-text-muted bg-sidebar px-1.5 py-0.5 rounded">HIDDEN</span>}
-                  {secondaryName && <span className="text-[10px] text-text-muted/70 italic truncate">{secondaryName}</span>}
-                  {contextWindow != null && (
-                    <span
-                      className="text-[9px] px-1.5 py-0.5 rounded bg-sidebar text-text-muted"
-                      title={`Context window declared by ${metadata.contextLength.source}`}
-                    >
-                      {formatTokens(contextWindow)}
+                <div className="flex flex-col gap-1 min-w-0 flex-1">
+                  <span
+                    className="text-xs font-medium text-text-main font-mono truncate"
+                    title={`${entry.fullModel}${secondaryName && secondaryName !== primaryLabel ? ` — ${secondaryName}` : ""}`}
+                  >
+                    {primaryLabel}
+                  </span>
+                  <div className="flex flex-wrap items-center gap-1.5 text-[10px]">
+                    <span className="font-semibold uppercase tracking-wide text-text-muted">
+                      {entry.isCustom ? "Custom" : "Built-in"}
                     </span>
-                  )}
-                  {declaredFree && (
-                    <span className="text-[9px] px-1.5 py-0.5 rounded bg-sidebar text-text-muted" title={`Pricing declared as $0 by ${metadata.pricing.source}`}>$0</span>
-                  )}
-                  {semantic.semanticState !== "untested" && !skipChip && (
-                    <span
-                      className={`inline-flex items-center gap-1 text-[9px] font-bold px-1.5 py-0.5 rounded ${semantic.bgClass} ${semantic.textClass}`}
-                      title={describeTestRecord(entry.testRecord) || semantic.ariaLabel}
-                    >
-                      {semantic.label}
-                    </span>
-                  )}
-                  {skipChip && <span className={`text-[9px] font-bold px-1.5 py-0.5 rounded ${skipChip.className}`} title={skipChip.title}>{skipChip.label}</span>}
-                </div>
-                {entry.disabled && (disableReason || disableWhen) && (
-                  <p className="text-[10px] text-amber-500/90 truncate" title={`${disableReason}${disableWhen ? ` (${disableWhen})` : ""}`}>
-                    {disableReason || "Disabled"}
-                    {disableWhen ? ` · ${disableWhen}` : ""}
-                  </p>
-                )}
-                {!entry.disabled && inlineError && (
-                  <div className="flex items-center gap-2 min-w-0">
-                    <span className={`text-[10px] truncate ${semantic.textClass}`} title={inlineError}>
-                      {inlineError}
-                    </span>
-                    {canRetry && (
-                      <button
-                        type="button"
-                        onClick={() => handleSingleTest(entry)}
-                        className="shrink-0 text-[10px] font-medium text-primary hover:underline"
-                      >
-                        Retry
-                      </button>
+                    {categoryBadge && (
+                      <>
+                        <span className="text-text-muted/40">·</span>
+                        <span className={`font-semibold px-1.5 py-0.5 rounded ${categoryBadge.cls}`}>{categoryBadge.label}</span>
+                      </>
                     )}
+                    {entry.isFree && (
+                      <span className="font-semibold text-green-500 bg-green-500/10 px-1.5 py-0.5 rounded">FREE</span>
+                    )}
+                    {entry.disabled && (
+                      <span className="font-semibold text-amber-500 bg-amber-500/10 px-1.5 py-0.5 rounded">DISABLED</span>
+                    )}
+                    {entry.hidden && !entry.disabled && (
+                      <span className="font-semibold text-text-muted bg-sidebar px-1.5 py-0.5 rounded">HIDDEN</span>
+                    )}
+                    {contextWindow != null && (
+                      <span
+                        className="px-1.5 py-0.5 rounded bg-sidebar text-text-muted tabular-nums"
+                        title={`Context window declared by ${metadata.contextLength.source}`}
+                      >
+                        {formatTokens(contextWindow)}
+                      </span>
+                    )}
+                    {declaredFree && (
+                      <span className="px-1.5 py-0.5 rounded bg-sidebar text-text-muted" title={`Pricing declared as $0 by ${metadata.pricing.source}`}>$0</span>
+                    )}
+                    {semantic.semanticState !== "untested" && !skipChip && (
+                      <span
+                        className={`inline-flex items-center gap-1 font-semibold px-1.5 py-0.5 rounded ${semantic.bgClass} ${semantic.textClass}`}
+                        title={describeTestRecord(entry.testRecord) || semantic.ariaLabel}
+                      >
+                        {semantic.label}
+                      </span>
+                    )}
+                    {skipChip && <span className={`font-semibold px-1.5 py-0.5 rounded ${skipChip.className}`} title={skipChip.title}>{skipChip.label}</span>}
                   </div>
-                )}
+                  {secondaryName && (
+                    <span className="text-[11px] text-text-muted/80 truncate" title={secondaryName}>{secondaryName}</span>
+                  )}
+                  {entry.disabled && (disableReason || disableWhen) && (
+                    <p className="text-[10px] text-amber-500/90 truncate" title={`${disableReason}${disableWhen ? ` (${disableWhen})` : ""}`}>
+                      {disableReason || "Disabled"}
+                      {disableWhen ? ` · ${disableWhen}` : ""}
+                    </p>
+                  )}
+                  {!entry.disabled && inlineError && (
+                    <div className="flex items-center gap-2 min-w-0">
+                      <span className={`text-[10px] truncate ${semantic.textClass}`} title={inlineError}>
+                        {inlineError}
+                      </span>
+                      {canRetry && (
+                        <button
+                          type="button"
+                          onClick={() => handleSingleTest(entry)}
+                          className="shrink-0 text-[10px] font-medium text-primary hover:underline"
+                        >
+                          Retry
+                        </button>
+                      )}
+                    </div>
+                  )}
+                </div>
               </div>
-              <div className="flex shrink-0 items-center gap-0.5">
-                <button onClick={() => handleSingleTest(entry)} disabled={testing || !entry.hasConnection || entry.disabled || !TESTABLE_CATEGORIES.has(entry.category)} title={entry.disabled ? "Disabled — re-enable to test" : !TESTABLE_CATEGORIES.has(entry.category) ? "Testing is unavailable for this model type" : entry.hasConnection ? "Quick health check" : "No connection"} className={`p-1 rounded hover:bg-sidebar disabled:opacity-40 ${testing ? "text-blue-500" : "text-text-muted hover:text-primary"}`}>
-                  <span className={`material-symbols-outlined text-base ${testing ? "motion-safe:animate-spin" : ""}`}>{testing ? "progress_activity" : "play_arrow"}</span>
-                </button>
-                <Link
-                  to={testerHref}
-                  title="Open in Model Tester"
-                  className="p-1 rounded text-text-muted hover:text-primary hover:bg-sidebar"
-                >
-                  <span className="material-symbols-outlined text-base">biotech</span>
-                </Link>
-                <button onClick={() => setHidden(entry, !entry.hidden)} title={entry.hidden ? "Show" : "Hide"} className="p-1 rounded text-text-muted hover:text-primary hover:bg-sidebar">
-                  <span className="material-symbols-outlined text-base">{entry.hidden ? "visibility_off" : "visibility"}</span>
-                </button>
-                {entry.disabled ? (
-                  <button onClick={() => handleEnable(entry)} title="Re-enable — allow this model again" className="flex items-center gap-1 px-2 py-1 rounded border border-amber-500/40 text-[11px] font-medium text-amber-500 hover:text-green-500 hover:border-green-500/40 hover:bg-sidebar">
-                    <span className="material-symbols-outlined text-sm">undo</span>
-                    Re-enable
+              <div className="flex items-center justify-between gap-1 border-t border-border/50 pt-2">
+                <div className="flex items-center gap-0.5 min-w-0">
+                  <button onClick={() => handleSingleTest(entry)} disabled={testing || !entry.hasConnection || entry.disabled || !TESTABLE_CATEGORIES.has(entry.category)} title={entry.disabled ? "Disabled — re-enable to test" : !TESTABLE_CATEGORIES.has(entry.category) ? "Testing is unavailable for this model type" : entry.hasConnection ? "Quick health check" : "No connection"} className={`p-1 rounded hover:bg-sidebar disabled:opacity-40 ${testing ? "text-blue-500" : "text-text-muted hover:text-primary"}`}>
+                    <span className={`material-symbols-outlined text-base ${testing ? "motion-safe:animate-spin" : ""}`}>{testing ? "progress_activity" : "play_arrow"}</span>
                   </button>
-                ) : (
-                  <button onClick={() => setConfirmDisable(entry)} title="Disable — exclude from model selectors and combos" className="p-1 rounded text-text-muted hover:text-amber-500 hover:bg-sidebar">
-                    <span className="material-symbols-outlined text-base">block</span>
+                  <Link
+                    to={testerHref}
+                    title="Open in Model Tester"
+                    className="p-1 rounded text-text-muted hover:text-primary hover:bg-sidebar"
+                  >
+                    <span className="material-symbols-outlined text-base">biotech</span>
+                  </Link>
+                  <button onClick={() => setHidden(entry, !entry.hidden)} title={entry.hidden ? "Show" : "Hide"} className="p-1 rounded text-text-muted hover:text-primary hover:bg-sidebar">
+                    <span className="material-symbols-outlined text-base">{entry.hidden ? "visibility_off" : "visibility"}</span>
                   </button>
-                )}
-                <button
-                  onClick={() => copy(entry.fullModel, `avail-${entry.key}`)}
-                  title={`Copy full id: ${entry.fullModel}`}
-                  className="p-1 rounded text-text-muted hover:text-primary hover:bg-sidebar"
-                >
-                  <span className="material-symbols-outlined text-base">{copied === `avail-${entry.key}` ? "check" : "content_copy"}</span>
-                </button>
-                <button onClick={() => setCompatEntry(entry)} title="Compatibility" className="flex items-center gap-1 px-2 py-1 rounded-lg border border-border text-[11px] text-text-muted hover:text-primary hover:border-primary/40 whitespace-nowrap">
+                  {entry.disabled ? (
+                    <button onClick={() => handleEnable(entry)} title="Re-enable — allow this model again" className="flex items-center gap-1 px-2 py-1 rounded border border-amber-500/40 text-[11px] font-medium text-amber-500 hover:text-green-500 hover:border-green-500/40 hover:bg-sidebar">
+                      <span className="material-symbols-outlined text-sm">undo</span>
+                      Re-enable
+                    </button>
+                  ) : (
+                    <button onClick={() => setConfirmDisable(entry)} title="Disable — exclude from model selectors and combos" className="p-1 rounded text-text-muted hover:text-amber-500 hover:bg-sidebar">
+                      <span className="material-symbols-outlined text-base">block</span>
+                    </button>
+                  )}
+                  <button
+                    onClick={() => copy(entry.fullModel, `avail-${entry.key}`)}
+                    title={`Copy full id: ${entry.fullModel}`}
+                    className="p-1 rounded text-text-muted hover:text-primary hover:bg-sidebar"
+                  >
+                    <span className="material-symbols-outlined text-base">{copied === `avail-${entry.key}` ? "check" : "content_copy"}</span>
+                  </button>
+                </div>
+                <button onClick={() => setCompatEntry(entry)} title="Compatibility" className="flex items-center gap-1 px-2 py-1 rounded-lg border border-border text-[11px] text-text-muted hover:text-primary hover:border-primary/40 whitespace-nowrap shrink-0">
                   <span className="material-symbols-outlined text-sm">tune</span>
-                  <span className="hidden sm:inline">Compat</span>
+                  <span>Compat</span>
                 </button>
               </div>
             </div>
@@ -1659,11 +1735,18 @@ export default function ModelsPage() {
         })}
       </div>
       {filtered.length === 0 && <p className="text-xs text-text-muted">No models match the current filters.</p>}
-      {pageCount > 1 && (
-        <div className="flex items-center justify-center gap-2 text-xs text-text-muted">
-          <button onClick={() => setPage((p) => Math.max(1, p - 1))} disabled={safePage <= 1} className="px-2.5 py-1.5 rounded-lg border border-border disabled:opacity-40 hover:text-primary">Prev</button>
-          <span>Page {safePage} of {pageCount} ({filtered.length} models)</span>
-          <button onClick={() => setPage((p) => Math.min(pageCount, p + 1))} disabled={safePage >= pageCount} className="px-2.5 py-1.5 rounded-lg border border-border disabled:opacity-40 hover:text-primary">Next</button>
+      {visibleEntries.length < filtered.length && (
+        <div ref={loadMoreSentinelRef} className="flex flex-col items-center gap-2 py-2 text-xs text-text-muted">
+          <span>
+            Showing {visibleEntries.length} of {filtered.length} matching models
+          </span>
+          <button
+            type="button"
+            onClick={() => setVisibleLimit((prev) => Math.min(filtered.length, prev + LOAD_MORE_MODELS_BATCH))}
+            className="px-3 py-1.5 rounded-lg border border-border text-text-main hover:text-primary hover:border-primary/40 transition-colors"
+          >
+            Show more ({filtered.length - visibleEntries.length} remaining)
+          </button>
         </div>
       )}
 

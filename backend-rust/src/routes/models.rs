@@ -936,38 +936,706 @@ pub async fn get_test_results(
     }
 }
 
-pub async fn get_working(State(state): State<AppState>) -> Response {
+#[derive(Deserialize, Default)]
+pub struct WorkingQuery {
+    #[serde(rename = "providerAlias")]
+    provider_alias: Option<String>,
+    kind: Option<String>,
+}
+
+struct WorkingKindSpec {
+    category: &'static str,
+    storage_kinds: &'static [&'static str],
+    explicit_storage_only: bool,
+}
+
+fn normalize_working_model_kind(raw: &str) -> Option<&'static str> {
+    let key: String = raw
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    match key.as_str() {
+        "chat" | "llm" | "completion" | "completions" | "generation" | "imagetotext"
+        | "vision" => Some("chat"),
+        "image" | "images" | "text2img" | "texttoimage" | "imagegeneration" => Some("image"),
+        "tts" | "texttospeech" | "speechsynthesis" => Some("tts"),
+        "stt" | "asr" | "speechtotext" | "transcription" => Some("stt"),
+        "embedding" | "embeddings" => Some("embedding"),
+        "video" | "text2video" => Some("video"),
+        "websearch" | "webfetch" | "webfetchsearch" | "search" => Some("search"),
+        _ => None,
+    }
+}
+
+fn resolve_working_kind(raw_kind: Option<&str>) -> Result<Option<WorkingKindSpec>, ()> {
+    let trimmed = raw_kind.unwrap_or("").trim().to_ascii_lowercase();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed == "imagetotext" {
+        return Ok(Some(WorkingKindSpec {
+            category: "chat",
+            storage_kinds: &["imagetotext"],
+            explicit_storage_only: true,
+        }));
+    }
+    match normalize_working_model_kind(&trimmed) {
+        Some("chat") => Ok(Some(WorkingKindSpec {
+            category: "chat",
+            storage_kinds: &["llm", "chat"],
+            explicit_storage_only: false,
+        })),
+        Some("search") => Ok(Some(WorkingKindSpec {
+            category: "search",
+            storage_kinds: &["search", "websearch"],
+            explicit_storage_only: false,
+        })),
+        Some(cat) => {
+            let storage: &'static [&'static str] = match cat {
+                "image" => &["image"],
+                "tts" => &["tts"],
+                "stt" => &["stt"],
+                "embedding" => &["embedding"],
+                "video" => &["video"],
+                _ => &["llm", "chat"],
+            };
+            Ok(Some(WorkingKindSpec {
+                category: cat,
+                storage_kinds: storage,
+                explicit_storage_only: false,
+            }))
+        }
+        None => Err(()),
+    }
+}
+
+fn contains_ascii_word(haystack: &str, word: &str) -> bool {
+    let bytes = haystack.as_bytes();
+    let wlen = word.len();
+    let mut start = 0;
+    while let Some(pos) = haystack[start..].find(word) {
+        let abs = start + pos;
+        let left_ok = abs == 0 || !(bytes[abs - 1].is_ascii_alphanumeric() || bytes[abs - 1] == b'_');
+        let right_idx = abs + wlen;
+        let right_ok = right_idx >= bytes.len()
+            || !(bytes[right_idx].is_ascii_alphanumeric() || bytes[right_idx] == b'_');
+        if left_ok && right_ok {
+            return true;
+        }
+        start = abs + 1;
+    }
+    false
+}
+
+fn infer_kind_from_haystack(raw: &str) -> &'static str {
+    let lower = raw.to_ascii_lowercase();
+    if lower.contains("whisper")
+        || lower.contains("transcribe")
+        || contains_ascii_word(&lower, "stt")
+        || contains_ascii_word(&lower, "asr")
+    {
+        return "stt";
+    }
+    if contains_ascii_word(&lower, "tts")
+        || lower.contains("text-to-speech")
+        || lower.contains("text_to_speech")
+        || lower.contains("text to speech")
+        || lower.contains("speech")
+        || lower.contains("voice")
+        || lower.contains("polly")
+    {
+        return "tts";
+    }
+    if lower.contains("flux")
+        || lower.contains("dall-e")
+        || lower.contains("dall_e")
+        || lower.contains("dalle")
+        || lower.contains("imagen")
+        || lower.contains("sdxl")
+        || lower.contains("seedream")
+        || lower.contains("gpt-image")
+        || lower.contains("gpt_image")
+    {
+        return "image";
+    }
+    if lower.contains("embed")
+        || lower.contains("bge-")
+        || lower.contains("bge_")
+        || lower.contains("gte-")
+        || lower.contains("gte_")
+        || lower.contains("e5-")
+        || lower.contains("e5_")
+        || lower.contains("text-embedding")
+        || lower.contains("text_embedding")
+    {
+        return "embedding";
+    }
+    if lower.contains("veo")
+        || lower.contains("kling")
+        || lower.contains("sora")
+        || lower.contains("runway")
+        || lower.contains("seedance")
+        || lower.contains("hailuo")
+    {
+        return "video";
+    }
+    if lower.contains("sonar")
+        || lower.contains("tavily")
+        || lower.contains("serper")
+        || lower.contains("brave-search")
+        || lower.contains("brave search")
+        || contains_ascii_word(&lower, "exa")
+        || lower.contains("jina")
+        || lower.contains("search")
+    {
+        return "search";
+    }
+    "chat"
+}
+
+fn explicit_kind_from_value(v: Option<&Value>) -> Option<&'static str> {
+    let val = v?;
+    if let Some(arr) = val.as_array() {
+        return arr
+            .first()
+            .and_then(|x| x.as_str())
+            .and_then(normalize_working_model_kind);
+    }
+    val.as_str().and_then(normalize_working_model_kind)
+}
+
+fn classify_working_category(
+    model_id: &str,
+    model_name: &str,
+    model_entry: Option<&Value>,
+    static_entry: Option<&crate::providers::registry::StaticModelMeta>,
+    provider_meta: Option<&crate::providers::registry::ProviderMeta>,
+    is_custom_embedding_node: bool,
+) -> &'static str {
+    if let Some(entry) = model_entry {
+        if let Some(k) = explicit_kind_from_value(entry.get("type"))
+            .or_else(|| explicit_kind_from_value(entry.get("kinds")))
+            .or_else(|| explicit_kind_from_value(entry.get("kind")))
+            .or_else(|| explicit_kind_from_value(entry.get("category")))
+        {
+            return k;
+        }
+    }
+    if let Some(sm) = static_entry {
+        if let Some(k) = sm
+            .kind_type
+            .as_deref()
+            .and_then(normalize_working_model_kind)
+        {
+            return k;
+        }
+    }
+    if is_custom_embedding_node {
+        return "embedding";
+    }
+    if let Some(pm) = provider_meta {
+        if !pm.service_kinds.is_empty() {
+            let mut has_chat = false;
+            let mut non_chat: Vec<&'static str> = Vec::new();
+            for raw in &pm.service_kinds {
+                if let Some(mapped) = normalize_working_model_kind(raw) {
+                    if mapped == "chat" {
+                        has_chat = true;
+                    } else if !non_chat.contains(&mapped) {
+                        non_chat.push(mapped);
+                    }
+                }
+            }
+            if !has_chat && non_chat.len() == 1 {
+                return non_chat[0];
+            }
+        }
+    }
+    let haystack = if !model_id.trim().is_empty() {
+        model_id
+    } else {
+        model_name
+    };
+    infer_kind_from_haystack(haystack)
+}
+
+fn grouped_list_contains(map: &Map<String, Value>, keys: &[&str], model_id: &str) -> bool {
+    for key in keys {
+        if key.is_empty() {
+            continue;
+        }
+        if let Some(arr) = map.get(*key).and_then(|v| v.as_array()) {
+            if arr.iter().any(|v| v.as_str() == Some(model_id)) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+pub async fn get_working(
+    State(state): State<AppState>,
+    Query(q): Query<WorkingQuery>,
+) -> Response {
+    let working_kind = match resolve_working_kind(q.kind.as_deref()) {
+        Ok(wk) => wk,
+        Err(()) => return Json(json!({ "models": [] })).into_response(),
+    };
+    let provider_alias_filter = q
+        .provider_alias
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
     let db = state.db.clone();
+    let registry = state.registry.clone();
     let ttl = state.cache.config.catalog_ttl;
-    match state
+
+    let raw_universe = match state
         .cache
-        .get_or_load(&state.db, "models:working", "models", ttl, || async move {
-            let all = db
-                .kv_get_all("modelTestResults")
+        .get_or_load(&state.db, "models:working-universe", "models", ttl, || async move {
+            const SCOPES: [&str; 6] = [
+                "customModels",
+                "syncedModels",
+                "modelAliases",
+                "disabledModels",
+                "modelBlocks",
+                "modelTestResults",
+            ];
+            let (connections, nodes, mut scopes) = db
+                .load_bootstrap_snapshot(&SCOPES)
                 .await
                 .map_err(|e| format!("Failed to fetch working models: {e}"))?;
-            let working: Vec<String> = all
-                .into_iter()
-                .filter(|(_, v)| {
+
+            let mut connected: HashSet<String> = HashSet::new();
+            for conn in &connections {
+                let is_active = conn
+                    .get("isActive")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true);
+                if !is_active {
+                    continue;
+                }
+                if let Some(p) = conn
+                    .get("provider")
+                    .and_then(|v| v.as_str())
+                    .or_else(|| conn.get("id").and_then(|v| v.as_str()))
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    connected.insert(p.to_string());
+                    connected.insert(registry.normalize_id(p));
+                }
+            }
+
+            let mut node_prefix_by_id: HashMap<String, String> = HashMap::new();
+            let mut node_id_by_prefix: HashMap<String, String> = HashMap::new();
+            let mut node_is_embedding: HashSet<String> = HashSet::new();
+            for node in &nodes {
+                let Some(nid) = node.get("id").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) else {
+                    continue;
+                };
+                if crate::providers::registry::is_custom_embedding_provider(nid)
+                    || node.get("type").and_then(|v| v.as_str()) == Some("custom-embedding")
+                {
+                    node_is_embedding.insert(nid.to_string());
+                }
+                if let Some(prefix) = node
+                    .get("prefix")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    node_prefix_by_id.insert(nid.to_string(), prefix.to_string());
+                    node_id_by_prefix.insert(prefix.to_string(), nid.to_string());
+                }
+            }
+
+            let is_eligible_provider = |pid: &str| -> bool {
+                if connected.contains(pid) || connected.contains(&registry.normalize_id(pid)) {
+                    return true;
+                }
+                if let Some(prefix) = node_prefix_by_id.get(pid) {
+                    if connected.contains(prefix) {
+                        return true;
+                    }
+                }
+                registry
+                    .get(pid)
+                    .map(|m| m.no_auth)
+                    .unwrap_or(false)
+            };
+
+            let custom_rows = scopes.remove("customModels").unwrap_or_default();
+            let synced_rows = scopes.remove("syncedModels").unwrap_or_default();
+            let alias_rows = scopes.remove("modelAliases").unwrap_or_default();
+            let disabled = normalize_grouped_model_map(
+                scopes.remove("disabledModels").unwrap_or_default(),
+            );
+            let blocked = normalize_grouped_model_map(
+                scopes.remove("modelBlocks").unwrap_or_default(),
+            );
+            let test_rows = scopes.remove("modelTestResults").unwrap_or_default();
+
+            let mut results_exact: HashMap<String, Value> = HashMap::new();
+            let mut results_bare: HashMap<String, (i32, Value)> = HashMap::new();
+            for (key, value) in test_rows {
+                if !value.is_object() {
+                    continue;
+                }
+                if let Some((full_model, raw_kind)) = key.split_once("::") {
+                    if full_model.is_empty() {
+                        continue;
+                    }
+                    let raw_kind_lower = raw_kind.trim().to_ascii_lowercase();
+                    let norm_k = match raw_kind_lower.as_str() {
+                        "chat" => "llm",
+                        "websearch" => "search",
+                        other => other,
+                    };
+                    results_exact.insert(format!("{full_model}::{raw_kind_lower}"), value.clone());
+                    results_exact.entry(format!("{full_model}::{norm_k}")).or_insert_with(|| value.clone());
+                    let rank = match norm_k {
+                        "llm" => 2,
+                        "chat" => 1,
+                        _ => 0,
+                    };
+                    let replace = results_bare
+                        .get(full_model)
+                        .map(|(prev, _)| rank > *prev)
+                        .unwrap_or(true);
+                    if replace {
+                        results_bare.insert(full_model.to_string(), (rank, value));
+                    }
+                } else {
+                    results_exact.insert(key.clone(), value.clone());
+                    results_bare.entry(key).or_insert((-1, value));
+                }
+            }
+
+            let mut seen_full: HashSet<String> = HashSet::new();
+            let mut entries: Vec<Value> = Vec::new();
+
+            let resolve_pid_and_alias = |raw_provider: &str| -> (String, String, Option<String>) {
+                let trimmed = raw_provider.trim();
+                if let Some(prefix) = node_prefix_by_id.get(trimmed) {
+                    return (trimmed.to_string(), trimmed.to_string(), Some(prefix.clone()));
+                }
+                if let Some(nid) = node_id_by_prefix.get(trimmed) {
+                    return (
+                        nid.clone(),
+                        nid.clone(),
+                        node_prefix_by_id.get(nid).cloned(),
+                    );
+                }
+                let norm = registry.normalize_id(trimmed);
+                if let Some(meta) = registry.providers.get(&norm) {
+                    return (meta.id.clone(), meta.alias.clone(), None);
+                }
+                (trimmed.to_string(), trimmed.to_string(), None)
+            };
+
+            let mut consider = |raw_provider: &str,
+                                model_id: &str,
+                                name: &str,
+                                model_entry: Option<&Value>,
+                                static_entry: Option<&crate::providers::registry::StaticModelMeta>| {
+                let model_id = model_id.trim();
+                if model_id.is_empty() {
+                    return;
+                }
+                let (pid, alias, node_prefix) = resolve_pid_and_alias(raw_provider);
+                if !is_eligible_provider(&pid) {
+                    return;
+                }
+                let full_model = format!("{alias}/{model_id}");
+                if seen_full.contains(&full_model) {
+                    return;
+                }
+                let mut key_candidates: Vec<&str> = vec![pid.as_str(), alias.as_str()];
+                if let Some(ref np) = node_prefix {
+                    key_candidates.push(np.as_str());
+                }
+                if grouped_list_contains(&disabled, &key_candidates, model_id)
+                    || grouped_list_contains(&blocked, &key_candidates, model_id)
+                {
+                    return;
+                }
+
+                let pmeta = registry.providers.get(&pid);
+                let category = classify_working_category(
+                    model_id,
+                    name,
+                    model_entry,
+                    static_entry,
+                    pmeta,
+                    node_is_embedding.contains(&pid),
+                );
+
+                // Collect all passing test records for this model across default (chat/bare) and specific storage kinds
+                let mut storage_passes: HashMap<String, Option<String>> = HashMap::new();
+                let mut alt_full_models: Vec<String> = vec![full_model.clone()];
+                if pid != alias {
+                    alt_full_models.push(format!("{pid}/{model_id}"));
+                }
+                if let Some(ref np) = node_prefix {
+                    alt_full_models.push(format!("{np}/{model_id}"));
+                }
+
+                let is_passed = |v: &Value| {
                     matches!(
                         v.get("status").and_then(|s| s.as_str()),
                         Some("passed") | Some("ok")
                     )
-                })
-                .map(|(k, _)| k.split("::").next().unwrap_or(&k).to_string())
-                .collect::<BTreeSet<_>>()
-                .into_iter()
-                .collect();
-            Ok(json!({ "models": working }))
+                };
+
+                let mut default_passed_at: Option<Option<String>> = None;
+                for candidate_full in &alt_full_models {
+                    if default_passed_at.is_none() {
+                        if let Some((_, rec)) = results_bare.get(candidate_full) {
+                            if is_passed(rec) {
+                                default_passed_at = Some(
+                                    rec.get("testedAt")
+                                        .and_then(|v| v.as_str())
+                                        .map(str::to_string),
+                                );
+                            }
+                        }
+                    }
+                    for sk in [
+                        "llm",
+                        "chat",
+                        "imagetotext",
+                        "image",
+                        "tts",
+                        "stt",
+                        "embedding",
+                        "video",
+                        "search",
+                        "websearch",
+                    ] {
+                        let k = format!("{candidate_full}::{sk}");
+                        if let Some(rec) = results_exact.get(&k) {
+                            if is_passed(rec) {
+                                storage_passes.entry(sk.to_string()).or_insert_with(|| {
+                                    rec.get("testedAt")
+                                        .and_then(|v| v.as_str())
+                                        .map(str::to_string)
+                                });
+                            }
+                        }
+                    }
+                    if let Some(rec) = results_exact.get(candidate_full) {
+                        if is_passed(rec) {
+                            let bare_kind = rec
+                                .get("kind")
+                                .and_then(|v| v.as_str())
+                                .map(|s| s.trim().to_ascii_lowercase())
+                                .unwrap_or_else(|| "llm".to_string());
+                            let tested_at = rec
+                                .get("testedAt")
+                                .and_then(|v| v.as_str())
+                                .map(str::to_string);
+                            storage_passes.entry(bare_kind).or_insert(tested_at);
+                        }
+                    }
+                }
+
+                if default_passed_at.is_none() && storage_passes.is_empty() {
+                    return;
+                }
+
+                seen_full.insert(full_model.clone());
+                entries.push(json!({
+                    "provider": pid,
+                    "alias": alias,
+                    "nodePrefix": node_prefix,
+                    "id": model_id,
+                    "fullModel": full_model,
+                    "name": if name.trim().is_empty() { model_id } else { name },
+                    "kind": category,
+                    "defaultPassedAt": default_passed_at,
+                    "storagePasses": storage_passes,
+                }));
+            };
+
+            // 1. Static catalog
+            let mut provider_ids: Vec<&String> = registry.providers.keys().collect();
+            provider_ids.sort();
+            for pid in provider_ids {
+                if !is_eligible_provider(pid) {
+                    continue;
+                }
+                let pmeta = &registry.providers[pid];
+                for sm in registry.static_models_for(pid, &pmeta.alias) {
+                    let display = sm.name.as_deref().unwrap_or(&sm.id);
+                    consider(pid, &sm.id, display, None, Some(sm));
+                }
+            }
+
+            // 2. Custom models
+            for (k, v) in custom_rows {
+                let Some(norm) = normalize_custom_entry(&k, v) else {
+                    continue;
+                };
+                let Some(palias) = norm.get("providerAlias").and_then(|v| v.as_str()) else {
+                    continue;
+                };
+                let Some(mid) = norm.get("id").and_then(|v| v.as_str()) else {
+                    continue;
+                };
+                let mname = norm.get("name").and_then(|v| v.as_str()).unwrap_or(mid);
+                consider(palias, mid, mname, Some(&norm), None);
+            }
+
+            // 3. Synced models (normalize_synced_entry filters stale == true)
+            for (kv_key, kv_val) in synced_rows {
+                let handle_raw = |item: &Value, fallback: &str, consider_fn: &mut dyn FnMut(&str, &str, &str, Option<&Value>, Option<&crate::providers::registry::StaticModelMeta>)| {
+                    if let Some(norm) = normalize_synced_entry(item, fallback) {
+                        let alias = norm
+                            .get("storageAlias")
+                            .or_else(|| norm.get("providerAlias"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("");
+                        let mid = norm.get("id").and_then(|v| v.as_str()).unwrap_or("");
+                        let mname = norm.get("name").and_then(|v| v.as_str()).unwrap_or(mid);
+                        if !alias.is_empty() && !mid.is_empty() {
+                            consider_fn(alias, mid, mname, Some(&norm), None);
+                        }
+                    }
+                };
+                match &kv_val {
+                    Value::Array(arr) => {
+                        for item in arr {
+                            handle_raw(item, &kv_key, &mut consider);
+                        }
+                    }
+                    Value::Object(map) => {
+                        if map.get("id").and_then(|v| v.as_str()).is_some() {
+                            let fallback = kv_key.split_once('|').map(|(a, _)| a).unwrap_or(&kv_key);
+                            handle_raw(&kv_val, fallback, &mut consider);
+                        } else if let Some(Value::Array(arr)) = map.get("models") {
+                            for item in arr {
+                                handle_raw(item, &kv_key, &mut consider);
+                            }
+                        } else {
+                            for item in map.values() {
+                                handle_raw(item, &kv_key, &mut consider);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+
+            // 4. User model aliases
+            for (alias_name, target_val) in alias_rows {
+                let Some(full_ref) = target_val.as_str().map(str::trim) else {
+                    continue;
+                };
+                let Some((ref_alias, ref_id)) = full_ref.split_once('/') else {
+                    continue;
+                };
+                let ref_id = ref_id.trim();
+                if ref_alias.trim().is_empty() || ref_id.is_empty() {
+                    continue;
+                }
+                let synthetic = json!({ "id": ref_id, "name": alias_name });
+                consider(ref_alias, ref_id, &alias_name, Some(&synthetic), None);
+            }
+
+            Ok(Value::Array(entries))
         })
         .await
     {
-        Ok(item) => item.to_json_response(),
+        Ok(item) => item,
         Err(err) => {
             tracing::warn!(error = %err, "GET /api/models/working failed");
-            db_unavailable("Failed to fetch working models")
+            return db_unavailable("Failed to fetch working models");
+        }
+    };
+
+    let target_category = working_kind
+        .as_ref()
+        .map(|wk| wk.category)
+        .unwrap_or("chat");
+
+    let mut filtered: Vec<Value> = Vec::new();
+    if let Some(arr) = raw_universe.value.as_array() {
+        for entry in arr {
+            let category = entry.get("kind").and_then(|v| v.as_str()).unwrap_or("chat");
+            if category != target_category {
+                continue;
+            }
+            if let Some(ref pa) = provider_alias_filter {
+                let alias_match = entry.get("alias").and_then(|v| v.as_str()) == Some(pa.as_str())
+                    || entry.get("provider").and_then(|v| v.as_str()) == Some(pa.as_str())
+                    || entry.get("nodePrefix").and_then(|v| v.as_str()) == Some(pa.as_str());
+                if !alias_match {
+                    continue;
+                }
+            }
+
+            let tested_at: Option<Value> = match &working_kind {
+                None => {
+                    let Some(dp) = entry.get("defaultPassedAt").filter(|v| !v.is_null()) else {
+                        continue;
+                    };
+                    Some(dp.clone())
+                }
+                Some(wk) => {
+                    let Some(sp) = entry.get("storagePasses").and_then(|v| v.as_object()) else {
+                        continue;
+                    };
+                    let mut matched: Option<Value> = None;
+                    for sk in wk.storage_kinds {
+                        if let Some(val) = sp.get(*sk) {
+                            matched = Some(val.clone());
+                            break;
+                        }
+                    }
+                    if matched.is_none() && !wk.explicit_storage_only {
+                        // Also allow bare non-suffixed test record if it is not for another kind
+                        if wk.category == "chat" {
+                            if let Some(val) = sp.get("llm").or_else(|| sp.get("chat")) {
+                                matched = Some(val.clone());
+                            }
+                        } else if let Some(val) = sp.get(wk.category) {
+                            matched = Some(val.clone());
+                        }
+                    }
+                    let Some(t) = matched else {
+                        continue;
+                    };
+                    Some(t)
+                }
+            };
+
+            filtered.push(json!({
+                "provider": entry.get("provider").cloned().unwrap_or(Value::Null),
+                "alias": entry.get("alias").cloned().unwrap_or(Value::Null),
+                "id": entry.get("id").cloned().unwrap_or(Value::Null),
+                "fullModel": entry.get("fullModel").cloned().unwrap_or(Value::Null),
+                "name": entry.get("name").cloned().unwrap_or(Value::Null),
+                "testedAt": tested_at.unwrap_or(Value::Null),
+                "kind": category,
+            }));
         }
     }
+
+    filtered.sort_by(|a, b| {
+        let an = a.get("name").and_then(|v| v.as_str()).unwrap_or("").to_ascii_lowercase();
+        let bn = b.get("name").and_then(|v| v.as_str()).unwrap_or("").to_ascii_lowercase();
+        an.cmp(&bn).then_with(|| {
+            let af = a.get("fullModel").and_then(|v| v.as_str()).unwrap_or("");
+            let bf = b.get("fullModel").and_then(|v| v.as_str()).unwrap_or("");
+            af.cmp(bf)
+        })
+    });
+
+    Json(json!({ "models": filtered })).into_response()
 }
 
 pub async fn get_availability(State(state): State<AppState>) -> Response {

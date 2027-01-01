@@ -230,6 +230,7 @@ export default function ModelTesterPage() {
   const [suiteProvider, setSuiteProvider] = useState("connected");
   const [suiteSearch, setSuiteSearch] = useState("");
   const [suiteSingleTesting, setSuiteSingleTesting] = useState([]);
+  const [suiteBatchActiveModels, setSuiteBatchActiveModels] = useState([]);
   const objectUrlsRef = useRef([]);
 
   const registerBlobUrl = (blob) => {
@@ -1726,20 +1727,29 @@ export default function ModelTesterPage() {
               testResults={effectiveSuiteResults}
               testDetails={effectiveSuiteDetails}
               scopeLabel={`Scope: ${suiteBatchModels.length} suite model${suiteBatchModels.length === 1 ? "" : "s"}`}
+              onActiveModelsChange={setSuiteBatchActiveModels}
               onResult={(fullModel, status, rec) => {
-                if (status === "testing") return;
+                if (status === "testing") {
+                  setSuiteBatchActiveModels((prev) => (prev.includes(fullModel) ? prev : [...prev, fullModel]));
+                  return;
+                }
+                setSuiteBatchActiveModels((prev) => prev.filter((id) => id !== fullModel));
                 setSuiteTestStatusMap((prev) => ({ ...prev, [fullModel]: status }));
                 if (rec) setSuiteTestDetailsMap((prev) => ({ ...prev, [fullModel]: rec }));
               }}
-              onBatchEnd={() => loadCatalog()}
+              onBatchEnd={() => {
+                setSuiteBatchActiveModels([]);
+                loadCatalog();
+              }}
               scopeLocked
             />
 
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+            <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3">
               {suiteFiltered.slice(0, 120).map((entry) => {
                 const st = effectiveSuiteResults[entry.fullModel];
                 const detail = effectiveSuiteDetails[entry.fullModel] || null;
-                const isSingleTesting = suiteSingleTesting.includes(entry.fullModel);
+                const isSingleTesting = suiteSingleTesting.includes(entry.fullModel)
+                  || suiteBatchActiveModels.includes(entry.fullModel);
                 const semantic = classifyModelTestState(detail || st, { isTesting: isSingleTesting });
                 const inlineErr = (semantic.isConfirmedFailure || semantic.isAuthQuota || semantic.isInconclusive)
                   ? (detail?.errorMessage || "")

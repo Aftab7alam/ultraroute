@@ -1205,3 +1205,361 @@ async fn batch_summary_tracks_confirmed_failed_vs_inconclusive() {
     );
 }
 
+#[tokio::test]
+async fn working_endpoint_returns_node_contract_objects_and_filters_accurately() {
+    let h = start_harness().await;
+
+    // Seed an active built-in OpenAI connection + an inactive Anthropic connection
+    h.state
+        .db
+        .upsert_connection(&json!({
+            "id": "conn-openai",
+            "provider": "openai",
+            "authType": "apikey",
+            "name": "OpenAI Primary",
+            "isActive": true,
+            "apiKey": "sk-test-openai"
+        }))
+        .await
+        .unwrap();
+    h.state
+        .db
+        .upsert_connection(&json!({
+            "id": "conn-claude-off",
+            "provider": "claude",
+            "authType": "apikey",
+            "name": "Claude Disabled Conn",
+            "isActive": false,
+            "apiKey": "sk-test-claude"
+        }))
+        .await
+        .unwrap();
+
+    // Seed a custom OpenAI-compatible node with a friendly prefix + active connection
+    let node_id = "openai-compatible-wk1";
+    h.state
+        .db
+        .upsert_provider_node(&json!({
+            "id": node_id,
+            "type": "openai-compatible",
+            "name": "Work Gateway",
+            "prefix": "wgw",
+            "baseUrl": h.mock_url
+        }))
+        .await
+        .unwrap();
+    h.state
+        .db
+        .upsert_connection(&json!({
+            "id": "conn-wgw",
+            "provider": node_id,
+            "authType": "apikey",
+            "name": "Work GW Conn",
+            "isActive": true,
+            "apiKey": "sk-test-wgw",
+            "providerSpecificData": {
+                "baseUrl": h.mock_url
+            }
+        }))
+        .await
+        .unwrap();
+
+    // Custom models: slash ID, image model, disabled model, blocked model
+    h.state
+        .db
+        .kv_set(
+            "customModels",
+            "openai|vendor/slash-chat|llm",
+            &json!({ "id": "vendor/slash-chat", "name": "Alpha Slash Chat", "type": "llm", "providerAlias": "openai" }),
+        )
+        .await
+        .unwrap();
+    h.state
+        .db
+        .kv_set(
+            "customModels",
+            "openai|dall-e-test|image",
+            &json!({ "id": "dall-e-test", "name": "DALL-E Test", "type": "image", "providerAlias": "openai" }),
+        )
+        .await
+        .unwrap();
+    h.state
+        .db
+        .kv_set(
+            "customModels",
+            "openai|hidden-chat|llm",
+            &json!({ "id": "hidden-chat", "name": "Hidden Chat", "type": "llm", "providerAlias": "openai" }),
+        )
+        .await
+        .unwrap();
+    h.state
+        .db
+        .kv_set(
+            "customModels",
+            "openai|blocked-chat|llm",
+            &json!({ "id": "blocked-chat", "name": "Blocked Chat", "type": "llm", "providerAlias": "openai" }),
+        )
+        .await
+        .unwrap();
+    h.state
+        .db
+        .kv_set(
+            "customModels",
+            "cc|claude-offline|llm",
+            &json!({ "id": "claude-offline", "name": "Claude Offline", "type": "llm", "providerAlias": "cc" }),
+        )
+        .await
+        .unwrap();
+
+    // Synced models on compatible node: one fresh, one stale
+    h.state
+        .db
+        .kv_set(
+            "syncedModels",
+            &format!("{node_id}|synced-live"),
+            &json!({ "id": "synced-live", "name": "Zeta Synced Live", "type": "llm", "storageAlias": node_id }),
+        )
+        .await
+        .unwrap();
+    h.state
+        .db
+        .kv_set(
+            "syncedModels",
+            &format!("{node_id}|synced-stale"),
+            &json!({ "id": "synced-stale", "name": "Stale Synced", "type": "llm", "storageAlias": node_id, "stale": true }),
+        )
+        .await
+        .unwrap();
+
+    // Disabled + blocked
+    h.state
+        .db
+        .kv_set("disabledModels", "openai", &json!(["hidden-chat"]))
+        .await
+        .unwrap();
+    h.state
+        .db
+        .kv_set("modelBlocks", "openai", &json!(["blocked-chat"]))
+        .await
+        .unwrap();
+
+    // Passing and failing test results
+    h.state
+        .db
+        .kv_set(
+            "modelTestResults",
+            "openai/vendor/slash-chat::llm",
+            &json!({ "status": "passed", "kind": "llm", "testedAt": "2026-06-01T10:00:00Z" }),
+        )
+        .await
+        .unwrap();
+    h.state
+        .db
+        .kv_set(
+            "modelTestResults",
+            "openai/dall-e-test::image",
+            &json!({ "status": "passed", "kind": "image", "testedAt": "2026-06-01T10:01:00Z" }),
+        )
+        .await
+        .unwrap();
+    h.state
+        .db
+        .kv_set(
+            "modelTestResults",
+            "openai/hidden-chat::llm",
+            &json!({ "status": "passed", "kind": "llm", "testedAt": "2026-06-01T10:02:00Z" }),
+        )
+        .await
+        .unwrap();
+    h.state
+        .db
+        .kv_set(
+            "modelTestResults",
+            "openai/blocked-chat::llm",
+            &json!({ "status": "passed", "kind": "llm", "testedAt": "2026-06-01T10:03:00Z" }),
+        )
+        .await
+        .unwrap();
+    h.state
+        .db
+        .kv_set(
+            "modelTestResults",
+            "cc/claude-offline::llm",
+            &json!({ "status": "passed", "kind": "llm", "testedAt": "2026-06-01T10:04:00Z" }),
+        )
+        .await
+        .unwrap();
+    h.state
+        .db
+        .kv_set(
+            "modelTestResults",
+            &format!("{node_id}/synced-live::llm"),
+            &json!({ "status": "ok", "kind": "llm", "testedAt": "2026-06-01T10:05:00Z" }),
+        )
+        .await
+        .unwrap();
+    h.state
+        .db
+        .kv_set(
+            "modelTestResults",
+            &format!("{node_id}/synced-stale::llm"),
+            &json!({ "status": "passed", "kind": "llm", "testedAt": "2026-06-01T10:06:00Z" }),
+        )
+        .await
+        .unwrap();
+    h.state
+        .db
+        .kv_set(
+            "modelTestResults",
+            "openai/gpt-4o::llm",
+            &json!({ "status": "failed", "kind": "llm", "testedAt": "2026-06-01T10:07:00Z" }),
+        )
+        .await
+        .unwrap();
+
+    // 1. Default GET /api/models/working returns only eligible chat objects sorted by name
+    let default_res: Value = h
+        .client
+        .get(format!("{}/api/models/working", h.base_url))
+        .header("x-9r-cli-token", &h.state.cli_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let models = default_res["models"].as_array().expect("models array");
+    let fulls: Vec<&str> = models
+        .iter()
+        .map(|m| m["fullModel"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        fulls,
+        vec![
+            "openai/vendor/slash-chat",
+            &format!("{node_id}/synced-live"),
+        ],
+        "expected only eligible working chat models (got {default_res})"
+    );
+    assert_eq!(models[0]["provider"], "openai");
+    assert_eq!(models[0]["alias"], "openai");
+    assert_eq!(models[0]["id"], "vendor/slash-chat");
+    assert_eq!(models[0]["name"], "Alpha Slash Chat");
+    assert_eq!(models[0]["testedAt"], "2026-06-01T10:00:00Z");
+    assert_eq!(models[0]["kind"], "chat");
+
+    assert_eq!(models[1]["provider"], node_id);
+    assert_eq!(models[1]["alias"], node_id);
+    assert_eq!(models[1]["id"], "synced-live");
+    assert_eq!(models[1]["kind"], "chat");
+
+    // 2. ?providerAlias=wgw matches the compatible node by its prefix as well as node_id
+    let by_prefix: Value = h
+        .client
+        .get(format!("{}/api/models/working?providerAlias=wgw", h.base_url))
+        .header("x-9r-cli-token", &h.state.cli_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(by_prefix["models"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        by_prefix["models"][0]["fullModel"],
+        format!("{node_id}/synced-live")
+    );
+
+    // 3. ?kind=image returns only working image models
+    let by_image: Value = h
+        .client
+        .get(format!("{}/api/models/working?kind=image", h.base_url))
+        .header("x-9r-cli-token", &h.state.cli_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let img_models = by_image["models"].as_array().unwrap();
+    assert_eq!(img_models.len(), 1);
+    assert_eq!(img_models[0]["fullModel"], "openai/dall-e-test");
+    assert_eq!(img_models[0]["kind"], "image");
+
+    // 4. Unknown non-empty kind must return empty array (never fall back to chat)
+    let unknown_kind: Value = h
+        .client
+        .get(format!("{}/api/models/working?kind=hologram", h.base_url))
+        .header("x-9r-cli-token", &h.state.cli_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(unknown_kind["models"], json!([]));
+}
+
+#[tokio::test]
+async fn batch_job_tracks_and_clears_active_models_for_live_spinner_sync() {
+    let h = start_harness().await;
+    seed_custom_provider(&h, "openai-compatible-anim", "anim").await;
+    h.mock_state.set_delay("slow-ok", 80);
+
+    let created: Value = h
+        .client
+        .post(format!("{}/api/models/test-batch", h.base_url))
+        .header("x-9r-cli-token", &h.state.cli_token)
+        .json(&json!({
+            "models": [
+                { "model": "anim/slow-ok-a", "kind": "llm" },
+                { "model": "anim/slow-ok-b", "kind": "llm" },
+                { "model": "anim/slow-ok-c", "kind": "llm" }
+            ],
+            "concurrency": 3
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let job_id = created["jobId"].as_str().unwrap();
+    let mut saw_active = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let snap: Value = h
+            .client
+            .get(format!("{}/api/models/test-batch/{}", h.base_url, job_id))
+            .header("x-9r-cli-token", &h.state.cli_token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let active = snap["activeModels"].as_array().cloned().unwrap_or_default();
+        if !active.is_empty() {
+            saw_active = true;
+            assert!(
+                active
+                    .iter()
+                    .all(|v| v.as_str().map(|s| s.starts_with("anim/")).unwrap_or(false)),
+                "activeModels must carry canonical fullModel strings: {active:?}"
+            );
+        }
+        if snap["status"] == "done" {
+            assert!(
+                active.is_empty(),
+                "completed batch job must clear activeModels, got {active:?}"
+            );
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "timed out waiting for anim batch");
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert!(saw_active, "should observe populated activeModels while parallel tests run");
+}
+
+

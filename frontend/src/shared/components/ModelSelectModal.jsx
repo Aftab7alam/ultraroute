@@ -7,6 +7,7 @@ import { AI_PROVIDERS, FREE_PROVIDERS, getProviderAlias } from "@/shared/constan
 import { buildActiveModelCatalog } from "@/shared/utils/activeModelCatalog";
 import { classifyModelCategory, splitFullModel, isModelBlocked, isModelHidden } from "@/shared/utils/modelEligibility";
 import { getPricingForModel } from "@/shared/constants/pricing";
+import { cachedJson } from "@/shared/utils/cachedJson";
 
 const MODEL_CATEGORIES = [
   ["chat", "Chat"],
@@ -90,17 +91,22 @@ export default function ModelSelectModal({
         cachedJson("/api/models/bootstrap", { force }),
       ]);
       if (combosRes.ok) {
-        setCombos(combosRes.data?.combos || []);
+        setCombos(Array.isArray(combosRes.data?.combos) ? combosRes.data.combos : []);
+      } else {
+        setCombos([]);
       }
       if (bootRes.ok) {
         const data = bootRes.data || {};
-        setProviderNodes(data.nodes || []);
-        setCustomModels(data.customModels || []);
-        setSyncedModels(data.syncedModels || []);
+        setProviderNodes(Array.isArray(data.nodes) ? data.nodes : []);
+        setCustomModels(Array.isArray(data.customModels) ? data.customModels : []);
+        setSyncedModels(Array.isArray(data.syncedModels) ? data.syncedModels : []);
         setDisabledModels(data.disabled || {});
         setBlockedModels(data.blocked || {});
-        if (comboPicker) setTestResults(data.testResults || {});
+        setTestResults(data.testResults || {});
         setRestrictionsFailed(false);
+        if (!combosRes.ok) {
+          setCatalogError(combosRes.data?.error || `Failed to load combos (${combosRes.status})`);
+        }
       } else {
         setRestrictionsFailed(true);
         setCatalogError(bootRes.data?.error || `Failed to load models (${bootRes.status})`);
@@ -359,23 +365,25 @@ export default function ModelSelectModal({
       {comboPicker && (
         <div className="mb-3 space-y-2">
           <div className="flex flex-wrap items-center gap-1.5">
-            {[
-              ["working", "Working Only"],
-              ["active", "All Active"],
-            ].map(([value, label]) => (
-              <button
-                key={value}
-                type="button"
-                onClick={() => setStatusFilter(value)}
-                className={`rounded-full border px-2.5 py-1 text-[11px] font-medium transition-colors ${statusFilter === value ? "border-primary bg-primary text-white" : "border-border bg-surface text-text-muted hover:border-primary/50"}`}
-              >
-                {label}
-              </button>
-            ))}
+            <div className="inline-flex rounded-lg border border-border bg-surface p-0.5">
+              {[
+                ["working", "Working Only"],
+                ["active", "All Active"],
+              ].map(([value, label]) => (
+                <button
+                  key={value}
+                  type="button"
+                  onClick={() => setStatusFilter(value)}
+                  className={`rounded-md px-2.5 py-1 text-[11px] font-medium transition-colors ${statusFilter === value ? "bg-primary text-white shadow-xs" : "text-text-muted hover:text-text-main"}`}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
             <select
               value={providerFilter}
               onChange={(event) => setProviderFilter(event.target.value)}
-              className="max-w-[170px] rounded-full border border-border bg-surface px-2.5 py-1 text-[11px] text-text-main"
+              className="max-w-[190px] rounded-lg border border-border bg-surface px-2.5 py-1.5 text-[11px] text-text-main"
               aria-label="Filter by provider"
             >
               <option value="connected">All Connected ({providerCounts.connected})</option>
@@ -390,7 +398,7 @@ export default function ModelSelectModal({
               type="button"
               onClick={() => setFreeOnly((current) => !current)}
               aria-pressed={freeOnly}
-              className={`rounded-full border px-2.5 py-1 text-[11px] font-medium transition-colors ${freeOnly ? "border-emerald-500 bg-emerald-500 text-white" : "border-border bg-surface text-text-muted hover:border-emerald-500/50"}`}
+              className={`rounded-lg border px-2.5 py-1.5 text-[11px] font-medium transition-colors ${freeOnly ? "border-emerald-500 bg-emerald-500 text-white" : "border-border bg-surface text-text-muted hover:border-emerald-500/50"}`}
             >
               Free Only
             </button>
@@ -401,10 +409,10 @@ export default function ModelSelectModal({
                 key={value}
                 type="button"
                 onClick={() => setCategoryFilter(value)}
-                className={`rounded-full border px-2.5 py-1 text-[11px] font-medium transition-colors ${categoryFilter === value ? "border-primary bg-primary/10 text-primary" : "border-border bg-surface text-text-muted hover:border-primary/50"}`}
+                className={`rounded-md border px-2 py-1 text-[11px] font-medium transition-colors ${categoryFilter === value ? "border-primary bg-primary/10 text-primary" : "border-border bg-surface text-text-muted hover:border-primary/50"}`}
               >
                 {label}
-                <span className="ml-1 opacity-70">{categoryCounts[value] || 0}</span>
+                <span className="ml-1 opacity-70 tabular-nums">{categoryCounts[value] || 0}</span>
               </button>
             ))}
           </div>
@@ -438,10 +446,12 @@ export default function ModelSelectModal({
           }
         }}
       >
-        {comboPicker && !restrictionsLoaded && (
-          <p className="py-3 text-center text-xs text-text-muted">Checking disabled model restrictions...</p>
+        {!restrictionsLoaded && (
+          <p className="py-3 text-center text-xs text-text-muted">
+            {comboPicker ? "Loading models and restrictions..." : "Loading available models..."}
+          </p>
         )}
-        {(catalogError || (comboPicker && restrictionsLoaded && restrictionsFailed)) && (
+        {(catalogError || (restrictionsLoaded && restrictionsFailed)) && (
           <div className="flex items-center justify-between gap-2 rounded-lg border border-red-500/40 bg-red-500/10 px-3 py-2 text-xs text-red-500">
             <span>{catalogError || "Could not verify disabled models."}</span>
             <button
@@ -578,12 +588,29 @@ export default function ModelSelectModal({
         ))}
 
         {Object.keys(filteredGroups).length === 0 && filteredCombos.length === 0
-          && (!comboPicker || (restrictionsLoaded && !restrictionsFailed)) && (
-          <div className="text-center py-4 text-text-muted">
+          && restrictionsLoaded && !restrictionsFailed && (
+          <div className="text-center py-6 text-text-muted space-y-1">
             <span className="material-symbols-outlined text-2xl mb-1 block">
               search_off
             </span>
-            <p className="text-xs">No models found</p>
+            <p className="text-xs font-medium text-text-main">
+              {comboPicker && statusFilter === "working"
+                ? "No working models match this filter"
+                : "No models found"}
+            </p>
+            {comboPicker && statusFilter === "working" && (
+              <p className="text-[11px]">
+                Run a model test or switch to{" "}
+                <button
+                  type="button"
+                  onClick={() => setStatusFilter("active")}
+                  className="text-primary underline underline-offset-2 hover:text-primary-hover"
+                >
+                  All Active
+                </button>{" "}
+                to pick untested models.
+              </p>
+            )}
           </div>
         )}
         {comboPicker && totalFilteredModels > visibleLimit && (

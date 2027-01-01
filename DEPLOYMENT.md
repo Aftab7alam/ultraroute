@@ -25,7 +25,11 @@ Copy `.env.example` to `.env` and set secrets. Never commit `.env`.
 | `DATA_DIR` | No (default `/data` in Docker, `~/.9router-v3` locally) | SQLite dir, generated secrets, logs |
 | `FRONTEND_DIST` | Docker `/app/frontend/dist` | Built React SPA directory served by Rust |
 | `JWT_SECRET` / `API_KEY_SECRET` | Recommended | Auto-generated into `DATA_DIR` if unset; set explicitly for multi-instance |
-| `DATABASE_URL` | No | `postgresql://USER:PASS@HOST:5432/9router` → uses PostgreSQL instead of SQLite |
+| `DATABASE_URL` | No | `postgresql://USER:PASS@HOST:PORT/DB` → uses PostgreSQL instead of SQLite |
+| `PG_POOL_MAX` | No (default `8`) | PostgreSQL max pool connections (`1..32`); keep conservative (`4–8`) on Supabase Session Pooler |
+| `PG_ACQUIRE_TIMEOUT_SECS` | No (default `15`) | Max seconds waiting for a pooled PG connection (`2..120`) |
+| `PG_IDLE_TIMEOUT_SECS` | No (default `60`) | Seconds before idle PG connections close (`5..3600`) |
+| `PG_MAX_LIFETIME_SECS` | No (default `900`) | Max lifetime of a pooled PG connection in seconds (`30..7200`) |
 | `AUTH_COOKIE_SECURE` | No | `true` only when serving HTTPS directly (keep `false` behind a TLS proxy) |
 | `REQUIRE_API_KEY` | No | `true` = require an API key (`sk-...`) for `/v1` traffic |
 | `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` / `NO_PROXY` | No | Outbound proxy for upstream providers |
@@ -111,7 +115,8 @@ Migrations run additively at startup on both SQLite and PostgreSQL (`schemaVersi
 1. Create a **Web Service** from the repository with Runtime **Docker** (defaults to `Dockerfile`, running `/app/ultraroute-backend`).
 2. Add environment variables from `.env.example`. Leave Render's injected `PORT` unset/untouched.
 3. Set **Health Check Path** to `/api/health`.
-4. Persistence: attach a persistent **Disk** at `/data` (for SQLite) or attach Render **PostgreSQL** and set `DATABASE_URL` (recommended).
+4. Persistence: attach a persistent **Disk** at `/data` (for SQLite) or set `DATABASE_URL` to a hosted PostgreSQL database (recommended).
+   - **Supabase on Render:** For long-running Render instances, **Supabase Session Pooler** (IPv4-compatible session mode, typically port `5432`) is recommended as the initial setting over Transaction Pooler (`6543`), because it supports IPv4 egress while avoiding transaction-mode prepared-statement/pooler edge cases. Start with `PG_POOL_MAX=8` (or `4` on tight pooler quotas) configured exclusively in Render Environment Variables.
 5. Never set `NODE_FALLBACK_URL` in production.
 
 ## 7. VPS & Local Production

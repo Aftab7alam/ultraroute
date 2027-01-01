@@ -120,7 +120,7 @@ export default function AddCustomModelModal({
       <div className="flex flex-col gap-4">
         <div>
           <label className="text-sm font-medium mb-2 block">Model Type</label>
-          <div className="flex flex-wrap gap-1.5">
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5">
             {orderedKinds.map((k) => {
               const meta = KIND_LABELS[k];
               const active = modelKind === k;
@@ -129,16 +129,16 @@ export default function AddCustomModelModal({
                   key={k}
                   type="button"
                   onClick={() => { setModelKind(k); setTestStatus(null); setTestResult(null); setTestError(""); }}
-                  className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs font-medium transition-all ${
+                  className={`flex items-center gap-1.5 px-2.5 py-2 rounded-lg border text-xs font-medium transition-all min-w-0 ${
                     active
-                      ? "border-primary bg-primary/10 text-primary"
+                      ? "border-primary bg-primary/10 text-primary shadow-xs"
                       : "border-border bg-sidebar text-text-muted hover:border-primary/40 hover:text-primary"
                   }`}
                 >
-                  <span className={`material-symbols-outlined text-sm ${active ? "text-primary" : meta.color}`}>
+                  <span className={`material-symbols-outlined text-sm shrink-0 ${active ? "text-primary" : meta.color}`}>
                     {meta.icon}
                   </span>
-                  {meta.label}
+                  <span className="truncate">{meta.label}</span>
                 </button>
               );
             })}
@@ -147,14 +147,14 @@ export default function AddCustomModelModal({
 
         <div>
           <label className="text-sm font-medium mb-1.5 block">Model ID</label>
-          <div className="flex gap-2">
+          <div className="flex flex-col sm:flex-row gap-2">
             <input
               type="text"
               value={modelId}
               onChange={(e) => { setModelId(e.target.value); setTestStatus(null); setTestResult(null); setTestError(""); setSaveError(""); }}
               onKeyDown={(e) => e.key === "Enter" && handleSave()}
               placeholder={activeKindMeta.placeholder}
-              className="flex-1 px-3 py-2 text-sm border border-border rounded-lg bg-background focus:outline-none focus:border-primary"
+              className="flex-1 min-w-0 px-3 py-2 text-sm border border-border rounded-lg bg-background focus:outline-none focus:border-primary"
               autoFocus
             />
             <Button
@@ -163,13 +163,14 @@ export default function AddCustomModelModal({
               loading={testStatus === "testing"}
               onClick={handleTest}
               disabled={!modelId.trim() || testStatus === "testing"}
+              className="shrink-0"
             >
               {testStatus === "testing" ? "Testing..." : "Test"}
             </Button>
           </div>
-          <p className="text-xs text-text-muted mt-1">
+          <p className="text-xs text-text-muted mt-1 break-words">
             Will be registered as{" "}
-            <code className="font-mono bg-sidebar px-1 rounded">
+            <code className="font-mono bg-sidebar px-1 rounded break-all">
               {providerDisplayAlias}/{stripAlias(modelId.trim()) || "model-id"}
             </code>{" "}
             ({activeKindMeta.label})

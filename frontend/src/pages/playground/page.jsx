@@ -1,9 +1,14 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Button, Card, Input, Spinner } from "@/shared/components";
 import { getModelsByProviderId } from "@/shared/constants/models";
 import { AI_PROVIDERS, FREE_PROVIDERS, getProviderAlias } from "@/shared/constants/providers";
 import { isModelBlocked, isModelHidden } from "@/shared/utils/modelEligibility";
 import { getProviderDisplayName, buildNodeNameMap } from "@/shared/utils/providerNaming";
+import {
+  ALL_PROVIDERS_ID,
+  derivePlaygroundCatalogState,
+  normalizeWorkingModelsList,
+} from "@/shared/utils/playgroundWorking";
 
 function textValue(value) {
   if (typeof value === "string") return value;
@@ -68,7 +73,7 @@ function resolveCustomRequest(raw, selectedAlias, knownPrefixes) {
   return `${selectedAlias}/${id}`;
 }
 
-const ALL_PROVIDERS = "__all__";
+const ALL_PROVIDERS = ALL_PROVIDERS_ID;
 
 // Live resolvers that already return dashboard-routed full ids
 // ("alias/upstream") instead of raw upstream ids. Every other resolver
@@ -157,60 +162,59 @@ export default function PlaygroundPage() {
   // providerId → configured custom-provider name, captured by the load effect so
   // derived option labels can resolve "Xkiro" outside of that closure.
   const nodeNamesRef = useRef({});
+  const fetchedNodesRef = useRef([]);
   const [messages, setMessages] = useState([]);
   const [input, setInput] = useState("");
   const [sending, setSending] = useState(false);
   const [chatError, setChatError] = useState("");
+  const [workingError, setWorkingError] = useState("");
   const abortRef = useRef(null);
   const scrollRef = useRef(null);
 
-  // Load configured providers + their models (connections, live discovery, static lists).
-  useEffect(() => {
-    let cancelled = false;
-    (async () => {
-      setLoadingProviders(true);
-      setLoadError("");
+  const loadPlayground = useCallback(async ({ isCancelled = () => false } = {}) => {
+    setLoadingProviders(true);
+    setLoadError("");
+    setWorkingError("");
+    try {
+      const res = await fetch("/api/providers", { cache: "no-store" });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(textValue(data.error) || `Failed to load providers (${res.status})`);
+      const connections = (Array.isArray(data.connections) ? data.connections : [])
+        .filter((c) => c?.isActive !== false);
+
+      // Visibility (hide), hard-disable (blocks), and latest test results.
+      const [disRes, blockRes, resRes] = await Promise.all([
+        fetch("/api/models/disabled", { cache: "no-store" }).catch(() => null),
+        fetch("/api/models/blocks", { cache: "no-store" }).catch(() => null),
+        fetch("/api/models/test-results", { cache: "no-store" }).catch(() => null),
+      ]);
+      const hiddenMap = disRes?.ok ? (await disRes.json().catch(() => ({}))).disabled || {} : {};
+      const blocksMap = blockRes?.ok ? (await blockRes.json().catch(() => ({}))).blocked || {} : {};
+      const testMap = {};
+      if (resRes?.ok) {
+        const all = (await resRes.json().catch(() => ({}))).results || {};
+        for (const [fullModel, r] of Object.entries(all)) {
+          if (r?.status === "passed" || r?.status === "ok") testMap[fullModel] = "ok";
+          else if (r?.status === "failed" || r?.status === "timeout" || r?.status === "error" || r?.status === "deprecated") testMap[fullModel] = "error";
+        }
+      }
+
+      // Custom-provider node names.
+      let nodeNames = {};
+      let fetchedNodes = [];
       try {
-        const res = await fetch("/api/providers", { cache: "no-store" });
-        const data = await res.json().catch(() => ({}));
-        if (!res.ok) throw new Error(textValue(data.error) || `Failed to load providers (${res.status})`);
-        const connections = (Array.isArray(data.connections) ? data.connections : [])
-          .filter((c) => c?.isActive !== false);
-
-        // Visibility (hide), hard-disable (blocks), and latest test results.
-        const [disRes, blockRes, resRes] = await Promise.all([
-          fetch("/api/models/disabled", { cache: "no-store" }).catch(() => null),
-          fetch("/api/models/blocks", { cache: "no-store" }).catch(() => null),
-          fetch("/api/models/test-results", { cache: "no-store" }).catch(() => null),
-        ]);
-        const hiddenMap = disRes?.ok ? (await disRes.json().catch(() => ({}))).disabled || {} : {};
-        const blocksMap = blockRes?.ok ? (await blockRes.json().catch(() => ({}))).blocked || {} : {};
-        const testMap = {};
-        if (resRes?.ok) {
-          const all = (await resRes.json().catch(() => ({}))).results || {};
-          for (const [fullModel, r] of Object.entries(all)) {
-            if (r?.status === "passed") testMap[fullModel] = "ok";
-            else if (r?.status === "failed" || r?.status === "timeout") testMap[fullModel] = "error";
-          }
+        const nodeRes = await fetch("/api/provider-nodes", { cache: "no-store" });
+        if (nodeRes.ok) {
+          fetchedNodes = (await nodeRes.json().catch(() => ({}))).nodes || [];
+          if (isCancelled()) return;
+          nodeNames = buildNodeNameMap(fetchedNodes);
         }
-
-        // Custom-provider node names. /api/providers now returns
-        // `providerName` (the configured node name) on every connection, and
-        // the node list is fetched as a fallback, so the provider selector and
-        // the "All providers" list show "Xkiro" instead of the node id.
-        let nodeNames = {};
-        try {
-          const nodeRes = await fetch("/api/provider-nodes", { cache: "no-store" });
-          if (nodeRes.ok) {
-            const nodes = (await nodeRes.json().catch(() => ({}))).nodes;
-            if (cancelled) return;
-            nodeNames = buildNodeNameMap(nodes);
-          }
-        } catch { /* names are cosmetic; fall back to the generic label */ }
-        for (const c of connections) {
-          if (c?.providerName && !nodeNames[c.provider]) nodeNames[c.provider] = c.providerName;
-        }
-        nodeNamesRef.current = nodeNames;
+      } catch { /* names are cosmetic; fall back to the generic label */ }
+      for (const c of connections) {
+        if (c?.providerName && !nodeNames[c.provider]) nodeNames[c.provider] = c.providerName;
+      }
+      nodeNamesRef.current = nodeNames;
+      fetchedNodesRef.current = Array.isArray(fetchedNodes) ? fetchedNodes : [];
 
         const groups = new Map();
         const ensureGroup = (id) => {
@@ -322,11 +326,18 @@ export default function PlaygroundPage() {
         // Canonical eligible-working-models list (shared definition with the
         // Models Working filter). Used for working-only mode so header count
         // and dropdown always match. Falls back to client-side filtering.
-        let working = null;
+        let rawWorking = null;
         try {
           const wRes = await fetch("/api/models/working", { cache: "no-store" });
-          if (wRes?.ok) working = (await wRes.json().catch(() => ({}))).models || null;
-        } catch { /* fallback below */ }
+          if (wRes?.ok) {
+            const wData = await wRes.json().catch(() => ({}));
+            if (Array.isArray(wData?.models)) rawWorking = wData.models;
+          } else if (wRes) {
+            setWorkingError(`Failed to load working models (${wRes.status})`);
+          }
+        } catch (wErr) {
+          setWorkingError(textValue(wErr?.message) || "Failed to load working models");
+        }
 
         const normalized = Array.from(groups.values())
           .map((g) => {
@@ -348,9 +359,16 @@ export default function PlaygroundPage() {
           .filter((g) => g.models.length > 0)
           .sort((a, b) => a.name.localeCompare(b.name));
 
-        if (cancelled) return;
+        const working = normalizeWorkingModelsList(rawWorking, {
+          providers: normalized,
+          nodes: fetchedNodes,
+          hiddenMap,
+          blocksMap,
+        });
+
+        if (isCancelled()) return;
         setProviders(normalized);
-        if (!cancelled && Array.isArray(working)) setWorkingList(working);
+        setWorkingList(working);
         if (normalized.length === 0) {
           setLoadError("No providers with chat models found. Connect a provider first.");
         } else {
@@ -360,17 +378,21 @@ export default function PlaygroundPage() {
           setProviderId((prev) => prev || fallback.id);
           setModelId((prev) => prev || firstModel?.request || "");
         }
-      } catch (e) {
-        if (!cancelled) {
-          setLoadError(textValue(e?.message) || "Failed to load providers.");
-          setProviders([]);
-        }
-      } finally {
-        if (!cancelled) setLoadingProviders(false);
+    } catch (e) {
+      if (!isCancelled()) {
+        setLoadError(textValue(e?.message) || "Failed to load providers.");
+        setProviders([]);
       }
-    })();
-    return () => { cancelled = true; };
+    } finally {
+      if (!isCancelled()) setLoadingProviders(false);
+    }
   }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    loadPlayground({ isCancelled: () => cancelled });
+    return () => { cancelled = true; };
+  }, [loadPlayground]);
 
   // Providers with at least one selectable model (hidden + blocked excluded).
   const eligibleProviders = useMemo(
@@ -384,65 +406,21 @@ export default function PlaygroundPage() {
     [eligibleProviders, providerId]
   );
 
-  // Model options for the current scope. In working-only mode the options
-  // come from the canonical GET /api/models/working list (same definition
-  // as the Models Working filter), so header count and dropdown always
-  // match. Each option carries its provider so selection auto-resolves
-  // unambiguously (duplicates appear once per provider).
-  const modelOptions = useMemo(() => {
-    if (workingOnly && Array.isArray(workingList)) {
-      const scope = providerId === ALL_PROVIDERS
-        ? workingList
-        : workingList.filter((w) => w.provider === providerId);
-      return scope.map((w) => ({
-        value: w.fullModel,
-        label: providerId === ALL_PROVIDERS
-          ? `${w.name} (${getProviderDisplayName(w.provider, { nodeNames: nodeNamesRef.current })})`
-          : w.name,
-        sub: w.fullModel,
-        request: w.fullModel,
-        providerId: w.provider,
-        providerName: getProviderDisplayName(w.provider, { nodeNames: nodeNamesRef.current }),
-      })).sort((a, b) => a.label.localeCompare(b.label));
-    }
-    const scope = workingOnly
-      ? (providerId === ALL_PROVIDERS ? eligibleProviders : eligibleProviders.filter((p) => p.id === providerId))
-      : (activeProvider ? [activeProvider] : []);
-    const out = [];
-    for (const p of scope) {
-      for (const m of p.models) {
-        if (workingOnly && m.test !== "ok") continue;
-        out.push({
-          value: m.request,
-          label: workingOnly && providerId === ALL_PROVIDERS ? `${m.name} (${p.name})` : m.name,
-          sub: m.request,
-          request: m.request,
-          providerId: p.id,
-          providerName: p.name,
-        });
-      }
-    }
-    return out.sort((a, b) => a.label.localeCompare(b.label));
-  }, [workingOnly, providerId, eligibleProviders, activeProvider, workingList]);
+  const { workingProviderIds, providerOptions, modelOptions } = useMemo(
+    () => derivePlaygroundCatalogState({
+      workingOnly,
+      workingList,
+      eligibleProviders,
+      providerId,
+      nodeNames: nodeNamesRef.current,
+    }),
+    [workingOnly, workingList, eligibleProviders, providerId]
+  );
 
   const activeModel = useMemo(
     () => modelOptions.find((o) => o.value === modelId) || null,
     [modelOptions, modelId]
   );
-
-  // In working-only mode the provider dropdown lists only providers that
-  // actually have working models.
-  const workingProviderIds = useMemo(() => {
-    if (Array.isArray(workingList)) return [...new Set(workingList.map((w) => w.provider))];
-    const set = new Set();
-    for (const p of eligibleProviders) {
-      if (p.models.some((m) => m.test === "ok")) set.add(p.id);
-    }
-    return [...set];
-  }, [workingList, eligibleProviders]);
-  const providerOptions = workingOnly
-    ? eligibleProviders.filter((p) => workingProviderIds.includes(p.id))
-    : eligibleProviders;
 
   // The exact model string sent to /api/v1/chat/completions, always in
   // "<provider-alias>/<upstream-id>" form so the backend routes to the
@@ -453,8 +431,20 @@ export default function PlaygroundPage() {
       set.add(String(id).toLowerCase());
       if (def?.alias) set.add(String(def.alias).toLowerCase());
     }
+    for (const p of providers) {
+      if (p?.id) set.add(String(p.id).toLowerCase());
+      const alias = getProviderAlias(p?.id);
+      if (alias) set.add(String(alias).toLowerCase());
+    }
+    for (const nid of Object.keys(nodeNamesRef.current || {})) {
+      set.add(String(nid).toLowerCase());
+    }
+    for (const n of fetchedNodesRef.current || []) {
+      if (n?.id) set.add(String(n.id).toLowerCase());
+      if (n?.prefix) set.add(String(n.prefix).toLowerCase());
+    }
     return set;
-  }, []);
+  }, [providers]);
   const resolvedRequest = useMemo(() => {
     if (modelMode === "custom") {
       const alias = activeProvider ? getProviderAlias(activeProvider.id) || activeProvider.id : "";
@@ -504,12 +494,26 @@ export default function PlaygroundPage() {
     setWorkingOnly(on);
     setChatError("");
     if (on) {
+      const workingSet = Array.isArray(workingList)
+        ? new Set(workingList.map((w) => w.fullModel))
+        : null;
+      const keepCurrent = modelId && (!workingSet || workingSet.has(modelId));
       setProviderId(ALL_PROVIDERS);
-      setModelId("");
+      if (keepCurrent) {
+        return;
+      }
+      const firstWorking = Array.isArray(workingList) && workingList[0]?.fullModel;
+      if (firstWorking) {
+        setModelId(firstWorking);
+      } else {
+        const firstOk = eligibleProviders.flatMap((p) => p.models).find((m) => m.test === "ok");
+        setModelId(firstOk?.request || "");
+      }
     } else if (eligibleProviders.length > 0) {
-      const first = eligibleProviders[0];
-      setProviderId(first.id);
-      setModelId(first.models[0]?.request || "");
+      const currentProvider = eligibleProviders.find((p) => p.id === providerId) || eligibleProviders[0];
+      setProviderId(currentProvider.id);
+      const currentInProv = currentProvider.models.find((m) => m.request === modelId);
+      setModelId(currentInProv?.request || currentProvider.models[0]?.request || "");
     }
   };
 
@@ -634,26 +638,40 @@ export default function PlaygroundPage() {
         {loadingProviders ? (
           <div className="flex items-center gap-2 text-sm text-text-muted"><Spinner /> Loading providers…</div>
         ) : loadError && providers.length === 0 ? (
-          <p className="text-sm text-red-500">{loadError}</p>
+          <div className="flex flex-wrap items-center justify-between gap-2 text-sm text-red-500">
+            <span>{loadError}</span>
+            <Button size="sm" variant="ghost" onClick={() => loadPlayground()}>Retry</Button>
+          </div>
         ) : (
           <div className="flex flex-col gap-3">
-            <label className="flex items-center gap-2 text-xs text-text-muted cursor-pointer select-none">
-              <input
-                type="checkbox"
-                checked={workingOnly}
-                disabled={sending}
-                onChange={(e) => handleWorkingToggle(e.target.checked)}
-                className="accent-green-600"
-              />
-              Working models only (latest test passed)
-            </label>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <label className="flex items-center gap-2 text-xs text-text-muted cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={workingOnly}
+                  disabled={sending}
+                  onChange={(e) => handleWorkingToggle(e.target.checked)}
+                  className="accent-green-600"
+                />
+                Working models only (latest test passed)
+              </label>
+              {workingOnly && workingError && (
+                <button
+                  type="button"
+                  onClick={() => loadPlayground()}
+                  className="text-xs text-amber-500 hover:underline"
+                >
+                  {workingError} — Retry
+                </button>
+              )}
+            </div>
             <div className="grid gap-3 sm:grid-cols-2">
               <SearchableDropdown
                 label="Provider"
                 placeholder="Select provider"
                 searchPlaceholder="Search providers by name or id..."
                 value={providerId}
-                disabled={sending}
+                disabled={sending || (workingOnly && providerOptions.length === 0)}
                 onPick={handleProviderChange}
                 options={[
                   ...(workingOnly ? [{ value: ALL_PROVIDERS, label: "All providers", sub: `${modelOptions.length} working models` }] : []),
@@ -680,7 +698,7 @@ export default function PlaygroundPage() {
                 </div>
                 {modelMode === "select" ? (
                   <SearchableDropdown
-                    placeholder="Select model"
+                    placeholder={workingOnly && modelOptions.length === 0 ? "No working models available" : "Select model"}
                     searchPlaceholder="Search models by id or name..."
                     value={modelId}
                     disabled={sending || modelOptions.length === 0}
@@ -700,6 +718,17 @@ export default function PlaygroundPage() {
                 <p className="text-xs text-text-muted">
                   {resolvedRequest ? (
                     <>Sends as <span className="font-mono text-text-main">{resolvedRequest}</span></>
+                  ) : workingOnly && modelMode === "select" && modelOptions.length === 0 ? (
+                    <span className="flex flex-wrap items-center gap-2">
+                      <span>No passing working models yet.</span>
+                      <button
+                        type="button"
+                        onClick={() => handleWorkingToggle(false)}
+                        className="text-primary underline underline-offset-2 hover:text-primary-hover"
+                      >
+                        Show all models
+                      </button>
+                    </span>
                   ) : (
                     "Select a provider and model (or enter a model ID)."
                   )}

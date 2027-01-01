@@ -395,7 +395,7 @@ export default function CompatibleModelsSection({
               scopeLocked
             />
           )}
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+          <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3">
             {allRows.map((row) => (
               <CompatibleModelRow
                 key={row.modelId}
